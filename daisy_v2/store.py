@@ -57,6 +57,13 @@ def one(db, sql, params=(), what="record"):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS seed_init(project TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS dispatcher_settings(
+ project TEXT PRIMARY KEY, debug_enabled INTEGER NOT NULL DEFAULT 0, runtime TEXT,
+ paused INTEGER NOT NULL DEFAULT 0, step_run TEXT REFERENCES runs(id));
+CREATE TABLE IF NOT EXISTS dispatcher_progress(project TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS dispatcher_steps(
+ project TEXT NOT NULL, key TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id),
+ PRIMARY KEY(project,key));
 CREATE TABLE IF NOT EXISTS read_members(session_hash TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(session_hash,message_id));
 CREATE TABLE IF NOT EXISTS messages(
  seq INTEGER PRIMARY KEY, project TEXT NOT NULL, id TEXT NOT NULL, identity TEXT NOT NULL,
@@ -109,6 +116,24 @@ CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NUL
  response TEXT NOT NULL,PRIMARY KEY(project,key));
 """
 
+
+# The workbench polls this per-project counter. Update it in the same transaction
+# as each visible change, including a no-op receipt. Lease renewal is not a change.
+for table, operation, trigger in (
+    ("messages", "INSERT", "message"),
+    ("runs", "INSERT", "new_run"),
+    ("runs", "UPDATE OF state,attempts", "run_state"),
+    ("receipts", "INSERT", "receipt"),
+    ("events", "INSERT", "event"),
+    ("notes", "INSERT", "note"),
+):
+    SCHEMA += f"""
+CREATE TRIGGER IF NOT EXISTS dispatcher_progress_{trigger} AFTER {operation} ON {table}
+BEGIN
+    INSERT INTO dispatcher_progress(project,revision) VALUES(NEW.project,1)
+    ON CONFLICT(project) DO UPDATE SET revision=revision+1;
+END;
+"""
 
 class Store:
     def __init__(self, path, projects, lease_seconds=90, clock=time.time):
@@ -389,7 +414,114 @@ class Store:
         ):
             fail("lease_lost", "current lease required", 409)
 
-    def candidate(self, db, project, run_id=None):
+    @staticmethod
+    def dispatcher_settings(db, project):
+        row = db.execute(
+            "SELECT debug_enabled,runtime,paused,step_run FROM dispatcher_settings WHERE project=?",
+            (project,),
+        ).fetchone()
+        if row is None:
+            return dict(debug_enabled=False, runtime=None, paused=False, step_run=None)
+        return {
+            "debug_enabled": bool(row["debug_enabled"]),
+            "runtime": row["runtime"],
+            "paused": bool(row["paused"]),
+            "step_run": row["step_run"],
+        }
+
+    def dispatcher_busy(self, db, project, settings):
+        if settings["step_run"] is not None:
+            return True
+        # A committed run with an expired lease still needs confirmation.
+        pending = db.execute(
+            """SELECT 1 FROM runs r WHERE r.project=? AND r.state='leased' AND
+               (r.expires_at>? OR EXISTS(SELECT 1 FROM receipts WHERE run_id=r.id)) LIMIT 1""",
+            (project, self.clock()),
+        ).fetchone()
+        return pending is not None
+
+    def dispatcher_status(self, db, project, settings):
+        busy = self.dispatcher_busy(db, project, settings)
+        idle_and_paused = settings["debug_enabled"] and settings["paused"] and not busy
+        progress = db.execute(
+            "SELECT revision FROM dispatcher_progress WHERE project=?", (project,)
+        ).fetchone()
+        return {
+            "revision": progress["revision"] if progress else 0,
+            "debug_enabled": settings["debug_enabled"],
+            "runtime": settings["runtime"],
+            "paused": settings["paused"],
+            "busy": busy,
+            "can_step": idle_and_paused and bool(self.candidate(db, project, limit=1)),
+        }
+
+    def queue_one_step(self, db, project, settings, key):
+        need(key, "key")
+        if len(key) > 128:
+            fail("invalid_input", "step key is too long")
+        previous = db.execute(
+            "SELECT 1 FROM dispatcher_steps WHERE project=? AND key=?", (project, key)
+        ).fetchone()
+        if previous:
+            return
+        if not settings["paused"] or self.dispatcher_busy(db, project, settings):
+            fail("not_available", "pause and wait for active work to finish", 409)
+        eligible = self.candidate(db, project, limit=1)
+        if not eligible:
+            fail("not_available", "no eligible batch", 409)
+        rid = eligible[0]["id"]
+        db.execute(
+            "UPDATE dispatcher_settings SET step_run=? WHERE project=?", (rid, project)
+        )
+        db.execute(
+            "INSERT INTO dispatcher_steps(project,key,run_id) VALUES(?,?,?)",
+            (project, key, rid),
+        )
+
+    def dispatcher(self, project, change=None):
+        with self.connection(change is not None) as db:
+            settings = self.dispatcher_settings(db, project)
+            if change is None:
+                return self.dispatcher_status(db, project, settings)
+            if set(change) not in (
+                {"runtime"}, {"debug_enabled"}, {"action"}, {"action", "key"}
+            ):
+                fail("invalid_input", "expected one dispatcher setting or action")
+            db.execute(
+                "INSERT OR IGNORE INTO dispatcher_settings(project) VALUES(?)", (project,)
+            )
+            if "debug_enabled" in change:
+                enabled = change["debug_enabled"]
+                if type(enabled) is not bool:
+                    fail("invalid_input", "debug_enabled must be a boolean")
+                db.execute(
+                    "UPDATE dispatcher_settings SET debug_enabled=? WHERE project=?",
+                    (enabled, project),
+                )
+            elif not settings["debug_enabled"]:
+                fail("debug_required", "enable debug controls first", 409)
+            elif "runtime" in change:
+                runtime = change["runtime"]
+                if runtime not in ("pi", "cursor-cli"):
+                    fail("invalid_input", "choose pi or cursor-cli")
+                db.execute(
+                    "UPDATE dispatcher_settings SET runtime=? WHERE project=?", (runtime, project)
+                )
+            elif change["action"] in ("pause", "play") and "key" not in change:
+                # A repeated pause must preserve a step granted while already paused.
+                pause = change["action"] == "pause"
+                if settings["paused"] != pause:
+                    db.execute(
+                        "UPDATE dispatcher_settings SET paused=?,step_run=NULL WHERE project=?",
+                        (pause, project),
+                    )
+            elif change["action"] == "step" and "key" in change:
+                self.queue_one_step(db, project, settings, change["key"])
+            else:
+                fail("invalid_input", "invalid dispatcher action")
+            return self.dispatcher_status(db, project, self.dispatcher_settings(db, project))
+
+    def candidate(self, db, project, run_id=None, *, paused=False, permit=None, limit=256):
         return allrows(
             db,
             """SELECT r.* FROM runs r JOIN batches b ON b.id=r.batch_id
@@ -397,8 +529,10 @@ class Store:
         AND (r.state='ready' OR (r.state='leased' AND r.expires_at<=?))
         AND (r.reason<>'mention' OR b.predecessor IS NULL OR EXISTS
            (SELECT 1 FROM runs before WHERE before.batch_id=b.predecessor AND before.reason='mention' AND before.state='done'))
-        AND (? IS NULL OR r.id=?) ORDER BY r.created,r.rowid LIMIT 256""",
-            (project, self.clock(), run_id, run_id),
+        AND (? IS NULL OR r.id=?)
+        AND (?=0 OR r.id=? OR (r.state='leased' AND EXISTS(SELECT 1 FROM receipts WHERE run_id=r.id)))
+        ORDER BY r.created,r.rowid LIMIT ?""",
+            (project, self.clock(), run_id, run_id, paused, permit, limit),
         )
 
     @staticmethod
@@ -499,11 +633,14 @@ class Store:
         if a.get("queue", "messages") != "messages":
             fail("not_found", "unknown queue", 404)
         with self.connection(name not in {"queue_list", "dispatch_result"}) as db:
+            if name in {"queue_list", "queue_claim"}:
+                settings = self.dispatcher_settings(db, project)
+                gate = dict(paused=settings["paused"], permit=settings["step_run"])
             if name == "queue_list":
                 return {
                     "items": [
                         dict(self.public_run(r), run_id=r["id"])
-                        for r in self.candidate(db, project)
+                        for r in self.candidate(db, project, **gate)
                     ]
                 }
             rid = need(a.get("run_id"), "run_id")
@@ -512,10 +649,15 @@ class Store:
             if name == "dispatch_result":
                 return {"state": run["state"], "receipt": self.receipt(db, rid)}
             if name == "queue_claim":
-                if not self.candidate(db, project, rid):
+                if not self.candidate(db, project, rid, **gate):
                     fail("not_claimable", "not eligible for claim", 409)
                 owner = need(a.get("owner"), "owner")
                 claim_fields = self.attempt_fields(a)
+                runtime = settings["runtime"] or claim_fields.get("product")
+                if settings["step_run"] == rid:
+                    db.execute(
+                        "UPDATE dispatcher_settings SET step_run=NULL WHERE project=?", (project,)
+                    )
                 if run["state"] == "leased":
                     self.close_attempt(
                         db, self.attempt_id(db, rid), run["expires_at"], "lease_expired"
@@ -551,7 +693,7 @@ class Store:
                     "INSERT INTO attempt_details(attempt_id,product,skill_version) VALUES(?,?,?)",
                     (
                         attempt,
-                        claim_fields.get("product"),
+                        runtime,
                         claim_fields.get("skill_version"),
                     ),
                 )
@@ -559,6 +701,7 @@ class Store:
                     self.public_run(self.run(db, project, rid)),
                     run_id=rid,
                     attempt_id=attempt,
+                    runtime=runtime,
                     lease_token=lease,
                     session_token=session,
                 )

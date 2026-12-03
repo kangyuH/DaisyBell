@@ -16,6 +16,11 @@
       <div id="tools" hidden>
         <label class="sr" for="project">项目</label
         ><select id="project"></select>
+        <div id="dispatcher-controls" role="group" aria-label="项目调试" hidden>
+          <button type="button" id="debug-toggle" role="switch" aria-checked="false" aria-controls="debug-settings">
+            Debug 模式
+          </button>
+        </div>
         <button id="sync">刷新</button><button id="exit">退出</button>
       </div>
     </header>
@@ -34,6 +39,21 @@
     </main>
     <div id="notice" role="status" aria-live="polite"></div>
     <main id="workspace" data-pane="chat" hidden>
+      <section id="debug-settings" aria-label="调试运行控制" hidden>
+        <label for="dispatcher-runtime">Dispatcher 执行器</label>
+        <select id="dispatcher-runtime">
+          <option value="" disabled>沿用启动配置</option>
+          <option value="pi">Pi</option>
+          <option value="cursor-cli">Cursor CLI</option>
+        </select>
+        <div class="queue-player" role="group" aria-label="实际队列控制">
+          <button id="queue-toggle" type="button">
+            <span id="queue-icon" aria-hidden="true"></span><span id="queue-action"></span>
+          </button>
+          <button id="queue-step" type="button"><span aria-hidden="true">▸│</span>下一批</button>
+        </div>
+        <output id="queue-state" aria-live="polite"></output>
+      </section>
       <nav class="playback" aria-label="回放导航">
         <div class="play-row">
           <div class="switch" aria-label="选择步进范围">
@@ -122,6 +142,14 @@
         </section>
       </div>
     </main>
+    <dialog id="debug-dialog" aria-labelledby="debug-heading" aria-describedby="debug-warning">
+      <h2 id="debug-heading">开启项目 Debug 模式？</h2>
+      <p id="debug-warning"></p>
+      <div class="actions">
+        <button type="button" id="debug-cancel" autofocus>取消</button>
+        <button type="button" class="primary" id="debug-confirm">开启 Debug</button>
+      </div>
+    </dialog>
     <dialog id="task-dialog">
       <div class="bar">
         <h2>任务详情</h2>

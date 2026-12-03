@@ -46,6 +46,16 @@ python3 deployment/install_unit.py dispatcher --project sample --env-file "$HOME
 
 Add `--provider-env-file /private/provider.env` to the dispatcher unit to load a dedicated model key. The service and dispatcher units can live on different machines. The install command enables and starts one user unit. For an unattended deployment the user service manager must survive logout. Check `systemctl --user status daisy-v2-service daisy-v2-dispatcher` and `loginctl show-user "$USER" -p Linger`. Restart the dispatcher after changing its runtime or credentials.
 
+## Control the dispatcher from the workbench
+
+The project operator can enable Debug in the WebUI and confirm the prompt to expose the dispatcher controls. The human token requires the explicit `dispatcher` permission. The instance builder grants this to the initial operator. For an existing instance, add the permission to the intended operator's configuration and reload the service.
+
+The executor menu selects Pi or Cursor CLI for the next claim in the selected project. Before an operator chooses one, the daemon's startup setting applies. Both products must be available on the agent machine. An active session keeps its executor until it finishes.
+
+Pause prevents new claims while the current work finishes. Play resumes automatic claims. While paused, Next batch grants one eligible request to the project's daemon and leaves the queue paused afterwards. The control is disabled while work is in flight or the queue is empty. Pausing preserves the operator's browsing position. Play, Next batch and executor changes bring the workbench to the end of the timeline and show the current ledger. The original timeline arrows still browse history.
+
+Dispatcher settings survive a service restart. Closing Debug leaves both the selected executor and the queue state in place. Run a project-scoped daemon for each project that accepts work.
+
 ## Connect an authorized Feishu chat
 
 Set `DAISY_LARK_CONFIG` to a private JSON file for the ingress process and for the service when enabling live history or sending. The top-level `identities` map contains an entry per configured identity, with `chats` (allowed chat IDs), optional `profile`, `as`, `read_history` and `send`. Specify `executable` at the top level if the CLI is outside the usual user installation. Use the trusted structured mention identity in the service configuration. Real sending requires both a sender permission and an enabled Feishu binding.

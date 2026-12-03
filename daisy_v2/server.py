@@ -304,11 +304,15 @@ class Application:
         if method == "POST" and len(parts) == 3:
             if resource not in permissions:
                 fail("forbidden", "operation not permitted", 403)
+            if resource == "dispatcher":
+                return dict(self.store.dispatcher(project, a), can_write=True)
             if resource == "send":
                 return self.send(project, auth["actor"], a)
             return self.store.human_write(resource, project, a, auth["actor"])
         if method != "GET" or "read" not in permissions:
             fail("forbidden", "read permission required", 403)
+        if len(parts) == 3 and resource == "dispatcher":
+            return dict(self.store.dispatcher(project), can_write="dispatcher" in permissions)
         data = self.store.snapshot(project)
         if len(parts) == 3 and resource == "snapshot":
             return dict(data, permissions=permissions)

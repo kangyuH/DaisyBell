@@ -129,6 +129,62 @@ small,
   align-items: center;
   margin-left: auto;
 }
+#tools,
+#dispatcher-controls,
+#debug-settings {
+  flex-wrap: wrap;
+}
+#dispatcher-controls,
+#debug-settings {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#debug-settings {
+  padding: 7px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+}
+#debug-settings label,
+#queue-state {
+  font-size: 12px;
+  color: var(--muted);
+}
+.queue-player {
+  display: inline-flex;
+  gap: 2px;
+  padding-left: 6px;
+  border-left: 1px solid var(--line);
+}
+.queue-player span[aria-hidden] {
+  margin-right: 4px;
+}
+#debug-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#debug-toggle::before {
+  content: "";
+  width: 25px;
+  height: 14px;
+  border-radius: 8px;
+  background: radial-gradient(circle at 7px 50%, white 4px, transparent 5px) #79887f;
+}
+#debug-toggle[aria-checked="true"]::before {
+  background: radial-gradient(circle at 18px 50%, white 4px, transparent 5px) var(--accent);
+}
+#debug-dialog {
+  width: min(410px, 94vw);
+}
+#debug-warning {
+  margin: 10px 0 18px;
+}
+#debug-dialog .actions {
+  justify-content: flex-end;
+}
 #project,
 #thread {
   min-width: 0;
@@ -243,11 +299,14 @@ small,
 .mobile-tabs {
   display: none;
 }
+#workspace:has(#debug-settings:not([hidden])) {
+  --debug-height: 48px;
+}
 .layout {
   display: grid;
   grid-template-columns: minmax(0, 27fr) minmax(0, 36fr) minmax(0, 37fr);
   gap: 9px;
-  height: calc(100dvh - 178px);
+  height: calc(100dvh - 178px - var(--debug-height, 0px));
   min-height: 370px;
 }
 .pane {
@@ -561,7 +620,7 @@ textarea {
   }
   .layout {
     grid-template-columns: 1fr;
-    height: calc(100dvh - 208px);
+    height: calc(100dvh - 208px - var(--debug-height, 0px));
     min-height: 330px;
   }
   #workspace:not([data-pane="tree"]) #tree-pane,
@@ -594,7 +653,7 @@ textarea {
     margin-left: auto;
   }
   .layout {
-    height: calc(100dvh - 218px);
+    height: calc(100dvh - 218px - var(--debug-height, 0px));
   }
 }
 .message-search {

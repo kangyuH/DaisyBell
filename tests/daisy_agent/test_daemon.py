@@ -66,6 +66,21 @@ class DispatcherTest(unittest.TestCase):
         q=Queue([None,{"run":"r"}])
         self.assertEqual(Runner(self.cfg,q,self.stop,ProductExit).once(),"completed")
 
+    def test_claim_selects_native_runtime_without_changing_daemon_default(self):
+        self.cfg.runtime = "pi"
+        choices = []
+        def capture(runtime, *args):
+            choices.append(runtime)
+            return ProductExit()
+        for override in ("cursor-cli", None):
+            q = Queue([None, {"run": "r"}])
+            if override:
+                q.claim["runtime"] = override
+            self.assertEqual(Runner(self.cfg, q, self.stop, capture).once(), "completed")
+            claim_args = next(args for name, args in q.calls if name == "queue_claim")
+            self.assertEqual(claim_args["product"], "pi")
+        self.assertEqual(choices, ["cursor-cli", "pi"])
+
     def test_no_receipt_releases_the_same_run(self):
         q=Queue([None,None])
         self.assertEqual(Runner(self.cfg,q,self.stop,ProductExit).once(),"released")

@@ -78,15 +78,16 @@ class Runner:
             raise
         claim["project"] = self.cfg.project
         run = claim["run_id"]
+        runtime = claim.get("runtime") or self.cfg.runtime
         attempts = claim.get("attempts") or int(item.get("attempts", 0)) + 1
         existing = self.settle(claim, None, attempts)
         if existing:
-            log("recovered", run_id=run, runtime=self.cfg.runtime, state=existing)
+            log("recovered", run_id=run, runtime=runtime, state=existing)
             return existing
         self.attempt(claim, "started")
-        log("attempt", run_id=run, runtime=self.cfg.runtime, attempt=attempts,
+        log("attempt", run_id=run, runtime=runtime, attempt=attempts,
             skill_sha256=skill_hash,
-            model=self.cfg.pi_model if self.cfg.runtime == "pi" else self.cfg.cursor_model)
+            model=self.cfg.pi_model if runtime == "pi" else self.cfg.cursor_model)
         proc = None
         try:
             deadline = time.monotonic() + self.cfg.session_timeout
@@ -100,7 +101,7 @@ class Runner:
             delay = renew_delay(claim)
             renew = time.monotonic() + delay
             try:
-                proc = self.product(self.cfg.runtime, self.cfg, self.cfg.url, claim)
+                proc = self.product(runtime, self.cfg, self.cfg.url, claim)
             except (OSError, ValueError) as exc:
                 reason = "missing_model_key" if str(exc) == "missing_model_key" else "product_start_failed"
                 return self.settle(claim, reason, attempts, failure_outcome="startup_failed")

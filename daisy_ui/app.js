@@ -16,6 +16,11 @@ const state = {
   run: null,
   time: null,
   clock: 0,
+  projectEpoch: 0,
+  dispatcher: null,
+  snapshotRevision: null,
+  dispatcherBusy: false,
+  awaitingStep: false,
 };
 let submitAction = null;
 
@@ -88,14 +93,150 @@ async function api(path, method = "GET", data) {
 function url(suffix) {
   return "/api/projects/" + encodeURIComponent(state.project) + suffix;
 }
-async function refresh() {
+async function refresh({ observedDispatcher = null, followLatest = false } = {}) {
   const stamp = ++state.clock;
+  // Read the revision first so changes committed during the snapshot are
+  // observed again on the next poll. On first login permissions come from the snapshot.
+  let dispatcher = observedDispatcher;
+  if (!dispatcher && state.dispatcher) dispatcher = await api(url("/dispatcher"));
+  if (stamp !== state.clock) return;
+  const revision = dispatcher?.revision ?? null;
   const data = await api(url("/snapshot"));
   if (stamp !== state.clock) return;
+  if (!data.permissions?.includes("dispatcher")) dispatcher = null;
+  else if (!dispatcher) dispatcher = await api(url("/dispatcher"));
+  if (stamp !== state.clock) return;
+  const oldSteps = steps();
+  const atLatestEnd = followLatest && $("tree-time").value === "latest" &&
+    (!oldSteps.length || (!state.initial && state.cursor === oldSteps.at(-1)));
   state.data = data;
+  state.dispatcher = dispatcher;
+  state.snapshotRevision = revision;
+  renderDispatcher();
   rebuildIndex();
-  render();
+  if (atLatestEnd) jump(steps().length);
+  else render();
 }
+function renderDispatcher() {
+  const settings = state.dispatcher;
+  $("dispatcher-controls").hidden = !settings;
+  $("debug-toggle").setAttribute("aria-checked", String(!!settings?.debug_enabled));
+  $("debug-toggle").disabled = !settings?.can_write || state.dispatcherBusy;
+  $("debug-settings").hidden = !settings?.debug_enabled;
+  $("dispatcher-runtime").value = settings?.runtime || "";
+  const locked = !settings?.debug_enabled || !settings?.can_write || state.dispatcherBusy;
+  $("dispatcher-runtime").disabled = locked;
+  $("queue-toggle").disabled = locked;
+  $("queue-step").disabled = locked || !settings.paused || settings.busy || !settings.can_step;
+  $("queue-icon").textContent = settings?.paused ? "▶" : "Ⅱ";
+  $("queue-action").textContent = settings?.paused ? "播放" : "暂停";
+  let status = "自动领取中";
+  if (settings?.paused) {
+    status = settings.busy
+      ? (state.awaitingStep ? "正在单步处理" : "队列已锁定，等待当前批次结束")
+      : (settings.can_step ? "已暂停" : "已暂停 · 没有可领取的批次");
+  }
+  if ($("queue-state").textContent !== status) $("queue-state").textContent = status;
+}
+
+async function updateDispatcher(change, showLatest = false) {
+  if (!state.dispatcher || state.dispatcherBusy) return;
+  const epoch = state.projectEpoch;
+  state.dispatcherBusy = true;
+  renderDispatcher();
+  try {
+    if (showLatest) {
+      await refresh();
+      if (epoch !== state.projectEpoch || !state.dispatcher?.debug_enabled) return;
+      $("tree-time").value = "latest";
+      jump(steps().length);
+    }
+    if (change.action === "step" && !state.dispatcher?.can_step) {
+      notice("当前没有可单步领取的批次。");
+      return;
+    }
+    const settings = await api(url("/dispatcher"), "POST", change);
+    if (epoch !== state.projectEpoch) return;
+    ++state.clock;
+    state.dispatcher = settings;
+    if (change.action === "step") {
+      sessionStorage.removeItem("daisy-step:" + state.project);
+      state.awaitingStep = settings.busy;
+    }
+    const message = { play: "已启用自动领取。", pause: "已停止新的自动领取。", step: "已放行一个批次。" };
+    notice(message[change.action] ||
+      (change.runtime ? "已保存执行器，将从下次领取起使用。" : "已更新项目 Debug 模式。"));
+  } catch (err) {
+    if (epoch !== state.projectEpoch) return;
+    notice(err.message, true);
+    try {
+      await refresh();
+    } catch {
+      // Keep the last confirmed settings visible when the service is unreachable.
+    }
+  } finally {
+    if (epoch === state.projectEpoch) {
+      state.dispatcherBusy = false;
+      renderDispatcher();
+    }
+  }
+}
+
+$("debug-toggle").onclick = () => {
+  if (!state.dispatcher || state.dispatcherBusy) return;
+  if (state.dispatcher.debug_enabled) {
+    updateDispatcher({ debug_enabled: false });
+    return;
+  }
+  const projectName = $("project").selectedOptions[0].text;
+  $("debug-warning").textContent =
+    "开启后可以为「" + projectName + "」切换执行器、控制实际队列。播放或单步会让 dispatcher 领取工作，可能产生模型用量。";
+  $("debug-dialog").showModal();
+};
+$("debug-cancel").onclick = () => $("debug-dialog").close();
+$("debug-confirm").onclick = () => {
+  $("debug-dialog").close();
+  updateDispatcher({ debug_enabled: true });
+};
+$("dispatcher-runtime").onchange = (event) => {
+  updateDispatcher({ runtime: event.target.value }, true);
+};
+
+$("queue-toggle").onclick = () => {
+  const action = state.dispatcher.paused ? "play" : "pause";
+  updateDispatcher({ action }, action === "play");
+};
+$("queue-step").onclick = () => {
+  const storageKey = "daisy-step:" + state.project;
+  const key = sessionStorage.getItem(storageKey) || crypto.randomUUID();
+  sessionStorage.setItem(storageKey, key);
+  updateDispatcher({ action: "step", key }, true);
+};
+
+let pollingDispatcher = false;
+async function pollDispatcher() {
+  if (pollingDispatcher || document.hidden || !state.dispatcher || state.dispatcherBusy) return;
+  const clock = state.clock;
+  pollingDispatcher = true;
+  try {
+    const current = await api(url("/dispatcher"));
+    if (clock !== state.clock || state.dispatcherBusy) return;
+    const finished = (state.dispatcher.busy || state.awaitingStep) && !current.busy;
+    state.dispatcher = current;
+    if (finished) state.awaitingStep = false;
+    renderDispatcher();
+    if (finished || current.revision !== state.snapshotRevision)
+      await refresh({ observedDispatcher: current, followLatest: true });
+  } catch {
+    if (clock === state.clock && !state.dispatcherBusy)
+      $("queue-state").textContent = "队列状态暂时无法读取";
+  } finally {
+    pollingDispatcher = false;
+  }
+}
+setInterval(pollDispatcher, 3000);
+document.addEventListener("visibilitychange", pollDispatcher);
+
 async function signIn(event) {
   event.preventDefault();
   state.token = $("token").value.trim();
@@ -1038,6 +1179,12 @@ $("sync").onclick = () =>
     .then(() => notice("已刷新"))
     .catch((e) => notice(e.message, true));
 function resetView() {
+  ++state.projectEpoch;
+  state.dispatcher = null;
+  state.snapshotRevision = null;
+  state.dispatcherBusy = false;
+  state.awaitingStep = false;
+  renderDispatcher();
   state.data = null;
   state.mode = "batch";
   state.cursor = null;
@@ -1064,7 +1211,7 @@ function resetView() {
     "thread",
   ])
     $(id).replaceChildren();
-  for (const id of ["task-dialog", "notes-dialog", "dialog"])
+  for (const id of ["task-dialog", "notes-dialog", "dialog", "debug-dialog"])
     if ($(id).open) $(id).close();
 }
 $("exit").onclick = () => {

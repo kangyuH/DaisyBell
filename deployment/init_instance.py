@@ -10,7 +10,7 @@ def build(directory, project, chat, identity, mentions, knowledge, port):
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
     directory.mkdir(mode=0o700)
-    permissions = {"human":["read","notes","reruns","corrections","retries"], "ingress":[], "daemon":[]}
+    permissions = {"human":["read","notes","reruns","corrections","retries","dispatcher"], "ingress":[], "daemon":[]}
     tokens = {}
     for role, grants in permissions.items():
         token = secrets.token_urlsafe(32)
