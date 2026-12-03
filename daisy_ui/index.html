@@ -2,17 +2,17 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light" />
     <title>Daisy · 项目工作台</title>
     <link rel="stylesheet" href="/ui/app.css" />
-    <script src="/ui/app.js" defer></script>
+    <script defer src="/ui/app.js"></script>
   </head>
   <body>
-    <header>
-      <div class="brand">
-        <i aria-hidden="true">✳</i> Daisy <span>/ 项目工作台</span>
-      </div>
+    <header class="mast">
+      <div class="brand"><i aria-hidden="true">✳</i> Daisy</div>
+      <h1>项目工作台</h1>
       <div id="tools" hidden>
         <label class="sr" for="project">项目</label
         ><select id="project"></select>
@@ -21,7 +21,7 @@
     </header>
     <main id="login">
       <form id="signin">
-        <h1>打开项目工作台</h1>
+        <h2>打开项目工作台</h2>
         <label for="token">人工复核访问令牌</label>
         <input
           id="token"
@@ -29,35 +29,113 @@
           autocomplete="off"
           spellcheck="false"
           required
-        />
-        <button class="primary">连接服务</button>
+        /><button class="primary">连接服务</button>
       </form>
     </main>
     <div id="notice" role="status" aria-live="polite"></div>
-    <main id="workspace" hidden>
-      <div class="heading">
-        <div>
-          <p id="project-name"></p>
-          <h1>项目复核</h1>
+    <main id="workspace" data-pane="chat" hidden>
+      <nav class="playback" aria-label="回放导航">
+        <div class="play-row">
+          <div class="switch" aria-label="选择步进范围">
+            <button id="mode-batch">按唤醒批</button
+            ><button id="mode-message">全部消息</button>
+          </div>
+          <div class="pager">
+            <button id="prev" aria-label="上一步">←</button
+            ><output id="counter"></output
+            ><button id="next" aria-label="下一步">→</button>
+          </div>
+          <div class="ends">
+            <button id="saved">已存备注</button
+            ><button id="start">初始树</button><button id="end">末步树</button
+            ><label>定位日期 <input type="date" id="day" /></label>
+          </div>
         </div>
-        <div class="tabs" aria-label="查看内容">
-          <button id="batch-tab">消息批次</button
-          ><button id="task-tab">任务树</button>
+        <div class="scrub">
+          <input
+            id="scrub"
+            type="range"
+            min="0"
+            max="1"
+            value="0"
+            aria-label="回放进度"
+          /><span id="position"></span>
         </div>
-      </div>
+      </nav>
+      <nav class="mobile-tabs" aria-label="选择面板">
+        <button data-pane="tree">任务树</button
+        ><button data-pane="chat">原始消息</button
+        ><button data-pane="record">消息与处理</button>
+      </nav>
       <div class="layout">
-        <aside>
-          <label for="filter">查找</label
-          ><input
-            id="filter"
-            type="search"
-            placeholder="筛选标题、原文或标识"
-          />
-          <div id="list"></div>
-        </aside>
-        <article id="detail" aria-live="polite"></article>
+        <section class="pane" id="tree-pane" aria-labelledby="tree-heading">
+          <div class="pane-heading">
+            <div>
+              <h2 id="tree-heading">任务树</h2>
+              <small id="tree-count"></small>
+            </div>
+            <select id="tree-time" aria-label="任务树时点">
+              <option value="history">回放时点</option>
+              <option value="latest">最新账本</option>
+            </select>
+          </div>
+          <div class="filter-row">
+            <label for="filter" class="sr">查找任务</label
+            ><input type="search" id="filter" placeholder="查找任务" /><button
+              id="fold"
+            >
+              展开全部
+            </button>
+          </div>
+          <div id="tree" class="scroll" aria-label="任务层级"></div>
+          <section id="node-detail" aria-label="选中任务"></section>
+        </section>
+        <section class="pane" id="chat-pane" aria-labelledby="chat-heading">
+          <div class="pane-heading">
+            <div>
+              <h2 id="chat-heading">原始消息</h2>
+              <small id="chat-count"></small>
+            </div>
+          </div>
+          <label class="thread-control"
+            >话题<select id="thread" aria-label="选择原始话题"></select
+          ></label>
+          <div class="message-search">
+            <input
+              type="search"
+              id="message-search"
+              aria-label="查找项目原文或消息标识"
+              placeholder="查找原文或消息标识"
+            />
+            <div id="search-results" hidden></div>
+          </div>
+          <div id="messages" class="scroll" aria-label="话题原文"></div>
+        </section>
+        <section class="pane" id="record-pane" aria-labelledby="record-heading">
+          <div class="pane-heading">
+            <div>
+              <h2 id="record-heading">消息与处理</h2>
+              <small id="record-count"></small>
+            </div>
+          </div>
+          <article id="detail" class="scroll"></article>
+        </section>
       </div>
     </main>
+    <dialog id="task-dialog">
+      <div class="bar">
+        <h2>任务详情</h2>
+        <button id="close-task">关闭</button>
+      </div>
+      <div id="task-content"></div>
+    </dialog>
+    <dialog id="notes-dialog">
+      <div class="bar">
+        <h2>已存备注</h2>
+        <button id="close-notes">关闭</button>
+      </div>
+      <div id="notes-content"></div>
+    </dialog>
     <dialog id="dialog">
       <form id="action-form">
         <h2 id="action-title"></h2>

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -168,7 +169,14 @@ else:
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
         url = "http://127.0.0.1:" + str(http.server_port)
-        self.assertIn("消息批次", urlopen(url + "/", timeout=5).read().decode())
+        with urlopen(url + "/", timeout=5) as response:
+            document = response.read().decode()
+        # The three review panes must be present together and in reading order.
+        headings = re.findall(r"<h2\b[^>]*>\s*([^<]+?)\s*</h2>", document)
+        self.assertEqual(
+            [h for h in headings if h in ("任务树", "原始消息", "消息与处理")],
+            ["任务树", "原始消息", "消息与处理"],
+        )
         self.assertIsNone(asset("/ui/../secrets"))
         token = self.root / "token"
         token.write_text("intake")

@@ -5,8 +5,14 @@ const state = {
   token: "",
   project: "",
   data: null,
-  tab: "batch",
-  id: null,
+  mode: "batch",
+  cursor: null,
+  focus: null,
+  task: null,
+  initial: false,
+  wholeBatch: true,
+  collapsed: new Set(),
+  topicMemory: new Map(),
   run: null,
   time: null,
   clock: 0,
@@ -50,7 +56,7 @@ function date(value) {
     : new Date(value);
   return Number.isNaN(d.getTime())
     ? "—"
-    : d.toLocaleString("zh-CN", { hour12: false });
+    : d.toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
 }
 function notice(message, error = false) {
   $("notice").textContent = message;
@@ -87,8 +93,7 @@ async function refresh() {
   const data = await api(url("/snapshot"));
   if (stamp !== state.clock) return;
   state.data = data;
-  $("project-name").textContent =
-    $("project").selectedOptions[0]?.textContent || label(data.project);
+  rebuildIndex();
   render();
 }
 async function signIn(event) {
@@ -112,145 +117,542 @@ async function signIn(event) {
     notice(err.message, true);
   }
 }
-function select(tab, id = null, run = null, keepTime = false) {
-  state.tab = tab;
-  state.id = id;
-  state.run = run;
-  if (!keepTime) state.time = null;
-  $("filter").value = "";
-  render();
+const index = {};
+function topicKey(m) {
+  return JSON.stringify([
+    m.identity,
+    m.chat_id,
+    m.topic_id || m.platform_id || m.id,
+  ]);
 }
-function taskList() {
-  if (state.time == null) return all("tasks");
+function rebuildIndex() {
+  index.messages = new Map(all("messages").map((m) => [m.id, m]));
+  index.anchors = new Map(all("batches").map((b) => [b.anchor, b]));
+  index.membership = new Map(
+    all("members").map((m) => [m.message_id, byId("batches", m.batch_id)]),
+  );
+  index.topics = new Map();
+  for (const m of all("messages")) {
+    const key = topicKey(m);
+    if (!index.topics.has(key)) index.topics.set(key, []);
+    index.topics.get(key).push(m);
+  }
+  $("thread").replaceChildren();
+  for (const [key, messages] of index.topics) {
+    const root =
+      messages.find(
+        (m) =>
+          m.topic_id && (m.id === m.topic_id || m.platform_id === m.topic_id),
+      ) || messages[0];
+    $("thread").append(
+      new Option(
+        (root.text || root.id).slice(0, 35) + " · " + messages.length,
+        key,
+      ),
+    );
+  }
+}
+function sourceMessage(id) {
+  return index.messages?.get(id);
+}
+function steps(mode = state.mode) {
+  return mode === "batch"
+    ? all("batches").map((b) => b.anchor)
+    : all("messages").map((m) => m.id);
+}
+function setPane(value) {
+  $("workspace").dataset.pane = value;
+  for (const b of document.querySelectorAll(".mobile-tabs button"))
+    b.setAttribute("aria-pressed", String(b.dataset.pane === value));
+}
+function navigate(id, mode = state.mode, batchId = null, focusMember = false) {
+  const msg = sourceMessage(id);
+  if (!msg) return;
+  const own = index.membership.get(id);
+  const batch = batchId ? byId("batches", batchId) : own;
+  const nextMode = mode === "batch" && batch ? "batch" : "message";
+  const cursor = nextMode === "batch" ? batch.anchor : id;
+  if (state.cursor !== cursor || state.focus !== id) state.run = null;
+  state.wholeBatch = nextMode === "batch" && !focusMember && id === cursor;
+  state.mode = nextMode;
+  state.initial = false;
+  state.cursor = cursor;
+  state.focus = id;
+  state.task = null;
+  state.topicMemory.set(topicKey(msg), id);
+  render(true);
+}
+function jump(index) {
+  if (index === 0) {
+    state.initial = true;
+    state.cursor = null;
+    state.focus = null;
+    state.run = null;
+    state.task = null;
+    render(true);
+    return;
+  }
+  const id = steps()[index - 1];
+  if (id) navigate(id);
+}
+function changeMode(mode) {
+  if (state.mode === mode) return;
+  const own = index.membership.get(state.focus);
+  if (state.initial) {
+    state.mode = mode;
+    render();
+    return;
+  }
+  if (mode === "batch" && !own) {
+    const position = sourceMessage(state.cursor)?.seq || 0;
+    const next =
+      all("batches").find((b) => sourceMessage(b.anchor)?.seq >= position) ||
+      all("batches").at(-1);
+    if (next) navigate(next.anchor, mode);
+  } else navigate(state.focus, mode);
+}
+function clockValue(m) {
+  const raw = m?.platform_ts || m?.received;
+  const n = Number(raw);
+  if (raw == null) return null;
+  const d = Number.isFinite(n)
+    ? new Date(n < 1e11 ? n * 1000 : n)
+    : new Date(raw);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+const formatDay = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+function dayOf(m) {
+  const d = clockValue(m);
+  return d ? formatDay.format(d) : "";
+}
+function historyCutoff() {
+  if ($("tree-time").value === "latest") return null;
+  if (state.initial) {
+    // Initial seeded tasks precede the first observation, including idle projects.
+    return (
+      all("messages")[0]?.received ??
+      Math.min(...all("events").map((e) => e.created), Infinity) - 0.000001
+    );
+  }
+  const cursor = sourceMessage(state.cursor);
+  const batch = index.anchors.get(cursor?.id);
+  const first =
+    batch &&
+    all("runs").find((r) => r.batch_id === batch.id && r.reason === "mention");
+  const receipt = first && all("receipts").find((r) => r.run_id === first.id);
+  return receipt?.created ?? cursor?.received ?? null;
+}
+function scopeTasks(at) {
+  if (at == null) return all("tasks");
   const latest = new Map();
   for (const h of all("task_history")) {
-    if (h.created > state.time) continue;
-    if (!latest.has(h.task_id) || latest.get(h.task_id).version < h.version) {
+    if (
+      h.created <= at &&
+      (!latest.has(h.task_id) || latest.get(h.task_id).version < h.version)
+    )
       latest.set(h.task_id, { ...h, id: h.task_id });
-    }
   }
   return [...latest.values()];
 }
-function tasksInOrder() {
-  const rows = taskList(),
-    ids = new Set(rows.map((r) => r.id)),
-    seen = new Set(),
-    result = [];
-  const children = new Map();
-  for (const row of rows) {
-    const parent = ids.has(row.parent_id) ? row.parent_id : null;
-    if (!children.has(parent)) children.set(parent, []);
-    children.get(parent).push(row);
-  }
-  function visit(row, depth) {
-    if (seen.has(row.id)) return;
-    seen.add(row.id);
-    result.push({ ...row, depth });
-    for (const child of children.get(row.id) || []) visit(child, depth + 1);
-  }
-  for (const top of children.get(null) || []) visit(top, 0);
-  for (const missing of rows) visit(missing, 0);
-  return result;
+function runsFor(b) {
+  return b
+    ? all("runs")
+        .filter((r) => r.batch_id === b.id)
+        .sort((a, b) => a.created - b.created)
+    : [];
 }
-function sourceMessage(id) {
-  return byId("messages", id);
+function activeFor(b) {
+  const runs = runsFor(b);
+  return runs.find((r) => r.id === state.run) || runs[0];
+}
+function relevant(b) {
+  return b && sourceMessage(b.anchor)?.seq <= sourceMessage(state.cursor)?.seq;
+}
+function focusedActions(b, whole = false) {
+  if (!relevant(b)) return [];
+  const active = activeFor(b);
+  const receipt = all("receipts").find((r) => r.run_id === active?.id);
+  if (whole) return receipt?.actions || [];
+  const d = receipt?.dispositions?.find((d) => d.message_id === state.focus);
+  return (receipt?.actions || []).filter((a) => d?.actions?.includes(a.ref));
+}
+function renderTree(reveal) {
+  const rows = scopeTasks(state.time),
+    nodes = new Map(rows.map((t) => [t.id, t])),
+    children = new Map(),
+    root = [];
+  const impacts = new Map();
+  for (const action of focusedActions(
+    index.membership.get(state.focus),
+    state.wholeBatch,
+  )) {
+    if (impacts.get(action.task_id) !== "create")
+      impacts.set(action.task_id, action.kind);
+  }
+  const affected = [...impacts.keys()];
+  for (const id of affected) {
+    let parent = nodes.get(id)?.parent_id;
+    while (parent) {
+      if (!impacts.has(parent)) impacts.set(parent, "path");
+      parent = nodes.get(parent)?.parent_id;
+    }
+  }
+  for (const t of rows) {
+    if (!nodes.has(t.parent_id)) root.push(t);
+    else {
+      if (!children.has(t.parent_id)) children.set(t.parent_id, []);
+      children.get(t.parent_id).push(t);
+    }
+  }
+  if (reveal) {
+    state.task =
+      affected.find((id) => nodes.has(id)) ||
+      (nodes.has(state.task) ? state.task : null);
+    for (const tid of impacts.keys()) {
+      let t = nodes.get(tid);
+      while (t?.parent_id) {
+        state.collapsed.delete(t.parent_id);
+        t = nodes.get(t.parent_id);
+      }
+    }
+  }
+  const tree = $("tree"),
+    query = $("filter").value.toLowerCase().trim();
+  const visible = new Set();
+  if (query) {
+    for (const t of rows)
+      if ((t.title + " " + t.id).toLowerCase().includes(query)) {
+        let node = t;
+        while (node && !visible.has(node.id)) {
+          visible.add(node.id);
+          node = nodes.get(node.parent_id);
+        }
+      }
+  }
+  tree.replaceChildren();
+  $("tree-count").textContent = rows.length + " 个任务";
+  $("fold").disabled = !children.size;
+  const unfolded = [...children.keys()].every((id) => !state.collapsed.has(id));
+  $("fold").textContent = unfolded ? "折叠全部" : "展开全部";
+  $("fold").onclick = () => {
+    state.collapsed = new Set(unfolded ? children.keys() : []);
+    renderTree(false);
+  };
+  function branch(t, depth) {
+    if (query && !visible.has(t.id)) return;
+    const row = el("div", null, "tree-row");
+    row.dataset.task = t.id;
+    const kind = impacts.get(t.id);
+    if (kind) {
+      row.dataset.impact = kind;
+      row.classList.add(kind === "path" ? "traced" : "affected");
+    }
+    if (state.task === t.id) row.classList.add("chosen");
+    row.style.setProperty("--depth", String(Math.min(depth, 10)));
+    const kids = children.get(t.id) || [],
+      open = query || !state.collapsed.has(t.id);
+    if (kids.length) {
+      const fold = button(
+        open ? "▾" : "▸",
+        () => {
+          if (open) state.collapsed.add(t.id);
+          else state.collapsed.delete(t.id);
+          renderTree(false);
+        },
+        "fold",
+      );
+      fold.setAttribute("aria-expanded", String(Boolean(open)));
+      fold.setAttribute("aria-label", (open ? "折叠" : "展开") + t.title);
+      row.append(fold);
+    } else row.append(el("span", "·", "leaf"));
+    const item = button(
+      t.title,
+      () => {
+        state.task = t.id;
+        renderTree(false);
+      },
+      "tree-title",
+    );
+    item.setAttribute("aria-pressed", String(state.task === t.id));
+    row.append(item);
+    if (impacts.has(t.id))
+      row.append(el("small", kindName(impacts.get(t.id)), "impact"));
+    tree.append(row);
+    if (open) for (const kid of kids) branch(kid, depth + 1);
+  }
+  for (const t of root) branch(t, 0);
+  if (!tree.childElementCount)
+    tree.append(
+      el("p", query ? "没有匹配的任务" : "此时尚无任务记录", "empty"),
+    );
+  const box = $("node-detail"),
+    selected = nodes.get(state.task);
+  box.replaceChildren();
+  box.hidden = !selected;
+  if (!selected) return;
+  box.append(
+    el("h3", selected.title),
+    el("p", selected.id + " · 版本 " + selected.version, "meta"),
+  );
+  const changes = all("events").filter(
+    (e) =>
+      e.task_id === selected.id &&
+      (state.time == null || e.created <= state.time),
+  );
+  const history = el("details");
+  history.open = true;
+  history.append(el("summary", "事件时间线 · " + changes.length));
+  for (const event of [...changes].reverse()) {
+    const card = el("div", null, "history");
+    card.append(
+      el("small", kindName(event.kind) + " · " + date(event.created)),
+      el("p", event.body),
+    );
+    for (const s of all("sources").filter((s) => s.event_id === event.id))
+      card.append(linkMessage(s.message_id));
+    history.append(card);
+  }
+  box.append(history);
+  box.append(
+    button("查看任务详情", () => openTask(selected.id, state.time), "link"),
+  );
+}
+function kindName(k) {
+  return (
+    {
+      create: "新建",
+      follow: "跟进",
+      correct: "更正",
+      reuse: "沿用",
+      path: "路径",
+    }[k] || k
+  );
+}
+function openTask(id, at = null) {
+  state.dialogTask = id;
+  state.dialogTime = at;
+  const task = scopeTasks(at).find((x) => x.id === id);
+  if (!task) return;
+  const box = $("task-content");
+  box.replaceChildren();
+  if (at != null)
+    box.append(button("查看最新任务详情", () => openTask(id, null), "link"));
+  taskDetail(box, task, at);
+  $("task-dialog").dataset.task = id;
+  if (!$("task-dialog").open) $("task-dialog").showModal();
 }
 function linkTask(id, at = null) {
-  const history =
-    at === null
-      ? null
-      : all("task_history")
-          .filter((h) => h.task_id === id && h.created <= at)
-          .sort((a, b) => b.version - a.version)[0];
-  const task = history || byId("tasks", id);
+  const atTask = scopeTasks(at).find((t) => t.id === id) || byId("tasks", id);
   return button(
-    task ? label(task) : id,
+    atTask ? label(atTask) : id,
     () => {
-      state.time = at;
-      select("task", id, null, true);
+      if ($("task-dialog").open) {
+        openTask(id, at);
+        return;
+      }
+      if (!scopeTasks(state.time).some((t) => t.id === id)) {
+        $("tree-time").value = "latest";
+        state.time = null;
+      }
+      state.task = id;
+      let parent = atTask?.parent_id;
+      while (parent) {
+        state.collapsed.delete(parent);
+        parent = byId("tasks", parent)?.parent_id;
+      }
+      renderTree(false);
+      setPane("tree");
+      const row = [...$("tree").querySelectorAll("[data-task]")].find(
+        (node) => node.dataset.task === id,
+      );
+      if (row) row.scrollIntoView({ block: "nearest" });
     },
     "link",
   );
 }
 function linkMessage(id) {
   const msg = sourceMessage(id);
-  return button(
+  const node = button(
     msg ? (msg.text || id).slice(0, 110) : id,
-    () => select("message", id),
+    () => {
+      if ($("task-dialog").open) $("task-dialog").close();
+      const owner = index.membership.get(id);
+      navigate(id, owner ? "batch" : "message", owner?.id, true);
+      setPane("chat");
+    },
     "link",
   );
+  node.dataset.message = id;
+  return node;
 }
-function render() {
-  if (!state.data) return;
-  for (const tab of ["batch", "task", "message"])
-    $(tab + "-tab").setAttribute("aria-pressed", String(state.tab === tab));
-  const task = state.tab === "task",
-    message = state.tab === "message";
-  const rows = task
-    ? tasksInOrder()
-    : [...all(message ? "messages" : "batches")].reverse();
-  if (!rows.some((row) => row.id === state.id)) state.id = rows[0]?.id || null;
-  const query = $("filter").value.trim().toLowerCase();
-  const menu = $("list");
-  menu.replaceChildren();
-  if (task && state.time !== null)
-    menu.append(
-      button(
-        "返回当前任务树",
-        () => {
-          state.time = null;
-          render();
-        },
-        "link",
-      ),
-    );
-  for (const row of rows) {
-    const name = task
-      ? label(row)
-      : message
-        ? row.text
-        : sourceMessage(row.anchor)?.text;
-    const meta = task
-      ? (row.status || "任务") + " · v" + row.version
-      : date(row.created || row.platform_ts || row.received);
-    if (
-      ![name, row.id, meta].some((v) =>
-        String(v || "")
-          .toLowerCase()
-          .includes(query),
-      )
-    )
-      continue;
+function renderMessages(reveal) {
+  const message = sourceMessage(state.focus),
+    key = message ? topicKey(message) : null;
+  const list = $("messages");
+  list.replaceChildren();
+  const rows = index.topics.get(key) || [];
+  $("thread").value = key || "";
+  $("chat-count").textContent = rows.length + " 条话题原文";
+  let oldDay = "",
+    chosen;
+  for (const m of rows) {
+    const day = dayOf(m);
+    if (day !== oldDay) {
+      list.append(el("p", day, "daymark"));
+      oldDay = day;
+    }
+    const on = m.id === state.focus;
     const node = button(
       "",
       () => {
-        state.id = row.id;
-        state.run = null;
-        render();
+        navigate(m.id, state.mode, null, true);
+        setPane("record");
       },
-      "item" + (row.id === state.id ? " selected" : ""),
+      "bubble" + (on ? " current" : ""),
     );
-    const caption = name || row.id;
-    node.append(
-      el("b", caption.length > 75 ? caption.slice(0, 75) + "…" : caption),
-      el("small", meta),
+    node.dataset.message = m.id;
+    node.setAttribute("aria-current", String(on));
+    const head = el("div", null, "bubble-head");
+    head.append(
+      el("b", m.sender || "未知发送者"),
+      el("small", date(m.platform_ts || m.received)),
     );
-    if (task)
-      node.style.paddingInlineStart = Math.min(row.depth, 12) * 13 + 8 + "px";
-    menu.append(node);
+    node.append(head);
+    const reply = sourceMessage(m.reply_to);
+    if (reply)
+      node.append(
+        el("span", "回复 · " + (reply.text || reply.id).slice(0, 80), "quote"),
+      );
+    node.append(el("span", m.text || "（无文本）", "bubble-text"));
+    if (index.anchors.has(m.id)) node.append(el("small", "唤醒", "badge"));
+    list.append(node);
+    if (on) chosen = node;
   }
-  if (!menu.childNodes.length)
-    menu.append(el("p", "没有符合条件的记录", "muted"));
+  if (!rows.length) list.append(el("p", "此时尚未选中原始消息", "empty"));
+  if (reveal && chosen)
+    requestAnimationFrame(() => {
+      if (chosen.isConnected && list.clientHeight)
+        list.scrollTop +=
+          chosen.getBoundingClientRect().top -
+          list.getBoundingClientRect().top -
+          (list.clientHeight - chosen.offsetHeight) / 2;
+    });
+}
+function render(reveal = false) {
+  if (!state.data) return;
+  if (!state.initial && !sourceMessage(state.focus)) {
+    const first = steps()[0] || all("messages")[0]?.id;
+    if (first) {
+      state.focus = first;
+      state.cursor = first;
+      state.wholeBatch = index.anchors.has(first);
+      if (!index.anchors.has(first)) state.mode = "message";
+    } else state.initial = true;
+    reveal = true;
+  }
+  const options = steps(),
+    i = state.initial ? 0 : options.indexOf(state.cursor) + 1,
+    msg = sourceMessage(state.focus);
+  const own = msg && index.membership.get(msg.id);
+  state.time = historyCutoff();
+  $("mode-batch").setAttribute("aria-pressed", String(state.mode === "batch"));
+  $("mode-message").setAttribute(
+    "aria-pressed",
+    String(state.mode === "message"),
+  );
+  $("mode-batch").disabled = !all("batches").length;
+  $("mode-message").disabled = !all("messages").length;
+  $("counter").textContent =
+    i === 0
+      ? "回放初态"
+      : (state.mode === "batch" ? "唤醒批 " : "消息 ") +
+        i +
+        " / " +
+        options.length;
+  $("prev").disabled = i === 0;
+  $("next").disabled = i >= options.length;
+  $("scrub").max = String(options.length);
+  $("scrub").value = String(i);
+  $("scrub").disabled = !options.length;
+  $("day").value = dayOf(sourceMessage(state.cursor));
+  $("position").textContent = state.initial
+    ? "初始树"
+    : "消息 #" + sourceMessage(state.cursor)?.seq;
+  $("record-count").textContent = msg ? "当前原文 #" + msg.seq : "回放初态";
+  renderTree(reveal);
+  renderMessages(reveal);
   const detail = $("detail");
   detail.replaceChildren();
-  const row = rows.find((r) => r.id === state.id);
-  if (!row) {
-    detail.append(el("h2", "暂无记录"));
+  detail.dataset.message = msg?.id || "";
+  detail.dataset.batch = own?.id || "";
+  if (!msg) {
+    detail.append(el("p", "选择一步回放以查看原文与处置。", "empty"));
+  } else {
+    inspectMessage(detail, msg, own);
+    if (relevant(own)) batchDetail(detail, own);
+    notes(detail, "message", msg.id);
+  }
+  if (reveal) detail.scrollTop = 0;
+  if ($("task-dialog").open && state.dialogTask)
+    openTask(state.dialogTask, state.dialogTime);
+}
+function inspectMessage(parent, msg, batch) {
+  const fold = el("details");
+  fold.append(
+    el("summary", "原文与消息标识"),
+    el("p", msg.text, "original"),
+    el("p", msg.id + " · " + date(msg.platform_ts || msg.received), "meta"),
+  );
+  parent.append(fold);
+  if (!batch) {
+    parent.append(el("h3", "本步没有终态处置"));
     return;
   }
-  if (task) taskDetail(detail, row);
-  else if (message) messageDetail(detail, row);
-  else batchDetail(detail, row);
+  if (!relevant(batch)) {
+    parent.append(
+      el("h3", "截至本步尚待判断"),
+      button(
+        "查看后续处置批",
+        () => navigate(msg.id, "batch", batch.id, true),
+        "link",
+      ),
+    );
+    return;
+  }
+  const active = activeFor(batch),
+    receipt = all("receipts").find((r) => r.run_id === active?.id);
+  const disposition = receipt?.dispositions.find(
+    (d) => d.message_id === msg.id,
+  );
+  const actions = focusedActions(batch);
+  parent.append(
+    el(
+      "h3",
+      !disposition
+        ? "等待处置"
+        : disposition.noop
+          ? "本条处置 · 略过"
+          : "本条处置 · 已登记",
+    ),
+  );
+  if (disposition?.noop) parent.append(el("p", disposition.noop, "note"));
+  for (const act of actions) {
+    const card = el("div", null, "history");
+    card.append(
+      el("small", kindName(act.kind)),
+      linkTask(act.task_id, receipt?.created),
+    );
+    const event = byId("events", act.event_id);
+    if (event) card.append(el("p", event.body));
+    for (const s of all("sources").filter((s) => s.event_id === act.event_id))
+      card.append(linkMessage(s.message_id));
+    parent.append(card);
+  }
 }
 function notes(parent, kind, id) {
   const box = section(parent, "人工备注");
@@ -274,44 +676,7 @@ function notes(parent, kind, id) {
       ),
     );
 }
-function messageDetail(parent, row) {
-  parent.append(
-    el("h2", "消息原文"),
-    el("div", row.id + " · " + date(row.platform_ts || row.received), "meta"),
-    el("div", row.text || "（无文本）", "msg"),
-    el(
-      "p",
-      "发送者 " +
-        (row.sender || "未知") +
-        " · 话题 " +
-        (row.topic_id || "未识别"),
-      "meta",
-    ),
-  );
-  const sources = section(parent, "关联的任务和事件");
-  const links = all("sources").filter((s) => s.message_id === row.id);
-  for (const source of links) {
-    const ev = byId("events", source.event_id);
-    if (!ev) continue;
-    const p = el("div", null, "history");
-    p.append(
-      linkTask(ev.task_id),
-      el("p", ev.body),
-      el("small", date(ev.created)),
-    );
-    sources.append(p);
-  }
-  if (!links.length) sources.append(el("p", "尚未关联任务事件", "muted"));
-  const batch = section(parent, "归属批次");
-  const members = all("members").filter((m) => m.message_id === row.id);
-  for (const member of members)
-    batch.append(
-      button(member.batch_id, () => select("batch", member.batch_id), "link"),
-    );
-  if (!members.length) batch.append(el("p", "未进入批次", "muted"));
-  notes(parent, "message", row.id);
-}
-function taskDetail(parent, row) {
+function taskDetail(parent, row, asOf = null) {
   parent.append(
     el("h2", label(row)),
     el(
@@ -320,17 +685,15 @@ function taskDetail(parent, row) {
       "meta",
     ),
   );
-  if (state.time !== null)
-    parent.append(el("p", "历史时点 " + date(state.time), "pill"));
+  if (asOf !== null) parent.append(el("p", "历史时点 " + date(asOf), "pill"));
   if (row.parent_id) {
     const p = el("p", "父任务 ");
-    p.append(linkTask(row.parent_id, state.time));
+    p.append(linkTask(row.parent_id, asOf));
     parent.append(p);
   }
   const events = section(parent, "事件与原话");
   const relevant = all("events").filter(
-    (e) =>
-      e.task_id === row.id && (state.time === null || e.created <= state.time),
+    (e) => e.task_id === row.id && (asOf === null || e.created <= asOf),
   );
   for (const ev of [...relevant].reverse()) {
     const card = el("div", null, "history");
@@ -344,7 +707,7 @@ function taskDetail(parent, row) {
     for (const s of all("sources").filter((s) => s.event_id === ev.id))
       card.append(linkMessage(s.message_id));
     if (ev.supersedes) card.append(el("small", "更正自 " + ev.supersedes));
-    if (state.time === null && can("corrections"))
+    if (asOf === null && can("corrections"))
       card.append(
         button(
           "更正事件归属",
@@ -380,7 +743,7 @@ function taskDetail(parent, row) {
     events.append(card);
   }
   if (!relevant.length) events.append(el("p", "该时点没有已登记事件", "muted"));
-  if (state.time === null) {
+  if (asOf === null) {
     if (can("corrections"))
       parent.append(
         button("提交正式更正", () =>
@@ -490,10 +853,8 @@ function batchDetail(parent, row) {
     b.append(linkMessage(anchor.id));
     parent.append(b);
   }
-  const runs = all("runs")
-    .filter((r) => r.batch_id === row.id)
-    .sort((a, b) => b.created - a.created);
-  const active = runs.find((r) => r.id === state.run) || runs[0];
+  const runs = runsFor(row);
+  const active = activeFor(row);
   state.run = active?.id;
   const receipts = all("receipts"),
     receipt = receipts.find((r) => r.run_id === state.run);
@@ -542,8 +903,10 @@ function batchDetail(parent, row) {
         button(
           "查看处理开始时的任务树",
           () => {
+            $("tree-time").value = "history";
             state.time = active.started;
-            select("task", null, null, true);
+            renderTree(false);
+            setPane("tree");
           },
           "link",
         ),
@@ -648,10 +1011,10 @@ $("action-form").onsubmit = async (event) => {
   } catch (err) {
     $("form-error").textContent = err.message;
     if (err.status === 409) {
-      const oldTask = byId("tasks", state.id);
+      const oldTask = byId("tasks", state.dialogTask);
       try {
         await refresh();
-        const newest = byId("tasks", state.id);
+        const newest = byId("tasks", state.dialogTask);
         if (oldTask && newest)
           $("form-error").textContent +=
             "。任务现为 v" +
@@ -674,12 +1037,40 @@ $("sync").onclick = () =>
   refresh()
     .then(() => notice("已刷新"))
     .catch((e) => notice(e.message, true));
+function resetView() {
+  state.data = null;
+  state.mode = "batch";
+  state.cursor = null;
+  state.focus = null;
+  state.task = null;
+  state.run = null;
+  state.time = null;
+  state.initial = false;
+  state.dialogTask = null;
+  state.topicMemory.clear();
+  state.collapsed.clear();
+  $("message-search").value = "";
+  searchMessages();
+  $("filter").value = "";
+  $("tree-time").value = "history";
+  setPane("chat");
+  for (const id of [
+    "tree",
+    "messages",
+    "detail",
+    "node-detail",
+    "task-content",
+    "notes-content",
+    "thread",
+  ])
+    $(id).replaceChildren();
+  for (const id of ["task-dialog", "notes-dialog", "dialog"])
+    if ($(id).open) $(id).close();
+}
 $("exit").onclick = () => {
   state.clock++;
   state.token = "";
-  state.data = null;
-  $("detail").replaceChildren();
-  $("list").replaceChildren();
+  resetView();
   $("workspace").hidden = true;
   $("tools").hidden = true;
   $("login").hidden = false;
@@ -687,17 +1078,120 @@ $("exit").onclick = () => {
 };
 $("project").onchange = () => {
   state.project = $("project").value;
-  state.id = null;
-  state.run = null;
-  state.time = null;
-  state.data = null;
-  $("list").replaceChildren();
-  $("detail").replaceChildren();
+  resetView();
   refresh().catch((e) => notice(e.message, true));
 };
-$("filter").oninput = render;
-const messagesTab = button("消息原文", () => select("message"));
-messagesTab.id = "message-tab";
-$("task-tab").after(messagesTab);
-$("task-tab").onclick = () => select("task");
-$("batch-tab").onclick = () => select("batch");
+$("filter").oninput = () => renderTree(false);
+$("tree-time").onchange = () => {
+  state.time = historyCutoff();
+  renderTree(false);
+};
+function searchMessages() {
+  const query = $("message-search").value.trim().toLowerCase(),
+    box = $("search-results");
+  box.replaceChildren();
+  box.hidden = !query;
+  if (!query) return;
+  const matches = all("messages").filter((m) =>
+    [m.text, m.id, m.platform_id].some((v) =>
+      (v || "").toLowerCase().includes(query),
+    ),
+  );
+  box.append(
+    el(
+      "p",
+      matches.length +
+        " 条匹配原文" +
+        (matches.length > 60 ? " · 显示前 60 条" : ""),
+      "meta",
+    ),
+  );
+  for (const m of matches.slice(0, 60)) {
+    const b = button(
+      "#" + m.seq + " · " + (m.text || m.id).slice(0, 95),
+      () => {
+        $("message-search").value = "";
+        searchMessages();
+        const batch = index.membership.get(m.id);
+        navigate(m.id, batch ? "batch" : "message", batch?.id, true);
+        setPane("record");
+      },
+      "match",
+    );
+    box.append(b);
+  }
+}
+$("message-search").oninput = searchMessages;
+$("thread").onchange = () => {
+  const key = $("thread").value,
+    group = index.topics.get(key) || [];
+  const previous = sourceMessage(state.topicMemory.get(key));
+  const root = group.find(
+    (m) => m.topic_id && (m.id === m.topic_id || m.platform_id === m.topic_id),
+  );
+  if (group.length) navigate((previous || root || group[0]).id, "message");
+};
+$("close-task").onclick = () => $("task-dialog").close();
+$("close-notes").onclick = () => $("notes-dialog").close();
+$("saved").onclick = () => {
+  const box = $("notes-content");
+  box.replaceChildren();
+  for (const n of [...all("notes")].reverse()) {
+    const card = el("div", null, "note");
+    card.append(el("p", n.body), el("small", date(n.created)));
+    const goto = () => {
+      if (n.kind === "task") openTask(n.target_id, null);
+      else if (n.kind === "message") navigate(n.target_id, "message");
+      else if (n.kind === "batch") {
+        const b = byId("batches", n.target_id);
+        if (b) navigate(b.anchor, "batch");
+      }
+    };
+    if (["task", "message", "batch"].includes(n.kind))
+      card.append(
+        button(
+          "打开关联记录",
+          () => {
+            $("notes-dialog").close();
+            goto();
+          },
+          "link",
+        ),
+      );
+    box.append(card);
+  }
+  if (!box.childElementCount) box.append(el("p", "暂无备注", "empty"));
+  $("notes-dialog").showModal();
+};
+$("mode-batch").onclick = () => changeMode("batch");
+$("mode-message").onclick = () => changeMode("message");
+$("start").onclick = () => jump(0);
+$("end").onclick = () => jump(steps().length);
+$("prev").onclick = () => jump(Number($("scrub").value) - 1);
+$("next").onclick = () => jump(Number($("scrub").value) + 1);
+$("scrub").oninput = () => jump(Number($("scrub").value));
+$("day").onchange = () => {
+  const d = $("day").value,
+    id = steps().find((id) => dayOf(sourceMessage(id)) === d);
+  if (id) navigate(id);
+  else {
+    notice("所选日期没有对应的回放步骤");
+    $("day").value = dayOf(sourceMessage(state.cursor));
+  }
+};
+for (const b of document.querySelectorAll(".mobile-tabs button"))
+  b.onclick = () => setPane(b.dataset.pane);
+document.addEventListener("keydown", (ev) => {
+  if (
+    !state.data ||
+    document.querySelector("dialog[open]") ||
+    ev.target.closest("input,select,textarea,[contenteditable]")
+  )
+    return;
+  const id = { ArrowLeft: "prev", ArrowRight: "next" }[ev.key];
+  if (id && !$(id).disabled) {
+    ev.preventDefault();
+    $(id).click();
+  }
+});
+setPane("chat");
