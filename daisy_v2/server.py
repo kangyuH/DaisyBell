@@ -1,0 +1,528 @@
+"""Daisy HTTP service. External agents use stateless Streamable HTTP MCP."""
+
+import argparse
+import hmac
+import json
+import logging
+import os
+import sqlite3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from .store import Problem, Store, digest, fail, need, packed
+
+STRING = {"type": "string"}
+INTEGER = {"type": "integer"}
+BOOLEAN = {"type": "boolean"}
+STRINGS = {"type": "array", "items": STRING}
+ACTION = {
+    "type": "object",
+    "properties": {
+        "ref": STRING,
+        "kind": {"enum": ["create", "follow", "reuse", "correct"]},
+        "body": STRING,
+        "sources": STRINGS,
+        "title": STRING,
+        "task_id": STRING,
+        "version": INTEGER,
+        "parent_id": {"type": ["string", "null"]},
+        "status": STRING,
+        "parent_ref": STRING,
+        "event_id": STRING,
+    },
+    "required": ["ref", "kind", "sources"],
+}
+DISPOSITION = {
+    "type": "object",
+    "properties": {"message_id": STRING, "actions": STRINGS, "noop": STRING},
+    "required": ["message_id"],
+}
+
+
+def spec(roles, description, required, **props):
+    return (
+        roles.split(),
+        {
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {"project": STRING, **props},
+                "required": ["project", *required.split()],
+                "additionalProperties": False,
+            },
+        },
+    )
+
+
+TOOLS = {
+    "queue_list": spec(
+        "daemon",
+        "List eligible candidates in the specified project and queue.",
+        "",
+        queue=STRING,
+    ),
+    "queue_claim": spec(
+        "daemon",
+        "Claim the candidate selected by the caller; starts a bounded lease.",
+        "run_id owner",
+        run_id=STRING,
+        owner=STRING,
+        product=STRING,
+        skill_version=STRING,
+    ),
+    "queue_attempt": spec(
+        "daemon",
+        "Record safe metadata for the current leased runtime attempt. "
+        "Do not send raw host output, credentials or exception text.",
+        "run_id lease_token phase",
+        run_id=STRING,
+        lease_token=STRING,
+        phase=STRING,
+        product=STRING,
+        skill_version=STRING,
+        session_id=STRING,
+        outcome=STRING,
+        exit_code=INTEGER,
+    ),
+    "queue_renew": spec(
+        "daemon",
+        "Renew your current lease.",
+        "run_id lease_token",
+        run_id=STRING,
+        lease_token=STRING,
+    ),
+    "queue_release": spec(
+        "daemon",
+        "Release for retry or mark terminal failure.",
+        "run_id lease_token",
+        run_id=STRING,
+        lease_token=STRING,
+        error=STRING,
+        terminal=BOOLEAN,
+    ),
+    "queue_finish": spec(
+        "daemon",
+        "Confirm the queue item after durable business commit.",
+        "run_id lease_token",
+        run_id=STRING,
+        lease_token=STRING,
+    ),
+    "dispatch_result": spec(
+        "daemon dispatcher",
+        "Read durable business receipt or null and queue state.",
+        "run_id",
+        run_id=STRING,
+    ),
+    "batch_context": spec(
+        "dispatcher",
+        "Read all frozen members page by page before deciding.",
+        "batch_id",
+        batch_id=STRING,
+        offset=INTEGER,
+        limit=INTEGER,
+    ),
+    "run_context": spec(
+        "dispatcher",
+        "Read invocation, operator request and previous receipt.",
+        "run_id",
+        run_id=STRING,
+    ),
+    "project_context": spec(
+        "dispatcher",
+        "Read the versioned project knowledge for this processing request.",
+        "",
+    ),
+    "task_tree": spec(
+        "dispatcher", "Read tasks, hierarchy and optimistic concurrency versions.", ""
+    ),
+    "task_detail": spec(
+        "dispatcher",
+        "Read task, event history and supporting message source IDs.",
+        "task_id",
+        task_id=STRING,
+    ),
+    "message_context": spec(
+        "dispatcher",
+        "Read a visible message and preceding same-topic history.",
+        "message_id",
+        message_id=STRING,
+        before_seq=INTEGER,
+    ),
+    "topic_history": spec(
+        "dispatcher",
+        "Request platform history for this sealed topic up to the originally observed cutoff.",
+        "batch_id",
+        batch_id=STRING,
+        page_token=STRING,
+    ),
+    "apply_decision": spec(
+        "dispatcher",
+        "Atomically commit a complete batch decision. Each action uses local ref, kind, body, sources. "
+        "For create supply title and optional parent_id/parent_ref. For follow supply task_id and version. "
+        "On rerun, reuse an existing event with event_id or correct it using target task_id/version and original event_id. "
+        "Each member must declare its linked refs or a nonempty noop reason.",
+        "run_id key actions dispositions",
+        run_id=STRING,
+        key=STRING,
+        actions={"type": "array", "items": ACTION},
+        dispositions={"type": "array", "items": DISPOSITION},
+    ),
+    "send_message": spec(
+        "sender",
+        "Explicitly send or reply via the project's configured platform identity.",
+        "key text",
+        key=STRING,
+        text=STRING,
+        reply_to=STRING,
+        binding_chat_id=STRING,
+        binding_identity=STRING,
+    ),
+}
+
+
+def verify_args(schema, args):
+    if (
+        not isinstance(args, dict)
+        or set(schema["required"]) - args.keys()
+        or args.keys() - schema["properties"].keys()
+    ):
+        fail("invalid_input", "missing or unexpected tool arguments")
+    types = {"string": str, "integer": int, "boolean": bool, "array": list}
+    for name, value in args.items():
+        kind = schema["properties"][name]["type"]
+        if type(value) is not types[kind]:
+            fail("invalid_input", f"{name}: expected {kind}")
+
+
+class Application:
+    def __init__(self, config):
+        self.config = config
+        self.store = Store(
+            config["db"], config["projects"], config.get("lease_seconds", 90)
+        )
+        self.tokens = config["tokens"]
+        if any(
+            not t
+            or not isinstance(v, dict)
+            or not set(v["projects"]) <= config["projects"].keys()
+            or v["role"] not in {"human", "daemon", "ingress", "sender"}
+            for t, v in self.tokens.items()
+        ):
+            raise ValueError("invalid credentials configuration")
+
+    def auth(self, token):
+        if not token:
+            fail("unauthorized", "bearer token required", 401)
+        for key, specification in self.tokens.items():
+            if hmac.compare_digest(key.encode(), token.encode()):
+                return dict(
+                    specification, actor=specification.get("actor") or digest(key)[:16]
+                )
+        sess = self.store.find_session(token)
+        if not sess:
+            fail("unauthorized", "unknown or expired credential", 401)
+        return {
+            "role": "dispatcher",
+            "actor": "dispatcher",
+            "projects": [sess["project"]],
+        }
+
+    @staticmethod
+    def project(auth, project):
+        if project not in auth["projects"]:
+            fail("forbidden", "project is outside authorization", 403)
+
+    def gateway_call(self, name, args):
+        try:
+            from daisy_lark import gateway
+        except ImportError:
+            fail("integration_unavailable", "platform transport not installed", 503)
+        try:
+            return getattr(gateway, name)(**args)
+        except gateway.LarkError as exc:
+            fail("platform_error", str(exc), getattr(exc, "status", 502))
+
+    def send(self, project, actor, a):
+        target = self.store.send_args(
+            project,
+            a.get("binding_chat_id"),
+            a.get("reply_to"),
+            a.get("binding_identity"),
+        )
+        return self.gateway_call(
+            "send",
+            dict(
+                db_path=self.store.path,
+                project_id=project,
+                actor=actor,
+                key=need(a.get("key"), "key"),
+                text=need(a.get("text"), "text"),
+                **target,
+            ),
+        )
+
+    def call(self, auth, token, name, args):
+        tool = TOOLS.get(name)
+        if not tool or auth["role"] not in tool[0]:
+            fail("forbidden", "tool unavailable for this role", 403)
+        verify_args(tool[1]["inputSchema"], args)
+        project = args["project"]
+        self.project(auth, project)
+        if auth["role"] == "daemon":
+            return self.store.queue(name, args, auth["actor"])
+        if name == "send_message":
+            return self.send(project, auth["actor"], args)
+        if name == "topic_history":
+            data = self.store.topic_args(project, token, args["batch_id"])
+            return self.gateway_call(
+                "history", dict(**data, page_token=args.get("page_token"))
+            )
+        if name == "apply_decision":
+            return self.store.apply_decision(args, token)
+        return self.store.read_session(name, args, token)
+
+    def api(self, method, parts, auth, a):
+        if parts == ["events"] and method == "POST" and auth["role"] == "ingress":
+            return self.store.ingest(a, auth["projects"])
+        if auth["role"] != "human":
+            fail("forbidden", "human credential required", 403)
+        if method == "GET" and parts == ["projects"]:
+            return {
+                "projects": [
+                    {"id": p, "title": self.config["projects"][p].get("title", p)}
+                    for p in auth["projects"]
+                ]
+            }
+        if len(parts) < 3 or parts[0] != "projects":
+            fail("not_found", "unknown API path", 404)
+        project, resource = parts[1:3]
+        self.project(auth, project)
+        permissions = auth.get(
+            "permissions", ["read", "notes", "reruns", "corrections", "retries"]
+        )
+        if method == "POST" and len(parts) == 3:
+            if resource not in permissions:
+                fail("forbidden", "operation not permitted", 403)
+            if resource == "send":
+                return self.send(project, auth["actor"], a)
+            return self.store.human_write(resource, project, a, auth["actor"])
+        if method != "GET" or "read" not in permissions:
+            fail("forbidden", "read permission required", 403)
+        data = self.store.snapshot(project)
+        if len(parts) == 3 and resource == "snapshot":
+            return dict(data, permissions=permissions)
+        if resource not in {"tasks", "messages", "batches", "runs", "events", "notes"}:
+            fail("not_found", "unknown resource", 404)
+        if len(parts) == 3:
+            return {resource: data[resource]}
+        if len(parts) == 4:
+            oid = parts[3]
+            for item in data[resource]:
+                if item["id"] == oid:
+                    if resource == "tasks":
+                        with self.store.connection() as db:
+                            return self.store.task_detail(db, project, oid)
+                    return item
+        fail("not_found", "resource not found", 404)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Daisy/2"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # Do not log paths, bearer tokens, operator text or platform payloads.
+        pass
+
+    def reply(self, status, body=None, ctype="application/json; charset=utf-8"):
+        if body is None:
+            raw = b""
+        elif isinstance(body, bytes):
+            raw = body
+        else:
+            raw = packed(body).encode()
+        self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if raw:
+            self.wfile.write(raw)
+
+    def mcp(self, auth, token, req):
+        if req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            return self.reply(
+                400,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req.get("id"),
+                    "error": {"code": -32600, "message": "invalid request"},
+                },
+            )
+        method = req["method"]
+        if "id" not in req:
+            return self.reply(202)
+        params = req.get("params", {})
+        if not isinstance(params, dict):
+            return self.rpc_error(req, -32602, "invalid parameters")
+        if method == "initialize":
+            versions = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+            v = params.get("protocolVersion")
+            result = {
+                "protocolVersion": v if v in versions else "2025-06-18",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "Daisy", "version": "2"},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {
+                "tools": [
+                    dict(name=n, **tool)
+                    for n, (roles, tool) in TOOLS.items()
+                    if auth["role"] in roles
+                ]
+            }
+        elif method == "tools/call":
+            try:
+                out = self.server.app.call(
+                    auth, token, params.get("name"), params.get("arguments", {})
+                )
+                error = False
+            except Problem as ex:
+                out = {"error": {"code": ex.code, "message": str(ex)}}
+                error = True
+            result = {
+                "isError": error,
+                "structuredContent": out,
+                "content": [{"type": "text", "text": packed(out)}],
+            }
+        else:
+            return self.rpc_error(req, -32601, "method not found")
+        return self.reply(200, {"jsonrpc": "2.0", "id": req["id"], "result": result})
+
+    def rpc_error(self, req, code, message):
+        return self.reply(
+            200,
+            {
+                "jsonrpc": "2.0",
+                "id": req.get("id"),
+                "error": {"code": code, "message": message},
+            },
+        )
+
+    def serve(self):
+        app = self.server.app
+        path = unquote(urlsplit(self.path).path)
+        origin = self.headers.get("Origin")
+        if origin:
+            allowed = app.config.get("origins", [])
+            parsed = urlsplit(origin)
+            loopback = (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+                and parsed.netloc == self.headers.get("Host")
+            )
+            if origin not in allowed and not loopback:
+                fail("forbidden", "untrusted origin", 403)
+        if self.command == "GET" and path == "/healthz":
+            return self.reply(200, {"status": "ok"})
+        if path != "/mcp" and not path.startswith("/api/"):
+            if self.command == "GET":
+                try:
+                    from daisy_ui.assets import asset
+                except ImportError:
+                    fail("not_found", "UI unavailable", 404)
+                found = asset(path)
+                if found:
+                    ctype, body = found
+                    return self.reply(200, body, ctype)
+            fail("not_found", "resource not found", 404)
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        auth = app.auth(token if scheme.lower() == "bearer" else "")
+        if path == "/mcp" and self.command != "POST":
+            return self.reply(405, {"error": {"code": "method_not_allowed"}})
+        req = {}
+        if self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                fail("invalid_input", "expected application/json", 415)
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                fail("invalid_input", "invalid content length")
+            if not 0 < size <= 8 * 1024 * 1024:
+                fail("invalid_input", "invalid JSON body length", 413)
+            try:
+                req = json.loads(self.rfile.read(size))
+            except (UnicodeError, ValueError):
+                fail("invalid_input", "invalid JSON")
+            if not isinstance(req, dict):
+                fail("invalid_input", "expected JSON object")
+        if path == "/mcp":
+            return self.mcp(auth, token, req)
+        return self.reply(
+            200, app.api(self.command, path[5:].strip("/").split("/"), auth, req)
+        )
+
+    def handle_method(self):
+        try:
+            self.serve()
+        except Problem as ex:
+            self.reply(ex.status, {"error": {"code": ex.code, "message": str(ex)}})
+        except (TypeError, ValueError, OverflowError, sqlite3.IntegrityError):
+            self.reply(
+                400,
+                {
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "invalid input or conflicting record",
+                    }
+                },
+            )
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception:
+            logging.exception("service request failed")
+            self.reply(
+                500,
+                {
+                    "error": {
+                        "code": "internal_error",
+                        "message": "request could not be completed",
+                    }
+                },
+            )
+
+    do_GET = do_POST = do_DELETE = handle_method
+
+
+class HTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def server(config):
+    app = Application(config)
+    http = HTTPServer(
+        (config.get("host", "127.0.0.1"), int(config.get("port", 8090))), Handler
+    )
+    http.app = app
+    return http
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    with Path(args.config).open(encoding="utf-8") as f:
+        config = json.load(f)
+    with server(config) as http:
+        http.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

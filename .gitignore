@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+.env
+.env.*
+*.token
+*.sqlite*
+*.db
+*.db-*
+*.jsonl
+instance/
+private/
+acceptance-output/
+.DS_Store

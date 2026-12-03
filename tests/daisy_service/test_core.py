@@ -1,0 +1,469 @@
+"""Service contracts exercised with synthetic messages and ephemeral databases."""
+
+import concurrent.futures
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from daisy_v2.server import server
+from daisy_v2.store import Problem, Store
+
+
+def config(root):
+    return {
+        "db": str(Path(root) / "service.db"),
+        "port": 0,
+        "lease_seconds": 10,
+        "projects": {
+            "example": {
+                "identity": "bot-a",
+                "chat_id": "room-a",
+                "mentions": ["bot-a"],
+                "knowledge": "Group deliveries by cycle.",
+                "knowledge_version": "v1",
+            },
+            "other": {"identity": "bot-b", "chat_id": "room-b", "mentions": ["bot-b"]},
+        },
+        "tokens": {
+            "human-for-test": {"role": "human", "projects": ["example"]},
+            "daemon-for-test": {"role": "daemon", "projects": ["example"]},
+            "ingress-for-test": {"role": "ingress", "projects": ["example"]},
+        },
+    }
+
+
+class DomainTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        c = config(temp.name)
+        self.now = [100.0]
+        self.s = Store(c["db"], c["projects"], 10, lambda: self.now[0])
+
+    def msg(self, mid, mention=False, topic="topic-a"):
+        return self.s.ingest(
+            {
+                "identity": "bot-a",
+                "chat_id": "room-a",
+                "message_id": mid,
+                "topic_id": topic,
+                "text": "Synthetic delivery " + mid,
+                "mentions": ["bot-a"] if mention else [],
+            },
+            ["example"],
+        )
+
+    def q(self, name, **a):
+        return self.s.queue(name, dict(project="example", **a), "test-daemon")
+
+    def claim(self, rid):
+        return self.q("queue_claim", run_id=rid, owner="test-worker")
+
+    def read(self, c):
+        return self.s.read_session(
+            "batch_context",
+            {"project": "example", "batch_id": c["batch_id"]},
+            c["session_token"],
+        )["messages"]
+
+    def decision(self, c, mid="m2", extra=None):
+        return {
+            "project": "example",
+            "run_id": c["run_id"],
+            "key": "commit",
+            "actions": [
+                {
+                    "ref": "a",
+                    "kind": "create",
+                    "title": "Synthetic delivery",
+                    "body": "Recorded request",
+                    "sources": [mid],
+                }
+            ],
+            "dispositions": [{"message_id": mid, "actions": ["a"]}]
+            + ([{"message_id": extra, "noop": "Acknowledgment"}] if extra else []),
+        }
+
+    def test_freeze_dedup_order_and_takeover(self):
+        self.msg("m1")
+        first = self.msg("m2", True)
+        second = self.msg("m3", True)
+        self.assertEqual(first, self.msg("m2", True))
+        self.msg("m4")
+        self.assertEqual(
+            [first["run_id"]], [r["run_id"] for r in self.q("queue_list")["items"]]
+        )
+        c = self.claim(first["run_id"])
+        self.assertEqual(["m1", "m2"], [m["id"] for m in self.read(c)])
+        dec = self.decision(c, extra="m1")
+        receipt = self.s.apply_decision(dec, c["session_token"])
+        self.assertEqual(receipt, self.s.apply_decision(dec, c["session_token"]))
+        self.assertEqual([], self.q("queue_list")["items"])
+        self.now[0] += 11
+        c2 = self.claim(first["run_id"])
+        with self.assertRaises(Problem):
+            self.s.apply_decision(dec, c["session_token"])
+        with self.assertRaises(Problem):
+            self.q("queue_finish", run_id=first["run_id"], lease_token=c["lease_token"])
+        self.assertEqual(
+            receipt["receipt"], self.q("dispatch_result", run_id=c["run_id"])["receipt"]
+        )
+        self.q("queue_finish", run_id=c2["run_id"], lease_token=c2["lease_token"])
+        self.assertEqual(second["run_id"], self.q("queue_list")["items"][0]["run_id"])
+        self.assertEqual(1, len(self.s.snapshot("example")["events"]))
+
+    def test_concurrent_claim_one_winner(self):
+        r = self.msg("m2", True)
+
+        def try_claim(_):
+            try:
+                return self.claim(r["run_id"])["run_id"]
+            except Problem as e:
+                return e.code
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(try_claim, range(4)))
+        self.assertEqual(1, results.count(r["run_id"]))
+        self.assertEqual(3, results.count("not_claimable"))
+
+    def test_visibility_coverage_and_atomic_conflict(self):
+        self.msg("m1")
+        r = self.msg("m2", True)
+        self.msg("m3")
+        c = self.claim(r["run_id"])
+        dec = self.decision(c, extra="m1")
+        with self.assertRaisesRegex(Problem, "read every"):
+            self.s.apply_decision(dec, c["session_token"])
+        self.read(c)
+        with self.assertRaises(Problem):
+            self.s.read_session(
+                "message_context",
+                {"project": "example", "message_id": "m3"},
+                c["session_token"],
+            )
+        with self.assertRaises(Problem):
+            self.s.apply_decision(
+                dict(dec, dispositions=dec["dispositions"][:1]), c["session_token"]
+            )
+        dec["actions"].append(
+            {
+                "ref": "bad",
+                "kind": "follow",
+                "task_id": "missing",
+                "version": 1,
+                "body": "proof",
+                "sources": ["m2"],
+            }
+        )
+        dec["dispositions"][0]["actions"].append("bad")
+        with self.assertRaises(Problem):
+            self.s.apply_decision(dec, c["session_token"])
+        self.assertEqual([], self.s.snapshot("example")["tasks"])
+
+    def test_rerun_and_human_correction(self):
+        r = self.msg("m2", True)
+        c = self.claim(r["run_id"])
+        self.read(c)
+        rec = self.s.apply_decision(self.decision(c), c["session_token"])["receipt"]
+        tid = rec["actions"][0]["task_id"]
+        event = rec["actions"][0]["event_id"]
+        rr = {
+            "batch_id": r["batch_id"],
+            "key": "request",
+            "instruction": "Keep existing decision",
+        }
+        r2 = self.s.rerun("example", rr, "reviewer")
+        self.assertEqual(r2, self.s.rerun("example", rr, "reviewer"))
+        self.assertNotEqual(c["run_id"], r2["run_id"])
+        c2 = self.claim(r2["run_id"])
+        self.read(c2)
+        dec = self.decision(c2)
+        dec["actions"] = [
+            {"ref": "a", "kind": "reuse", "event_id": event, "sources": ["m2"]}
+        ]
+        self.s.apply_decision(dec, c2["session_token"])
+        self.assertEqual(1, len(self.s.snapshot("example")["events"]))
+        correct = {
+            "task_id": tid,
+            "version": 1,
+            "key": "fix",
+            "body": "Correct title",
+            "title": "Updated",
+        }
+        one = self.s.human_write("corrections", "example", correct, "reviewer")
+        self.assertEqual(
+            one, self.s.human_write("corrections", "example", correct, "reviewer")
+        )
+        self.assertEqual(2, one["version"])
+        with self.assertRaises(Problem):
+            self.s.human_write(
+                "corrections", "example", dict(correct, key="other"), "reviewer"
+            )
+        self.assertEqual(2, len(self.s.snapshot("example")["task_history"]))
+
+    def test_distinct_ingress_identity_and_history_scope(self):
+        projects = {
+            "example": {
+                "bindings": [
+                    {"identity": i, "chat_id": "room-a", "mentions": [i]}
+                    for i in ("agent-a", "agent-b")
+                ]
+            }
+        }
+        s = Store(self.s.path, projects, clock=lambda: self.now[0])
+
+        def send(i):
+            return s.ingest(
+                dict(
+                    identity=i,
+                    chat_id="room-a",
+                    message_id="original",
+                    text=i,
+                    topic_id="t",
+                    mentions=[i],
+                ),
+                ["example"],
+            )
+
+        a, b = send("agent-a"), send("agent-b")
+        self.assertEqual("original", a["message_id"])
+        self.assertNotEqual(a["message_id"], b["message_id"])
+        restarted = Store(self.s.path, projects, clock=lambda: self.now[0])
+        self.assertEqual(b, send("agent-b"))
+        self.assertEqual(
+            2,
+            len(
+                restarted.queue("queue_list", {"project": "example"}, "worker")["items"]
+            ),
+        )
+        c = s.queue(
+            "queue_claim",
+            dict(project="example", run_id=b["run_id"], owner="worker"),
+            "daemon",
+        )
+        with self.assertRaises(Problem):
+            s.read_session(
+                "message_context",
+                dict(project="example", message_id=a["message_id"]),
+                c["session_token"],
+            )
+        h = s.read_session(
+            "message_context",
+            dict(project="example", message_id=b["message_id"]),
+            c["session_token"],
+        )
+        self.assertEqual(["agent-b"], [r["text"] for r in h["history"]])
+
+    def test_failed_predecessor_can_resume_same_run_after_restart(self):
+        a = self.msg("m2", True)
+        b = self.msg("m3", True)
+        c = self.claim(a["run_id"])
+        self.q(
+            "queue_release",
+            run_id=c["run_id"],
+            lease_token=c["lease_token"],
+            terminal=True,
+            error="offline",
+        )
+        self.assertEqual([], self.q("queue_list")["items"])
+        self.s = Store(self.s.path, self.s.projects, 10, lambda: self.now[0])
+        retry = {
+            "run_id": a["run_id"],
+            "key": "repair",
+            "reason": "Connectivity restored",
+        }
+        self.assertEqual(
+            self.s.retry_failed("example", retry, "human"),
+            self.s.retry_failed("example", retry, "human"),
+        )
+        self.assertEqual(
+            [a["run_id"]], [x["run_id"] for x in self.q("queue_list")["items"]]
+        )
+        c = self.claim(a["run_id"])
+        self.read(c)
+        self.s.apply_decision(self.decision(c), c["session_token"])
+        self.s = Store(self.s.path, self.s.projects, 10, lambda: self.now[0])
+        self.assertIsNotNone(self.q("dispatch_result", run_id=c["run_id"])["receipt"])
+        self.q("queue_finish", run_id=c["run_id"], lease_token=c["lease_token"])
+        self.assertEqual(
+            [b["run_id"]], [x["run_id"] for x in self.q("queue_list")["items"]]
+        )
+        self.assertEqual(1, len(self.s.snapshot("example")["retry_log"]))
+
+    def test_seed_ids_are_project_scoped(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = config(root)
+            for p in cfg["projects"].values():
+                p["seed_tasks"] = [
+                    {"id": "leaf", "parent_id": "root", "title": "Leaf"},
+                    {"id": "root", "title": "Root"},
+                ]
+            s = Store(cfg["db"], cfg["projects"])
+            s.human_write(
+                "corrections",
+                "example",
+                dict(
+                    task_id="leaf",
+                    key="change",
+                    body="Update example only",
+                    title="Updated",
+                    version=1,
+                ),
+                "reviewer",
+            )
+            self.assertEqual(
+                "Leaf",
+                next(x for x in s.snapshot("other")["tasks"] if x["id"] == "leaf")[
+                    "title"
+                ],
+            )
+
+    def test_verified_reply_links_unclassified_root(self):
+        self.msg("root", topic=None)
+        r = self.s.ingest(
+            {
+                "identity": "bot-a",
+                "chat_id": "room-a",
+                "message_id": "reply",
+                "topic_id": "T",
+                "root_id": "root",
+                "text": "Synthetic request",
+                "mentions": ["bot-a"],
+            },
+            ["example"],
+        )
+        c = self.claim(r["run_id"])
+        rows = self.read(c)
+        self.assertEqual(["root", "reply"], [m["id"] for m in rows])
+        self.assertEqual(["bot-a"], rows[1]["mentions"])
+        self.assertEqual("root", rows[1]["root_id"])
+
+    def test_attempt_provenance_survives_takeover_without_raw_output(self):
+        rid = self.msg("m2", True)["run_id"]
+        # An older daemon that supplies no product metadata can still claim and release.
+        first = self.claim(rid)
+        self.q(
+            "queue_release",
+            run_id=rid,
+            lease_token=first["lease_token"],
+            error="private host stdout",
+        )
+        self.assertEqual(
+            "runtime_failure", self.s.snapshot("example")["runs"][0]["error"]
+        )
+        second = self.q(
+            "queue_claim",
+            run_id=rid,
+            owner="host-b",
+            product="pi",
+            skill_version="a" * 64,
+        )
+        report = dict(run_id=rid, lease_token=second["lease_token"], phase="started")
+        self.q("queue_attempt", **report)
+        with self.assertRaises(Problem):
+            self.q("queue_attempt", **dict(report, session_id="private host stdout"))
+        self.now[0] += 11
+        third = self.q(
+            "queue_claim",
+            run_id=rid,
+            owner="host-c",
+            product="cursor-cli",
+            skill_version="2.1",
+        )
+        with self.assertRaises(Problem):
+            self.q("queue_attempt", **dict(report, phase="ended", outcome="failed"))
+        ended = dict(
+            run_id=rid,
+            lease_token=third["lease_token"],
+            phase="ended",
+            outcome="failed",
+            session_id="00000000-0000-4000-8000-000000000001",
+            exit_code=1,
+        )
+        self.assertEqual(
+            self.q("queue_attempt", **ended), self.q("queue_attempt", **ended)
+        )
+        self.q("queue_release", run_id=rid, lease_token=third["lease_token"])
+        self.s = Store(self.s.path, self.s.projects, 10, lambda: self.now[0])
+        attempts = self.s.snapshot("example")["attempts"]
+        self.assertEqual(
+            ["released", "lease_expired", "failed"], [r["outcome"] for r in attempts]
+        )
+        self.assertEqual([None, "pi", "cursor-cli"], [r["product"] for r in attempts])
+        self.assertEqual(third["attempt_id"], attempts[-1]["id"])
+        self.assertEqual(ended["session_id"], attempts[-1]["session_id"])
+        self.assertNotIn("private host stdout", json.dumps(self.s.snapshot("example")))
+        self.assertEqual([], self.s.snapshot("other")["attempts"])
+
+    def test_unknown_topic_and_pure_noop(self):
+        self.msg("m1", topic=None)
+        c = self.claim(self.msg("m2", True, topic=None)["run_id"])
+        self.assertEqual(["m2"], [m["id"] for m in self.read(c)])
+        dec = dict(
+            project="example",
+            run_id=c["run_id"],
+            key="k",
+            actions=[],
+            dispositions=[{"message_id": "m2", "noop": "No requested change"}],
+        )
+        self.s.apply_decision(dec, c["session_token"])
+        self.q("queue_finish", run_id=c["run_id"], lease_token=c["lease_token"])
+
+
+class HttpTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        h = server(config(tmp.name))
+        self.addCleanup(h.server_close)
+        t = threading.Thread(target=h.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(h.shutdown)
+        self.base = "http://127.0.0.1:" + str(h.server_port)
+
+    def req(self, path, token, body=None):
+        request = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request) as resp:
+            return json.load(resp)
+
+    def test_mcp_and_separate_authority(self):
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.req("/api/projects/other/snapshot", "human-for-test")
+        self.assertEqual(403, err.exception.code)
+        err.exception.close()
+        listed = self.req(
+            "/mcp",
+            "daemon-for-test",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )["result"]["tools"]
+        self.assertIn("queue_claim", [t["name"] for t in listed])
+        self.assertNotIn("apply_decision", [t["name"] for t in listed])
+        msg = {
+            "chat_id": "room-a",
+            "identity": "bot-a",
+            "message_id": "m",
+            "sender": "u",
+            "text": "x",
+            "mentions": ["bot-a"],
+        }
+        self.assertIsNotNone(
+            self.req("/api/events", "ingress-for-test", msg)["batch_id"]
+        )
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.req("/api/events", "human-for-test", msg)
+        err.exception.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

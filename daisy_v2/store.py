@@ -1,0 +1,1295 @@
+"""SQLite domain state. Each mutation uses its own immediate transaction."""
+
+import hashlib
+import json
+import secrets
+import re
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+
+
+class Problem(Exception):
+    def __init__(self, code, message, status=400):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def fail(code, message, status=400):
+    raise Problem(code, message, status)
+
+
+def need(value, name):
+    if not isinstance(value, str) or not value.strip():
+        fail("invalid_input", f"{name} must be a non-empty string")
+    return value
+
+
+def ident(prefix):
+    return prefix + "_" + uuid.uuid4().hex
+
+
+def packed(value):
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def allrows(db, sql, params=()):
+    return [dict(r) for r in db.execute(sql, params)]
+
+
+def one(db, sql, params=(), what="record"):
+    row = db.execute(sql, params).fetchone()
+    if row is None:
+        fail("not_found", f"{what} not found", 404)
+    return dict(row)
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS seed_init(project TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS read_members(session_hash TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(session_hash,message_id));
+CREATE TABLE IF NOT EXISTS messages(
+ seq INTEGER PRIMARY KEY, project TEXT NOT NULL, id TEXT NOT NULL, identity TEXT NOT NULL,
+ chat_id TEXT NOT NULL, topic_id TEXT, sender TEXT, text TEXT NOT NULL, reply_to TEXT,
+ platform_ts TEXT, received REAL NOT NULL, UNIQUE(project,id));
+CREATE INDEX IF NOT EXISTS scope_messages ON messages(project,chat_id,topic_id,seq);
+CREATE TABLE IF NOT EXISTS message_details(project TEXT NOT NULL,id TEXT NOT NULL,mentions TEXT NOT NULL,root_id TEXT,
+ PRIMARY KEY(project,id),FOREIGN KEY(project,id) REFERENCES messages(project,id));
+CREATE TABLE IF NOT EXISTS platform_messages(project TEXT NOT NULL,identity TEXT NOT NULL,platform_id TEXT NOT NULL,
+ canonical_id TEXT NOT NULL,PRIMARY KEY(project,identity,platform_id),UNIQUE(project,canonical_id));
+CREATE TABLE IF NOT EXISTS retry_log(id INTEGER PRIMARY KEY,project TEXT NOT NULL,run_id TEXT NOT NULL,
+ actor TEXT NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY,project TEXT NOT NULL,
+ message_id TEXT NOT NULL,identity TEXT NOT NULL,received REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY,project TEXT NOT NULL,anchor TEXT NOT NULL,
+ topic_id TEXT,chat_id TEXT NOT NULL,cutoff INTEGER NOT NULL,predecessor TEXT,created REAL NOT NULL,
+ UNIQUE(project,anchor));
+CREATE TABLE IF NOT EXISTS members(project TEXT NOT NULL,batch_id TEXT NOT NULL REFERENCES batches(id),
+ message_id TEXT NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(project,message_id),
+ UNIQUE(batch_id,position),FOREIGN KEY(project,message_id) REFERENCES messages(project,id));
+CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,project TEXT NOT NULL,batch_id TEXT NOT NULL REFERENCES batches(id),
+ queue TEXT NOT NULL DEFAULT 'messages',reason TEXT NOT NULL,instruction TEXT NOT NULL,
+ previous_run_id TEXT,request_key TEXT,request_hash TEXT,actor TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'ready',owner TEXT,daemon TEXT,lease_hash TEXT,session_hash TEXT,
+ expires_at REAL,attempts INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL,updated REAL NOT NULL,error TEXT,
+ knowledge TEXT,knowledge_version TEXT,started REAL,UNIQUE(project,request_key));
+CREATE INDEX IF NOT EXISTS candidate ON runs(project,queue,state);
+CREATE INDEX IF NOT EXISTS session_key ON runs(session_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS first_run ON runs(batch_id) WHERE reason='mention';
+CREATE TABLE IF NOT EXISTS lease_history(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL,owner TEXT NOT NULL,
+ daemon TEXT NOT NULL,started REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS attempt_details(
+ attempt_id INTEGER PRIMARY KEY REFERENCES lease_history(id),product TEXT,skill_version TEXT,session_id TEXT,
+ session_started REAL,ended REAL,outcome TEXT,exit_code INTEGER);
+CREATE INDEX IF NOT EXISTS lease_run ON lease_history(run_id,id);
+CREATE TABLE IF NOT EXISTS tasks(id TEXT NOT NULL,project TEXT NOT NULL,title TEXT NOT NULL,parent_id TEXT,
+ version INTEGER NOT NULL,status TEXT NOT NULL,PRIMARY KEY(project,id),FOREIGN KEY(project,parent_id) REFERENCES tasks(project,id));
+CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,project TEXT NOT NULL,task_id TEXT NOT NULL,
+ run_id TEXT,kind TEXT NOT NULL,body TEXT NOT NULL,actor TEXT NOT NULL,created REAL NOT NULL,supersedes TEXT,
+ FOREIGN KEY(project,task_id) REFERENCES tasks(project,id));
+CREATE TABLE IF NOT EXISTS sources(event_id TEXT NOT NULL REFERENCES events(id),project TEXT NOT NULL,message_id TEXT NOT NULL,
+ PRIMARY KEY(event_id,message_id),FOREIGN KEY(project,message_id) REFERENCES messages(project,id));
+CREATE TABLE IF NOT EXISTS task_history(project TEXT NOT NULL,task_id TEXT NOT NULL,version INTEGER NOT NULL,
+ title TEXT NOT NULL,parent_id TEXT,status TEXT NOT NULL,event_id TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(project,task_id,version));
+CREATE TABLE IF NOT EXISTS receipts(run_id TEXT PRIMARY KEY REFERENCES runs(id),project TEXT NOT NULL,
+ request_key TEXT NOT NULL,body_hash TEXT NOT NULL,payload TEXT NOT NULL,created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,project TEXT NOT NULL,kind TEXT NOT NULL,
+ target_id TEXT NOT NULL,body TEXT NOT NULL,actor TEXT NOT NULL,created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
+ response TEXT NOT NULL,PRIMARY KEY(project,key));
+"""
+
+
+class Store:
+    def __init__(self, path, projects, lease_seconds=90, clock=time.time):
+        self.path, self.projects, self.clock = str(path), projects, clock
+        self.lease_seconds = float(lease_seconds)
+        if not 0 < self.lease_seconds <= 86400:
+            raise ValueError("invalid lease_seconds")
+        bindings = []
+        for project, config in projects.items():
+            for b in config.get("bindings", [config]):
+                bindings.append((b["identity"], b["chat_id"], project, b))
+        if len({x[:2] for x in bindings}) != len(bindings):
+            raise ValueError("ambiguous project binding")
+        self.bindings = {(i, c): (p, b) for i, c, p, b in bindings}
+        db = sqlite3.connect(self.path)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+        finally:
+            db.close()
+        with self.connection(True) as db:
+            # Older databases used the platform ID directly as their local message ID.
+            db.execute("""INSERT OR IGNORE INTO platform_messages(project,identity,platform_id,canonical_id)
+                SELECT project,identity,id,id FROM messages ORDER BY seq""")
+            for project, config in projects.items():
+                if db.execute(
+                    "SELECT 1 FROM seed_init WHERE project=?", (project,)
+                ).fetchone():
+                    continue
+                pending = list(config.get("seed_tasks", []))
+                while pending:
+                    remaining = []
+                    for t in pending:
+                        parent = t.get("parent_id")
+                        if (
+                            parent
+                            and not db.execute(
+                                "SELECT 1 FROM tasks WHERE project=? AND id=?",
+                                (project, parent),
+                            ).fetchone()
+                        ):
+                            remaining.append(t)
+                            continue
+                        db.execute(
+                            "INSERT INTO tasks VALUES(?,?,?,?,?,?)",
+                            (
+                                need(t["id"], "id"),
+                                project,
+                                need(t["title"], "title"),
+                                parent,
+                                t.get("version", 1),
+                                t.get("status", "open"),
+                            ),
+                        )
+                        db.execute(
+                            """INSERT INTO task_history SELECT project,id,version,title,parent_id,status,'seed',?
+                            FROM tasks WHERE project=? AND id=?""",
+                            (self.clock(), project, t["id"]),
+                        )
+                    if len(remaining) == len(pending):
+                        raise ValueError(
+                            "seed tasks reference a missing or cyclic parent"
+                        )
+                    pending = remaining
+                db.execute("INSERT INTO seed_init VALUES(?)", (project,))
+
+    @contextmanager
+    def connection(self, write=False):
+        db = sqlite3.connect(self.path, timeout=15, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def ingest(self, msg, allowed):
+        chat = need(msg.get("chat_id"), "chat_id")
+        identity = need(msg.get("identity"), "identity")
+        platform_id = need(msg.get("message_id"), "message_id")
+        text = msg.get("text")
+        if not isinstance(text, str):
+            fail("invalid_input", "text must be a string")
+        match = self.bindings.get((identity, chat))
+        if match is None or match[0] not in allowed:
+            fail("forbidden", "unbound identity or project", 403)
+        project, binding = match
+        mentions = msg.get("mentions", [])
+        if not isinstance(mentions, list) or not all(
+            isinstance(x, str) for x in mentions
+        ):
+            fail("invalid_input", "mentions must be an array of identity IDs")
+        topic = msg.get("topic_id") or None
+        if topic is not None:
+            need(topic, "topic_id")
+        now = self.clock()
+        with self.connection(True) as db:
+            mapping = db.execute(
+                "SELECT canonical_id FROM platform_messages WHERE project=? AND identity=? AND platform_id=?",
+                (project, identity, platform_id),
+            ).fetchone()
+            if mapping is None:
+                mid = platform_id
+                suffix = 0
+                while db.execute(
+                    "SELECT 1 FROM platform_messages WHERE project=? AND canonical_id=?",
+                    (project, mid),
+                ).fetchone():
+                    mid = "scoped_" + digest(packed([identity, platform_id, suffix]))
+                    suffix += 1
+                db.execute(
+                    "INSERT INTO platform_messages VALUES(?,?,?,?)",
+                    (project, identity, platform_id, mid),
+                )
+            else:
+                mid = mapping["canonical_id"]
+            reply_to = msg.get("reply_to")
+            if reply_to:
+                ref = db.execute(
+                    "SELECT canonical_id FROM platform_messages WHERE project=? AND identity=? AND platform_id=?",
+                    (project, identity, reply_to),
+                ).fetchone()
+                reply_to = ref[0] if ref else reply_to
+            db.execute(
+                "INSERT INTO observations(project,message_id,identity,received) VALUES(?,?,?,?)",
+                (project, mid, identity, now),
+            )
+            existing = db.execute(
+                "SELECT * FROM messages WHERE project=? AND id=?", (project, mid)
+            ).fetchone()
+            if existing and (
+                existing["chat_id"] != chat or existing["identity"] != identity
+            ):
+                fail(
+                    "identity_conflict",
+                    "message ID belongs to a different binding",
+                    409,
+                )
+            if existing is None:
+                db.execute(
+                    """INSERT INTO messages(project,id,identity,chat_id,topic_id,sender,text,reply_to,platform_ts,received)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        project,
+                        mid,
+                        identity,
+                        chat,
+                        topic,
+                        msg.get("sender"),
+                        text,
+                        reply_to,
+                        msg.get("platform_ts"),
+                        now,
+                    ),
+                )
+            if existing is None:
+                db.execute(
+                    "INSERT INTO message_details VALUES(?,?,?,?)",
+                    (project, mid, packed(mentions), msg.get("root_id")),
+                )
+            root_id = msg.get("root_id")
+            if topic and isinstance(root_id, str) and root_id:
+                db.execute(
+                    """UPDATE messages SET topic_id=?
+                    WHERE project=? AND identity=? AND chat_id=? AND topic_id IS NULL AND id=(
+                      SELECT canonical_id FROM platform_messages WHERE project=? AND identity=? AND platform_id=?)""",
+                    (topic, project, identity, chat, project, identity, root_id),
+                )
+            batch = db.execute(
+                "SELECT id FROM batches WHERE project=? AND anchor=?", (project, mid)
+            ).fetchone()
+            if batch:
+                bid = batch["id"]
+                rid = one(
+                    db,
+                    "SELECT id FROM runs WHERE batch_id=? AND reason='mention'",
+                    (bid,),
+                )["id"]
+            elif set(mentions).intersection(binding.get("mentions", [])):
+                seq = one(
+                    db,
+                    "SELECT seq FROM messages WHERE project=? AND id=?",
+                    (project, mid),
+                )["seq"]
+                if (
+                    existing is not None
+                    and db.execute(
+                        "SELECT 1 FROM members WHERE project=? AND message_id=?",
+                        (project, mid),
+                    ).fetchone()
+                ):
+                    fail(
+                        "already_batched",
+                        "message already belongs to a sealed batch",
+                        409,
+                    )
+                bid, rid = ident("batch"), ident("run")
+                prev = None
+                if topic:
+                    row = db.execute(
+                        """SELECT b.id FROM batches b JOIN messages m ON m.project=b.project AND m.id=b.anchor
+                        WHERE b.project=? AND b.chat_id=? AND b.topic_id=? AND m.identity=? ORDER BY b.cutoff DESC LIMIT 1""",
+                        (project, chat, topic, identity),
+                    ).fetchone()
+                    prev = row[0] if row else None
+                db.execute(
+                    "INSERT INTO batches VALUES(?,?,?,?,?,?,?,?)",
+                    (bid, project, mid, topic, chat, seq, prev, now),
+                )
+                members = db.execute(
+                    """SELECT m.id FROM messages m WHERE m.project=? AND m.chat_id=?
+                    AND m.identity=? AND m.seq<=? AND (m.id=? OR m.topic_id=?) AND m.received>=?
+                    AND NOT EXISTS(SELECT 1 FROM members b WHERE b.project=m.project AND b.message_id=m.id)
+                    ORDER BY m.seq""",
+                    (
+                        project,
+                        chat,
+                        identity,
+                        seq,
+                        mid,
+                        topic,
+                        float(binding.get("tracking_since", 0)),
+                    ),
+                ).fetchall()
+                if not any(m[0] == mid for m in members):
+                    fail("out_of_window", "trigger is outside tracking window")
+                db.executemany(
+                    "INSERT INTO members VALUES(?,?,?,?)",
+                    ((project, bid, m[0], n) for n, m in enumerate(members)),
+                )
+                db.execute(
+                    """INSERT INTO runs(id,project,batch_id,reason,instruction,actor,created,updated)
+                    VALUES(?,?,?,'mention','','ingress',?,?)""",
+                    (rid, project, bid, now, now),
+                )
+            else:
+                bid = rid = None
+            return {
+                "project": project,
+                "message_id": mid,
+                "platform_message_id": platform_id,
+                "batch_id": bid,
+                "run_id": rid,
+            }
+
+    @staticmethod
+    def public_run(run):
+        return {
+            k: v
+            for k, v in dict(run).items()
+            if k
+            not in {
+                "lease_hash",
+                "session_hash",
+                "request_hash",
+                "request_key",
+                "knowledge",
+                "daemon",
+            }
+        }
+
+    def run(self, db, project, run_id):
+        return one(
+            db, "SELECT * FROM runs WHERE project=? AND id=?", (project, run_id), "run"
+        )
+
+    def check_lease(self, run, daemon, token):
+        if (
+            run["state"] != "leased"
+            or run["expires_at"] <= self.clock()
+            or run["daemon"] != daemon
+            or not secrets.compare_digest(run["lease_hash"], digest(token))
+        ):
+            fail("lease_lost", "current lease required", 409)
+
+    def candidate(self, db, project, run_id=None):
+        return allrows(
+            db,
+            """SELECT r.* FROM runs r JOIN batches b ON b.id=r.batch_id
+        WHERE r.project=? AND r.queue='messages'
+        AND (r.state='ready' OR (r.state='leased' AND r.expires_at<=?))
+        AND (r.reason<>'mention' OR b.predecessor IS NULL OR EXISTS
+           (SELECT 1 FROM runs before WHERE before.batch_id=b.predecessor AND before.reason='mention' AND before.state='done'))
+        AND (? IS NULL OR r.id=?) ORDER BY r.created,r.rowid LIMIT 256""",
+            (project, self.clock(), run_id, run_id),
+        )
+
+    @staticmethod
+    def attempt_fields(args):
+        values = {}
+        for key in ("product", "skill_version", "session_id", "outcome", "exit_code"):
+            if key in args:
+                values[key] = args[key]
+        if "product" in values and values["product"] not in {
+            "pi",
+            "cursor-cli",
+            "fixture",
+        }:
+            fail("invalid_input", "unknown runtime product")
+        if "skill_version" in values and not re.fullmatch(
+            r"(?:sha256:)?[a-fA-F0-9]{64}|[a-fA-F0-9]{40}|v?\d{1,8}(?:\.\d{1,8}){0,3}",
+            values["skill_version"],
+        ):
+            fail("invalid_input", "expected a skill digest or numeric version")
+        if "session_id" in values:
+            value = values["session_id"]
+            try:
+                native_id = uuid.UUID(value)
+            except (ValueError, AttributeError):
+                fail("invalid_input", "session_id must be a UUID")
+            if value.lower() not in (str(native_id), native_id.hex):
+                fail("invalid_input", "expected native UUID")
+            values["session_id"] = str(native_id)
+        if "outcome" in values and values["outcome"] not in {
+            "completed",
+            "startup_failed",
+            "failed",
+            "timeout",
+            "cancelled",
+            "lease_lost",
+            "interrupted",
+            "recovered",
+        }:
+            fail("invalid_input", "unknown session outcome")
+        if "exit_code" in values and (
+            type(values["exit_code"]) is not int
+            or not -255 <= values["exit_code"] <= 255
+        ):
+            fail("invalid_input", "invalid process exit code")
+        return values
+
+    @staticmethod
+    def attempt_id(db, rid):
+        return one(
+            db,
+            "SELECT id FROM lease_history WHERE run_id=? ORDER BY id DESC LIMIT 1",
+            (rid,),
+            "attempt",
+        )["id"]
+
+    @staticmethod
+    def close_attempt(db, attempt, now, outcome):
+        db.execute(
+            """INSERT INTO attempt_details(attempt_id,ended,outcome) VALUES(?,?,?)
+                    ON CONFLICT(attempt_id) DO UPDATE SET ended=excluded.ended,outcome=excluded.outcome
+                    WHERE attempt_details.ended IS NULL""",
+            (attempt, now, outcome),
+        )
+
+    def report_attempt(self, db, rid, args, now):
+        attempt = self.attempt_id(db, rid)
+        phase = args.get("phase")
+        vals = self.attempt_fields(args)
+        if phase == "started":
+            if "outcome" in vals or "exit_code" in vals:
+                fail("invalid_input", "exit metadata requires ended phase")
+        elif phase == "ended":
+            if "outcome" not in vals:
+                fail("invalid_input", "ended phase requires an outcome")
+        else:
+            fail("invalid_input", "unknown attempt phase")
+        db.execute(
+            "INSERT OR IGNORE INTO attempt_details(attempt_id) VALUES(?)", (attempt,)
+        )
+        current = one(
+            db, "SELECT * FROM attempt_details WHERE attempt_id=?", (attempt,)
+        )
+        if any(current[k] is not None and current[k] != v for k, v in vals.items()):
+            fail("conflict", "attempt metadata has already been recorded", 409)
+        if phase == "started" and current["ended"] is not None:
+            fail("conflict", "attempt already ended", 409)
+        when = "session_started" if phase == "started" else "ended"
+        vals[when] = current[when] if current[when] is not None else now
+        assignments = ",".join(k + "=?" for k in vals)
+        db.execute(
+            "UPDATE attempt_details SET " + assignments + " WHERE attempt_id=?",
+            (*vals.values(), attempt),
+        )
+        return {"attempt_id": attempt, "phase": phase}
+
+    def queue(self, name, a, actor):
+        project = a["project"]
+        if a.get("queue", "messages") != "messages":
+            fail("not_found", "unknown queue", 404)
+        with self.connection(name not in {"queue_list", "dispatch_result"}) as db:
+            if name == "queue_list":
+                return {
+                    "items": [
+                        dict(self.public_run(r), run_id=r["id"])
+                        for r in self.candidate(db, project)
+                    ]
+                }
+            rid = need(a.get("run_id"), "run_id")
+            run = self.run(db, project, rid)
+            now = self.clock()
+            if name == "dispatch_result":
+                return {"state": run["state"], "receipt": self.receipt(db, rid)}
+            if name == "queue_claim":
+                if not self.candidate(db, project, rid):
+                    fail("not_claimable", "not eligible for claim", 409)
+                owner = need(a.get("owner"), "owner")
+                claim_fields = self.attempt_fields(a)
+                if run["state"] == "leased":
+                    self.close_attempt(
+                        db, self.attempt_id(db, rid), run["expires_at"], "lease_expired"
+                    )
+                db.execute(
+                    "DELETE FROM read_members WHERE session_hash=?",
+                    (run["session_hash"],),
+                )
+                lease, session = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+                config = self.projects[project]
+                db.execute(
+                    """UPDATE runs SET state='leased',owner=?,daemon=?,lease_hash=?,session_hash=?,
+                 expires_at=?,attempts=attempts+1,updated=?,started=coalesce(started,?),knowledge=coalesce(knowledge,?),knowledge_version=coalesce(knowledge_version,?)
+                 WHERE id=?""",
+                    (
+                        owner,
+                        actor,
+                        digest(lease),
+                        digest(session),
+                        now + self.lease_seconds,
+                        now,
+                        now,
+                        packed(config.get("knowledge", "")),
+                        str(config.get("knowledge_version", "1")),
+                        rid,
+                    ),
+                )
+                attempt = db.execute(
+                    "INSERT INTO lease_history(run_id,owner,daemon,started) VALUES(?,?,?,?)",
+                    (rid, owner, actor, now),
+                ).lastrowid
+                db.execute(
+                    "INSERT INTO attempt_details(attempt_id,product,skill_version) VALUES(?,?,?)",
+                    (
+                        attempt,
+                        claim_fields.get("product"),
+                        claim_fields.get("skill_version"),
+                    ),
+                )
+                return dict(
+                    self.public_run(self.run(db, project, rid)),
+                    run_id=rid,
+                    attempt_id=attempt,
+                    lease_token=lease,
+                    session_token=session,
+                )
+            self.check_lease(run, actor, need(a.get("lease_token"), "lease_token"))
+            if name == "queue_attempt":
+                return self.report_attempt(db, rid, a, now)
+            if name == "queue_renew":
+                db.execute(
+                    "UPDATE runs SET expires_at=?,updated=? WHERE id=?",
+                    (now + self.lease_seconds, now, rid),
+                )
+                return {"expires_at": now + self.lease_seconds}
+            if name == "queue_finish":
+                if self.receipt(db, rid) is None:
+                    fail("receipt_required", "business receipt required", 409)
+                state = "done"
+            elif name == "queue_release":
+                state = "failed" if a.get("terminal", False) else "ready"
+                if self.receipt(db, rid):
+                    fail("already_committed", "finish the committed run", 409)
+            else:
+                fail("unknown_tool", "unknown queue operation", 404)
+            error = a.get("error")
+            categories = {
+                "offline",
+                "startup_failed",
+                "product_exit",
+                "shutdown",
+                "session_timeout",
+                "session_ended_without_receipt",
+                "product_unavailable",
+                "runtime_failure",
+                "mcp_connection_failed",
+                "login_required",
+                "invalid_product_configuration",
+            }
+            # Legacy clients could send arbitrary text here; keep only bounded diagnostics.
+            safe_error = (
+                error
+                if isinstance(error, str) and error in categories
+                else ("runtime_failure" if error else None)
+            )
+            db.execute(
+                """UPDATE runs SET state=?,error=?,lease_hash=NULL,session_hash=NULL,
+                expires_at=NULL,updated=? WHERE id=?""",
+                (state, safe_error, now, rid),
+            )
+            db.execute(
+                "DELETE FROM read_members WHERE session_hash=?", (run["session_hash"],)
+            )
+            self.close_attempt(
+                db,
+                self.attempt_id(db, rid),
+                now,
+                "receipt_confirmed" if state == "done" else "released",
+            )
+            return {"run_id": rid, "state": state}
+
+    @staticmethod
+    def receipt(db, rid):
+        r = db.execute("SELECT payload FROM receipts WHERE run_id=?", (rid,)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def find_session(self, token):
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT project,id FROM runs WHERE session_hash=? AND state='leased' AND expires_at>?",
+                (digest(token), self.clock()),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def session_run(self, db, project, token):
+        row = db.execute(
+            "SELECT * FROM runs WHERE project=? AND session_hash=? AND state='leased' AND expires_at>?",
+            (project, digest(token), self.clock()),
+        ).fetchone()
+        if row is None:
+            fail("lease_lost", "inactive session or wrong project", 403)
+        return dict(row)
+
+    @staticmethod
+    def enrich_messages(db, messages):
+        if not messages:
+            return messages
+        project = messages[0]["project"]
+        # Bound each statement below SQLite's variable limit, also for the human projection.
+        for offset in range(0, len(messages), 500):
+            segment = messages[offset : offset + 500]
+            slots = ",".join("?" for _ in segment)
+            details = {
+                r["id"]: r
+                for r in db.execute(
+                    f"SELECT id,mentions,root_id FROM message_details WHERE project=? AND id IN ({slots})",
+                    (project, *(row["id"] for row in segment)),
+                )
+            }
+            for row in segment:
+                extra = details.get(row["id"])
+                row["mentions"] = json.loads(extra["mentions"]) if extra else []
+                row["root_id"] = extra["root_id"] if extra else None
+        return messages
+
+    def read_session(self, name, a, token):
+        project = a["project"]
+        with self.connection(name == "batch_context") as db:
+            run = self.session_run(db, project, token)
+            bid, rid = run["batch_id"], run["id"]
+            if a.get("batch_id", bid) != bid or a.get("run_id", rid) != rid:
+                fail("forbidden", "outside assigned batch or run", 403)
+            if name == "project_context":
+                return {
+                    "project": project,
+                    "knowledge": json.loads(run["knowledge"]),
+                    "knowledge_version": run["knowledge_version"],
+                }
+            if name == "run_context":
+                return dict(
+                    self.public_run(run),
+                    run_id=rid,
+                    previous_receipt=self.receipt(db, run["previous_run_id"]),
+                )
+            if name == "dispatch_result":
+                return {"receipt": self.receipt(db, rid), "state": run["state"]}
+            if name == "batch_context":
+                offset, limit = a.get("offset", 0), a.get("limit", 100)
+                if (
+                    not isinstance(offset, int)
+                    or offset < 0
+                    or not isinstance(limit, int)
+                    or not 1 <= limit <= 500
+                ):
+                    fail("invalid_input", "invalid paging bounds")
+                rows = allrows(
+                    db,
+                    """SELECT m.* FROM members b JOIN messages m ON m.project=b.project AND m.id=b.message_id
+                    WHERE b.batch_id=? ORDER BY b.position LIMIT ? OFFSET ?""",
+                    (bid, limit + 1, offset),
+                )
+                db.executemany(
+                    "INSERT OR IGNORE INTO read_members VALUES(?,?)",
+                    ((digest(token), m["id"]) for m in rows[:limit]),
+                )
+                return {
+                    "batch_id": bid,
+                    "messages": self.enrich_messages(db, rows[:limit]),
+                    "next_offset": offset + limit if len(rows) > limit else None,
+                }
+            if name == "task_tree":
+                return {
+                    "tasks": allrows(
+                        db,
+                        "SELECT * FROM tasks WHERE project=? ORDER BY rowid",
+                        (project,),
+                    )
+                }
+            if name == "task_detail":
+                return self.task_detail(db, project, need(a.get("task_id"), "task_id"))
+            if name == "message_context":
+                batch = one(
+                    db,
+                    """SELECT b.*,m.identity FROM batches b JOIN messages m ON b.project=m.project AND b.anchor=m.id
+                    WHERE b.id=?""",
+                    (bid,),
+                )
+                current = one(
+                    db,
+                    """SELECT * FROM messages WHERE project=? AND id=? AND chat_id=? AND identity=? AND seq<=?
+                    AND (topic_id=? OR id=?)""",
+                    (
+                        project,
+                        need(a.get("message_id"), "message_id"),
+                        batch["chat_id"],
+                        batch["identity"],
+                        batch["cutoff"],
+                        batch["topic_id"],
+                        batch["anchor"],
+                    ),
+                    "visible message",
+                )
+                before = current["seq"] + 1
+                if a.get("before_seq") is not None:
+                    if not isinstance(a["before_seq"], int):
+                        fail("invalid_input", "before_seq must be an integer")
+                    before = min(before, a["before_seq"])
+                rows = allrows(
+                    db,
+                    """SELECT * FROM messages WHERE project=? AND chat_id=? AND identity=? AND seq<? AND
+                    (topic_id=? OR id=?) ORDER BY seq DESC LIMIT 51""",
+                    (
+                        project,
+                        batch["chat_id"],
+                        batch["identity"],
+                        before,
+                        batch["topic_id"],
+                        batch["anchor"],
+                    ),
+                )
+                return {
+                    "message": self.enrich_messages(db, [current])[0],
+                    "history": self.enrich_messages(db, list(reversed(rows[:50]))),
+                    "tasks": allrows(
+                        db,
+                        """SELECT DISTINCT t.* FROM tasks t JOIN events e ON e.project=t.project AND e.task_id=t.id
+                       JOIN sources s ON s.event_id=e.id WHERE s.project=? AND s.message_id=?
+                       AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.supersedes=e.id)""",
+                        (project, current["id"]),
+                    ),
+                    "next_before_seq": rows[49]["seq"] if len(rows) > 50 else None,
+                }
+            fail("unknown_tool", "unknown session tool", 404)
+
+    @staticmethod
+    def task_detail(db, project, tid):
+        task = one(
+            db, "SELECT * FROM tasks WHERE project=? AND id=?", (project, tid), "task"
+        )
+        events = allrows(
+            db,
+            "SELECT * FROM events WHERE project=? AND task_id=? ORDER BY rowid",
+            (project, tid),
+        )
+        for ev in events:
+            ev["sources"] = [
+                r[0]
+                for r in db.execute(
+                    "SELECT message_id FROM sources WHERE event_id=?", (ev["id"],)
+                )
+            ]
+        return dict(task, events=events)
+
+    def apply_decision(self, a, token):
+        project = a["project"]
+        key = need(a.get("key"), "key")
+        actions, dispositions = a.get("actions"), a.get("dispositions")
+        if not isinstance(actions, list) or not isinstance(dispositions, list):
+            fail("invalid_input", "actions and dispositions must be arrays")
+        fingerprint = digest(packed([actions, dispositions]))
+        with self.connection(True) as db:
+            run = self.session_run(db, project, token)
+            if run["id"] != a.get("run_id"):
+                fail("forbidden", "different run", 403)
+            rid, bid = run["id"], run["batch_id"]
+            old = db.execute("SELECT * FROM receipts WHERE run_id=?", (rid,)).fetchone()
+            if old:
+                if old["request_key"] != key or old["body_hash"] != fingerprint:
+                    fail(
+                        "conflict", "run already committed with different request", 409
+                    )
+                return {"receipt": json.loads(old["payload"])}
+            members = {
+                r[0]
+                for r in db.execute(
+                    "SELECT message_id FROM members WHERE batch_id=?", (bid,)
+                )
+            }
+            seen = {
+                r[0]
+                for r in db.execute(
+                    "SELECT message_id FROM read_members WHERE session_hash=?",
+                    (digest(token),),
+                )
+            }
+            if members - seen:
+                fail(
+                    "unread_members",
+                    "read every page of batch_context before submitting",
+                    409,
+                )
+            coverage = {mid: set() for mid in members}
+            refs = set()
+            for a1 in actions:
+                if not isinstance(a1, dict):
+                    fail("invalid_input", "invalid action")
+                ref = need(a1.get("ref"), "action.ref")
+                sources = a1.get("sources")
+                if (
+                    ref in refs
+                    or not isinstance(sources, list)
+                    or not sources
+                    or not all(isinstance(x, str) and x in members for x in sources)
+                    or len(sources) != len(set(sources))
+                ):
+                    fail(
+                        "invalid_sources",
+                        "actions need unique refs and unique member sources",
+                    )
+                refs.add(ref)
+                for mid in sources:
+                    coverage[mid].add(ref)
+            declared = set()
+            for d in dispositions:
+                if not isinstance(d, dict):
+                    fail("invalid_input", "invalid disposition")
+                mid = need(d.get("message_id"), "message_id")
+                if mid not in members or mid in declared:
+                    fail("invalid_coverage", "unexpected or duplicate member")
+                declared.add(mid)
+                if coverage[mid]:
+                    links = d.get("actions")
+                    if (
+                        d.get("noop")
+                        or not isinstance(links, list)
+                        or not all(isinstance(x, str) for x in links)
+                        or set(links) != coverage[mid]
+                        or len(links) != len(set(links))
+                    ):
+                        fail(
+                            "invalid_coverage", "member links must match action sources"
+                        )
+                elif (
+                    not isinstance(d.get("noop"), str)
+                    or not d["noop"].strip()
+                    or d.get("actions")
+                ):
+                    fail("invalid_coverage", "unaffected members need a noop reason")
+            if declared != members:
+                fail("invalid_coverage", "all members need a disposition")
+            resulting, task_refs, base_versions = [], {}, {}
+            now = self.clock()
+            for action in actions:
+                ref, kind = action["ref"], action.get("kind")
+                if kind in {"reuse", "correct"}:
+                    if run["reason"] != "rerun":
+                        fail("invalid_action", "reuse/correct requires a rerun")
+                    prior = one(
+                        db,
+                        """SELECT e.* FROM events e JOIN runs r ON r.id=e.run_id
+                        WHERE e.id=? AND r.project=? AND r.batch_id=?""",
+                        (need(action.get("event_id"), "event_id"), project, bid),
+                        "prior batch event",
+                    )
+                    if db.execute(
+                        "SELECT 1 FROM events WHERE supersedes=?", (prior["id"],)
+                    ).fetchone():
+                        fail("conflict", "event already superseded", 409)
+                    if kind == "reuse":
+                        linked = {
+                            s[0]
+                            for s in db.execute(
+                                "SELECT message_id FROM sources WHERE event_id=?",
+                                (prior["id"],),
+                            )
+                        }
+                        if linked != set(action["sources"]):
+                            fail("invalid_sources", "reused event sources differ")
+                        task_refs[ref] = prior["task_id"]
+                        resulting.append(
+                            {
+                                "ref": ref,
+                                "kind": kind,
+                                "event_id": prior["id"],
+                                "task_id": prior["task_id"],
+                            }
+                        )
+                        continue
+                body = need(action.get("body"), "action.body")
+                if kind == "create":
+                    tid = ident("task")
+                    parent = action.get("parent_id")
+                    if action.get("parent_ref"):
+                        parent = task_refs.get(action["parent_ref"])
+                        if not parent:
+                            fail("invalid_parent", "unknown parent_ref")
+                    if parent:
+                        one(
+                            db,
+                            "SELECT id FROM tasks WHERE project=? AND id=?",
+                            (project, parent),
+                            "parent",
+                        )
+                    db.execute(
+                        "INSERT INTO tasks VALUES(?,?,?,?,1,?)",
+                        (
+                            tid,
+                            project,
+                            need(action.get("title"), "title"),
+                            parent,
+                            "open",
+                        ),
+                    )
+                elif kind in {"follow", "correct"}:
+                    tid = need(action.get("task_id"), "task_id")
+                    task = one(
+                        db,
+                        "SELECT * FROM tasks WHERE id=? AND project=?",
+                        (tid, project),
+                        "task",
+                    )
+                    version = base_versions.setdefault(tid, task["version"])
+                    if (
+                        type(action.get("version")) is not int
+                        or action["version"] != version
+                    ):
+                        fail("version_conflict", f"reread task {tid}", 409)
+                    self.update_task(db, project, task, action)
+                else:
+                    fail("invalid_action", "expected create, follow, reuse or correct")
+                eid = self.log_event(
+                    db,
+                    project,
+                    tid,
+                    rid,
+                    kind,
+                    body,
+                    "dispatcher",
+                    now,
+                    prior["id"] if kind == "correct" else None,
+                )
+                db.executemany(
+                    "INSERT INTO sources VALUES(?,?,?)",
+                    ((eid, project, m) for m in action["sources"]),
+                )
+                task_refs[ref] = tid
+                resulting.append(
+                    {"ref": ref, "kind": kind, "task_id": tid, "event_id": eid}
+                )
+            if run["expires_at"] <= self.clock():
+                fail("lease_lost", "lease expired during this submission", 409)
+            receipt = {
+                "project": project,
+                "batch_id": bid,
+                "run_id": rid,
+                "actions": resulting,
+                "dispositions": dispositions,
+                "actor": "dispatcher",
+                "knowledge_version": run["knowledge_version"],
+                "created": now,
+            }
+            db.execute(
+                "INSERT INTO receipts VALUES(?,?,?,?,?,?)",
+                (rid, project, key, fingerprint, packed(receipt), now),
+            )
+            return {"receipt": receipt}
+
+    @staticmethod
+    def log_event(db, project, tid, rid, kind, body, actor, now, supersedes=None):
+        eid = ident("event")
+        db.execute(
+            "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
+            (eid, project, tid, rid, kind, body, actor, now, supersedes),
+        )
+        db.execute(
+            """INSERT INTO task_history(project,task_id,version,title,parent_id,status,event_id,created)
+            SELECT project,id,version,title,parent_id,status,?,? FROM tasks WHERE project=? AND id=?""",
+            (eid, now, project, tid),
+        )
+        return eid
+
+    def rerun(self, project, a, actor):
+        bid = need(a.get("batch_id"), "batch_id")
+        key = need(a.get("key"), "key")
+        instruction = need(a.get("instruction"), "instruction")
+        previous = a.get("previous_run_id")
+        f = digest(packed([actor, bid, instruction, previous]))
+        with self.connection(True) as db:
+            one(
+                db,
+                "SELECT id FROM batches WHERE project=? AND id=?",
+                (project, bid),
+                "batch",
+            )
+            existing = db.execute(
+                "SELECT * FROM runs WHERE project=? AND request_key=?", (project, key)
+            ).fetchone()
+            if existing:
+                if existing["request_hash"] != f:
+                    fail("conflict", "request key reused with different content", 409)
+                return {"batch_id": bid, "run_id": existing["id"]}
+            if previous is None:
+                found = db.execute(
+                    """SELECT r.id FROM runs r JOIN receipts c ON r.id=c.run_id
+                    WHERE r.project=? AND r.batch_id=? ORDER BY c.created DESC,r.rowid DESC LIMIT 1""",
+                    (project, bid),
+                ).fetchone()
+                if found:
+                    previous = found["id"]
+            if (
+                previous is None
+                or not db.execute(
+                    """SELECT 1 FROM runs r JOIN receipts c ON r.id=c.run_id
+                 WHERE r.project=? AND r.batch_id=? AND r.id=?""",
+                    (project, bid, previous),
+                ).fetchone()
+            ):
+                fail(
+                    "uncommitted",
+                    "rerun requires a committed result in this batch",
+                    409,
+                )
+            rid, now = ident("run"), self.clock()
+            db.execute(
+                """INSERT INTO runs(id,project,batch_id,reason,instruction,actor,previous_run_id,request_key,request_hash,created,updated)
+                VALUES(?,?,?,'rerun',?,?,?,?,?,?,?)""",
+                (rid, project, bid, instruction, actor, previous, key, f, now, now),
+            )
+            return {"batch_id": bid, "run_id": rid}
+
+    def retry_failed(self, project, a, actor):
+        rid = need(a.get("run_id"), "run_id")
+        key = need(a.get("key"), "key")
+        reason = a.get("reason", "")
+        if not isinstance(reason, str):
+            fail("invalid_input", "reason must be text")
+        f = digest(packed(["retry", actor, rid, reason]))
+        with self.connection(True) as db:
+            old = db.execute(
+                "SELECT * FROM human_requests WHERE project=? AND key=?", (project, key)
+            ).fetchone()
+            if old:
+                if old["fingerprint"] != f:
+                    fail("conflict", "request key already used", 409)
+                return json.loads(old["response"])
+            run = self.run(db, project, rid)
+            if run["state"] != "failed" or self.receipt(db, rid):
+                fail(
+                    "not_failed", "only a terminal uncommitted run can be resumed", 409
+                )
+            now = self.clock()
+            db.execute("UPDATE runs SET state='ready',updated=? WHERE id=?", (now, rid))
+            db.execute(
+                "INSERT INTO retry_log(project,run_id,actor,reason,created) VALUES(?,?,?,?,?)",
+                (project, rid, actor, reason, now),
+            )
+            out = {"run_id": rid, "batch_id": run["batch_id"], "state": "ready"}
+            db.execute(
+                "INSERT INTO human_requests VALUES(?,?,?,?)",
+                (project, key, f, packed(out)),
+            )
+            return out
+
+    def update_task(self, db, project, task, a):
+        tid = task["id"]
+        parent = a.get("parent_id", task["parent_id"])
+        visited = {tid}
+        pointer = parent
+        while pointer is not None:
+            if pointer in visited:
+                fail("invalid_parent", "cyclic task tree", 409)
+            visited.add(pointer)
+            pointer = one(
+                db,
+                "SELECT parent_id FROM tasks WHERE project=? AND id=?",
+                (project, pointer),
+                "parent",
+            )["parent_id"]
+        status = need(a.get("status", task["status"]), "status")
+        transitions = self.projects[project].get("state_transitions")
+        if (
+            status != task["status"]
+            and transitions is not None
+            and status not in transitions.get(task["status"], [])
+        ):
+            fail("invalid_transition", "status transition not allowed", 409)
+        db.execute(
+            "UPDATE tasks SET parent_id=?,title=?,version=version+1,status=? WHERE project=? AND id=?",
+            (
+                parent,
+                need(a.get("title", task["title"]), "title"),
+                status,
+                project,
+                tid,
+            ),
+        )
+
+    def human_write(self, name, project, a, actor):
+        if name == "retries":
+            return self.retry_failed(project, a, actor)
+        if name == "reruns":
+            return self.rerun(project, a, actor)
+        with self.connection(True) as db:
+            body = need(a.get("body"), "body")
+            now = self.clock()
+            if name == "notes":
+                kinds = {
+                    "task": "tasks",
+                    "event": "events",
+                    "message": "messages",
+                    "run": "runs",
+                    "batch": "batches",
+                }
+                target = need(a.get("target_id"), "target_id")
+                kind = need(a.get("kind"), "kind")
+                if kind not in kinds:
+                    fail("invalid_input", "unknown note target kind")
+                one(
+                    db,
+                    f"SELECT id FROM {kinds[kind]} WHERE project=? AND id=?",
+                    (project, target),
+                    "note target",
+                )
+                nid = ident("note")
+                db.execute(
+                    "INSERT INTO notes VALUES(?,?,?,?,?,?,?)",
+                    (nid, project, kind, target, body, actor, now),
+                )
+                return {"id": nid}
+            if name != "corrections":
+                fail("not_found", "unknown operation", 404)
+            key = need(a.get("key"), "key")
+            fingerprint = digest(packed([actor, a]))
+            prior = db.execute(
+                "SELECT * FROM human_requests WHERE project=? AND key=?", (project, key)
+            ).fetchone()
+            if prior:
+                if prior["fingerprint"] != fingerprint:
+                    fail("conflict", "key already used for a different correction", 409)
+                return json.loads(prior["response"])
+            tid = need(a.get("task_id"), "task_id")
+            task = one(
+                db,
+                "SELECT * FROM tasks WHERE project=? AND id=?",
+                (project, tid),
+                "task",
+            )
+            if type(a.get("version")) is not int or task["version"] != a["version"]:
+                fail("version_conflict", "task version has changed", 409)
+            self.update_task(db, project, task, a)
+            supersedes = a.get("event_id")
+            if supersedes:
+                one(
+                    db,
+                    "SELECT id FROM events WHERE project=? AND id=?",
+                    (project, supersedes),
+                    "prior event",
+                )
+                if db.execute(
+                    "SELECT 1 FROM events WHERE supersedes=?", (supersedes,)
+                ).fetchone():
+                    fail("conflict", "event already superseded", 409)
+            eid = self.log_event(
+                db, project, tid, None, "correction", body, actor, now, supersedes
+            )
+            for mid in a.get("sources", []):
+                one(
+                    db,
+                    "SELECT id FROM messages WHERE project=? AND id=?",
+                    (project, mid),
+                    "source",
+                )
+                db.execute("INSERT INTO sources VALUES(?,?,?)", (eid, project, mid))
+            response = {"task_id": tid, "event_id": eid, "version": a["version"] + 1}
+            db.execute(
+                "INSERT INTO human_requests VALUES(?,?,?,?)",
+                (project, key, fingerprint, packed(response)),
+            )
+            return response
+
+    def snapshot(self, project):
+        tables = (
+            "tasks",
+            "events",
+            "sources",
+            "batches",
+            "members",
+            "messages",
+            "runs",
+            "receipts",
+            "notes",
+            "task_history",
+            "retry_log",
+        )
+        with self.connection() as db:
+            data = {
+                k: allrows(
+                    db, f"SELECT * FROM {k} WHERE project=? ORDER BY rowid", (project,)
+                )
+                for k in tables
+            }
+            data["messages"] = allrows(
+                db,
+                """SELECT m.*,p.platform_id FROM messages m JOIN platform_messages p
+                 ON p.project=m.project AND p.canonical_id=m.id WHERE m.project=? ORDER BY m.seq""",
+                (project,),
+            )
+            self.enrich_messages(db, data["messages"])
+            data["attempts"] = allrows(
+                db,
+                """SELECT h.id,h.run_id,h.owner,h.started,m.product,m.skill_version,m.session_id,
+                m.session_started,m.ended,m.outcome,m.exit_code FROM lease_history h JOIN runs r ON r.id=h.run_id
+                LEFT JOIN attempt_details m ON m.attempt_id=h.id WHERE r.project=? ORDER BY h.id""",
+                (project,),
+            )
+            data["receipts"] = [json.loads(r["payload"]) for r in data["receipts"]]
+            data["runs"] = [self.public_run(r) for r in data["runs"]]
+            return dict(data, project=project)
+
+    def topic_args(self, project, token, bid):
+        with self.connection() as db:
+            run = self.session_run(db, project, token)
+            if run["batch_id"] != bid:
+                fail("forbidden", "outside batch", 403)
+            row = one(
+                db,
+                """SELECT m.* FROM batches b JOIN messages m ON m.project=b.project AND m.id=b.anchor
+                    WHERE b.project=? AND b.id=?""",
+                (project, bid),
+            )
+            if not row["topic_id"] or not row["platform_ts"]:
+                fail("context_unavailable", "reliable topic and cutoff required", 409)
+            try:
+                ms = float(row["platform_ts"])
+                if ms < 10**11:
+                    ms *= 1000
+                return dict(
+                    identity=row["identity"],
+                    chat_id=row["chat_id"],
+                    topic_id=row["topic_id"],
+                    until_ms=int(ms),
+                )
+            except (TypeError, ValueError, OverflowError):
+                fail("context_unavailable", "invalid platform timestamp", 409)
+
+    def send_args(self, project, chat, reply, binding_identity=None):
+        matches = [
+            b
+            for (identity, c), (p, b) in self.bindings.items()
+            if p == project
+            and (chat is None or c == chat)
+            and (binding_identity is None or identity == binding_identity)
+        ]
+        if len(matches) != 1:
+            fail("invalid_binding", "select a unique project binding")
+        b = matches[0]
+        if reply:
+            with self.connection() as db:
+                row = one(
+                    db,
+                    """SELECT p.platform_id FROM messages m JOIN platform_messages p
+                    ON p.project=m.project AND p.canonical_id=m.id WHERE m.project=? AND m.identity=? AND m.chat_id=? AND m.id=?""",
+                    (project, b["identity"], b["chat_id"], reply),
+                    "reply target",
+                )
+                reply = row["platform_id"]
+        return dict(identity=b["identity"], chat_id=b["chat_id"], reply_to=reply)
