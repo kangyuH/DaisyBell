@@ -31,6 +31,25 @@ python3 -m daisy_v2.server --config "$HOME/daisy-state/example/config.json"
 
 Open the configured loopback address (default port 8090). Sign into the WebUI with the private `human.token` generated in the new instance. `GET /healthz` checks the listener. MCP uses `POST /mcp` with a bearer. Use SSH forwarding or an authenticated TLS reverse proxy for a second machine. Keep the database on local persistent storage. For an online backup use SQLite's backup operation, which includes committed WAL data.
 
+## Connect a developer agent
+
+A developer credential identifies one operator and its allowed projects. To create a new instance with two operators, add `--developer workstation-a --developer workstation-b` to the instance builder command above. It writes separate private `developer-workstation-a.token` and `developer-workstation-b.token` files. For an existing instance, provision a new random bearer per operator in its private `tokens` map with `role: developer`, a stable `actor` and the intended `projects`. Activate configuration changes during the service rollout. Existing daemon, dispatcher, human and ingress credentials keep their original scopes.
+
+From the Daisy checkout on each client machine, install into the **agent's working project** using Python 3.11+. Use an HTTPS service address or forward a local loopback port over SSH. Load the private bearer into the environment of the actual agent process.
+
+```bash
+export DAISY_DEVELOPER_TOKEN="$(cat /private/developer-workstation-a.token)"
+python3 -m deployment.install_developer_client --client codex \
+  --workspace /path/to/working-project --url http://127.0.0.1:8090/mcp --project sample
+```
+
+For Cursor, use `--client cursor` and that operator's own bearer. On Windows, set `$env:DAISY_DEVELOPER_TOKEN = (Get-Content -Raw 'C:\private\developer-workstation-a.token').Trim()` before launching the host. Trust the project and approve its Daisy server and startup hook in the native client. Codex exposes hook review under `/hooks`. A headless Codex run must also have permission to call the intended Daisy tools. For isolated unattended acceptance, approval can be scoped to this server with `-c 'mcp_servers.daisy_developer.default_tools_approval_mode="approve"'`. The installer keeps authorization decisions with the operator.
+
+- **Starting or resuming.** Set `DAISY_TASK_ID` for a specific launch, or identify the task in the first message. The startup hook uses an explicit task ID or searches by the current native session. One match loads the task. Multiple matches require selection. A disconnected start keeps the read pending until the first task action. For a different task, change or clear the launch variable.
+- **Working on a task.** `search_tasks` and `task_detail` read the authorized project. `attach_task_source` records the current host session on the chosen task. `append_task_event` records progress and evidence. `create_subtask` saves a child, its goal and acceptance criteria, creation event and source together. Reuse the same `request_key` and arguments after a transport failure. Include `expected_version` for a status change. A version conflict includes the current task version for a new decision.
+- **Handing off.** Pass the returned `daisy://projects/{project}/tasks/{task_id}` to the next operator. The resource and tool expose the same task with its parent, children, recent events, evidence and registered sources. A native conversation ID is stored with its agent name as a task attribute. The workbench shows these records in the latest task tree. Earlier tasks without recorded goals or acceptance criteria return null for those fields.
+- **Skill distribution.** Clients implementing the 2026-07-28 MCP protocol can discover `io.modelcontextprotocol/skills` with `server/discover`, fetch the manifest with `skills/list` and `skills/get`, and fetch its listed file using `resources/read`. Check `frontmatter.metadata.version`, size and SHA-256 against the returned bytes before loading. The installer supplies the same skill and a host startup hook for Codex and Cursor. A tools-only client can call `task_detail` directly.
+
 ## Run a dispatcher on an agent machine
 
 Provision a daemon token restricted to its project. For a remote service use HTTPS or a loopback SSH tunnel. Configure `DAISY_MCP_URL`, `DAISY_DAEMON_TOKEN_FILE` and `DAISY_DISPATCHER_RUNTIME` in this daemon's private environment file. Runtime options are `pi` and `cursor-cli`. Configure the following only on the agent machine.
@@ -85,3 +104,26 @@ python3 acceptance/replay_reference.py /path/to/private/reference-input
 ```
 
 The controlled-model Pi run uses the real SDK, MCP and SQLite with deterministic responses. The other two product runs require their respective live accounts. The reference driver reads `reference.json` (the frozen exporter projection without private attempt traces) and `expected.json` (the independent aggregate acceptance record). It uses a fresh temporary instance by default. Supply `--keep-instance` with a new private directory and `--port` to retain a reviewable local instance. Keep customer records, account identifiers, credentials, provider transcripts, databases and fixture projections outside the Git history.
+
+
+### Verify a developer handoff
+
+From the checkout, start a synthetic loopback service in a new directory. It has its own SQLite database, operating-system-assigned port and two developer credentials. Use a second terminal for the HTTP exercise.
+
+```bash
+python3 -m acceptance.developer_handoff serve /tmp/daisy-workstation-test
+# In the second terminal
+python3 -m acceptance.developer_handoff wire /tmp/daisy-workstation-test
+```
+
+For native acceptance, start another fresh fixture and install the corresponding host integration in a disposable project on each machine. Use the port recorded in the fixture's `port` file and give each client only its own bearer. In Codex, select `sample/handoff`, register its native source, record evidence with kind `test` and ref `tests/month-boundary`, and create one child titled `Check month boundary` with a goal and acceptance criterion. In Cursor, start with the returned child ID, read the child and parent evidence, register its own source and append `Month boundary verified`. Resume the original Codex session with `DAISY_TASK_ID` cleared, select the child and read back the Cursor event. Verify both the persisted ledger and its workbench view.
+
+```bash
+python3 -m acceptance.developer_handoff verify /tmp/daisy-native-test
+node tests/daisy_interfaces/developer_handoff_browser.cjs \
+  "http://127.0.0.1:$(cat /tmp/daisy-native-test/port)" /tmp/daisy-native-test/human.token
+```
+
+The browser check uses Playwright and an installed Chrome. The service and both clients can run alongside replay with separate loopback ports, credentials and fixture directories. Stop the fixture and SSH forwarding after acceptance. Before switching a live installation, take a consistent SQLite backup, test the version upgrade on a restored copy, and schedule activation of the new service binary and developer credentials.
+
+On 2026-12-04, Windows Codex CLI and Linux Cursor CLI completed this handoff on separate machines with a synthetic ledger. Each registered its actual native session ID. Both original chats resumed and read the same verification event. Cursor also recovered that event from a restored SQLite backup. Chrome displayed the goal, acceptance criteria, sources and evidence, and an open read-only view refreshed after a subsequent MCP write.

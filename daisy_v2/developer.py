@@ -1,0 +1,286 @@
+"""Project-scoped task reads and atomic, attributed developer writes."""
+
+import json
+from urllib.parse import quote
+
+from .store import Problem, allrows, digest, fail, ident, need, one, packed
+
+
+def task_uri(project, task_id):
+    return f"daisy://projects/{quote(project, safe='')}/tasks/{quote(task_id, safe='')}"
+
+
+def _task(db, project, task_id):
+    return one(
+        db, "SELECT * FROM tasks WHERE project=? AND id=?",
+        (project, need(task_id, "task_id")), "task",
+    )
+
+
+def _source_rows(db, project, task_id=None):
+    sql = """SELECT a.task_id,d.source_agent,d.session_id,d.id AS daisy_session_id,
+                    d.actor,a.created
+             FROM task_agent_sources a JOIN developer_sources d
+               ON d.project=a.project AND d.id=a.source_id
+             WHERE a.project=?"""
+    args = [project]
+    if task_id is not None:
+        sql += " AND a.task_id=?"
+        args.append(task_id)
+    return allrows(db, sql + " ORDER BY a.rowid", args)
+
+
+def enrich_snapshot(db, project, data):
+    """Add developer metadata to the existing workbench projection in one read transaction."""
+    specs = {
+        row["task_id"]: row for row in db.execute(
+            "SELECT task_id,goal,acceptance FROM developer_task_specs WHERE project=?", (project,)
+        )
+    }
+    tasks = {t["id"]: t for t in data["tasks"]}
+    for tid, task in tasks.items():
+        spec = specs.get(tid)
+        task.update(goal=spec["goal"] if spec else None,
+                    acceptance=spec["acceptance"] if spec else None, agent_sources=[])
+    for source in _source_rows(db, project):
+        tasks[source.pop("task_id")]["agent_sources"].append(source)
+    events = {ev["id"]: ev for ev in data["events"]}
+    for row in db.execute(
+        """SELECT d.event_id,d.evidence,d.source_id FROM developer_event_details d
+           JOIN events e ON e.id=d.event_id WHERE e.project=?""", (project,)
+    ):
+        events[row["event_id"]].update(
+            evidence=json.loads(row["evidence"]), daisy_session_id=row["source_id"]
+        )
+
+
+def _page(a, scope):
+    size = a.get("limit", 25)
+    if type(size) is not int or not 1 <= size <= 100:
+        fail("invalid_input", "limit must be between 1 and 100")
+    prefix = digest(packed(scope))[:20] + "."
+    cursor = a.get("cursor")
+    if cursor is None:
+        return size, None, prefix
+    if not isinstance(cursor, str) or not cursor.startswith(prefix):
+        fail("invalid_input", "cursor belongs to a different query")
+    suffix = cursor[len(prefix):]
+    if not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 19:
+        fail("invalid_input", "invalid cursor")
+    position = int(suffix)
+    if not 0 < position <= 2**63 - 1:
+        fail("invalid_input", "invalid cursor")
+    return size, position, prefix
+
+
+def _window(rows, limit, prefix):
+    page = rows[:limit]
+    cursor = prefix + str(page[-1]["position"]) if len(rows) > limit else None
+    for row in page:
+        del row["position"]
+    return page, cursor
+
+
+def _ref(project, row):
+    return dict(id=row["id"], title=row["title"], uri=task_uri(project, row["id"]))
+
+
+def _path(db, project, parent):
+    rows = db.execute(
+        """WITH RECURSIVE lineage(id,title,parent_id,depth) AS (
+             SELECT id,title,parent_id,1 FROM tasks WHERE project=? AND id=?
+             UNION ALL SELECT t.id,t.title,t.parent_id,l.depth+1
+             FROM tasks t JOIN lineage l ON t.id=l.parent_id WHERE t.project=?
+           ) SELECT id,title FROM lineage ORDER BY depth DESC""",
+        (project, parent, project),
+    )
+    return [_ref(project, row) for row in rows]
+
+
+def _search(db, a, actor):
+    project = a["project"]
+    filters = {key: need(a[key], key) for key in ("query", "source_agent", "session_id") if key in a}
+    limit, after, prefix = _page(a, ["search", project, actor, filters])
+    sql = "SELECT t.rowid AS position,t.* FROM tasks t WHERE t.project=? AND t.rowid>?"
+    params = [project, after or 0]
+    if "query" in filters:
+        sql += " AND (instr(lower(t.title),lower(?))>0 OR t.id=?)"
+        params.extend([filters["query"]] * 2)
+    if "session_id" in filters or "source_agent" in filters:
+        sql += """ AND EXISTS (SELECT 1 FROM task_agent_sources a JOIN developer_sources d
+                    ON a.project=d.project AND a.source_id=d.id
+                    WHERE a.project=t.project AND a.task_id=t.id AND d.actor=?"""
+        params.append(actor)
+        for key in ("source_agent", "session_id"):
+            if key in filters:
+                sql += f" AND d.{key}=?"
+                params.append(filters[key])
+        sql += ")"
+    rows = allrows(db, sql + " ORDER BY t.rowid LIMIT ?", (*params, limit + 1))
+    tasks, cursor = _window(rows, limit, prefix)
+    for task in tasks:
+        task.update(uri=task_uri(project, task["id"]), parent_path=_path(db, project, task["parent_id"]))
+    return dict(tasks=tasks, next_cursor=cursor)
+
+
+def _detail(db, a):
+    project = a["project"]
+    task = _task(db, project, a.get("task_id"))
+    tid = task["id"]
+    spec = db.execute(
+        "SELECT goal,acceptance FROM developer_task_specs WHERE project=? AND task_id=?", (project, tid)
+    ).fetchone()
+    task.update(dict(spec) if spec else dict(goal=None, acceptance=None))
+    task["uri"] = task_uri(project, tid)
+    task["parent"] = _ref(project, _task(db, project, task["parent_id"])) if task["parent_id"] else None
+    task["children"] = [_ref(project, row) for row in db.execute(
+        "SELECT id,title FROM tasks WHERE project=? AND parent_id=? ORDER BY rowid", (project, tid)
+    )]
+    task["agent_sources"] = _source_rows(db, project, tid)
+    for source in task["agent_sources"]:
+        del source["task_id"]
+    limit, before, prefix = _page(a, ["events", project, tid])
+    sql = """SELECT e.rowid AS position,e.*,d.evidence,d.source_id AS daisy_session_id
+             FROM events e LEFT JOIN developer_event_details d ON d.event_id=e.id
+             WHERE e.project=? AND e.task_id=?"""
+    params = [project, tid]
+    if before is not None:
+        sql += " AND e.rowid<?"
+        params.append(before)
+    rows = allrows(db, sql + " ORDER BY e.rowid DESC LIMIT ?", (*params, limit + 1))
+    events, cursor = _window(rows, limit, prefix)
+    for event in events:
+        event["evidence"] = json.loads(event["evidence"]) if event["evidence"] else []
+        event["sources"] = [row[0] for row in db.execute(
+            "SELECT message_id FROM sources WHERE project=? AND event_id=? ORDER BY rowid",
+            (project, event["id"]),
+        )]
+    return dict(task, events=events, next_cursor=cursor)
+
+
+def _source(db, project, actor, a):
+    """The native pair lives in the authenticated principal's project namespace."""
+    if "daisy_session_id" in a:
+        if "source_agent" in a or "session_id" in a:
+            fail("invalid_input", "use a Daisy source ID or the native pair")
+        return one(
+            db, """SELECT id,source_agent,session_id FROM developer_sources
+                   WHERE id=? AND project=? AND actor=?""",
+            (need(a["daisy_session_id"], "daisy_session_id"), project, actor), "source",
+        )
+    agent = need(a.get("source_agent"), "source_agent")
+    session = need(a.get("session_id"), "session_id")
+    row = db.execute(
+        """SELECT id,source_agent,session_id FROM developer_sources
+           WHERE project=? AND actor=? AND source_agent=? AND session_id=?""",
+        (project, actor, agent, session),
+    ).fetchone()
+    if row:
+        return dict(row)
+    source_id = ident("src")
+    db.execute("INSERT INTO developer_sources VALUES(?,?,?,?,?)", (source_id, project, actor, agent, session))
+    return dict(id=source_id, source_agent=agent, session_id=session)
+
+
+def _attach(db, project, tid, source_id, now):
+    db.execute(
+        """INSERT INTO task_agent_sources VALUES(?,?,?,?)
+           ON CONFLICT(project,task_id,source_id) DO NOTHING""", (project, tid, source_id, now)
+    )
+
+
+def _version(task, expected):
+    if type(expected) is not int or expected < 1:
+        fail("invalid_input", "expected task version must be a positive integer")
+    if expected != task["version"]:
+        error = Problem("version_conflict", f"reread task {task['id']} at version {task['version']}", 409)
+        error.details = {"task_id": task["id"], "current_version": task["version"]}
+        raise error
+
+
+def _check_evidence(db, project, evidence):
+    if not isinstance(evidence, list):
+        fail("invalid_input", "evidence must be an array")
+    messages = set()
+    domain_refs = {"message": "messages", "task": "tasks", "event": "events"}
+    for item in evidence:
+        if not isinstance(item, dict) or set(item) - {"kind", "ref", "label"}:
+            fail("invalid_input", "evidence entries require kind and ref, with optional label")
+        kind = need(item.get("kind"), "evidence.kind")
+        ref = need(item.get("ref"), "evidence.ref")
+        if "label" in item:
+            need(item["label"], "evidence.label")
+        if kind in domain_refs:
+            one(db, f"SELECT id FROM {domain_refs[kind]} WHERE project=? AND id=?", (project, ref), kind)
+        if kind == "message":
+            messages.add(ref)
+    return messages
+
+
+def _write(store, db, name, a, actor):
+    project = a["project"]
+    now = store.clock()
+    if name == "create_subtask":
+        parent = _task(db, project, a.get("parent_id"))
+        if "expected_parent_version" in a:
+            _version(parent, a["expected_parent_version"])
+        title, goal, acceptance = [need(a.get(key), key) for key in ("title", "goal", "acceptance")]
+        tid = ident("task")
+        source = _source(db, project, actor, a)
+        db.execute("INSERT INTO tasks VALUES(?,?,?,?,1,'open')", (tid, project, title, parent["id"]))
+        db.execute("INSERT INTO developer_task_specs VALUES(?,?,?,?)", (project, tid, goal, acceptance))
+        _attach(db, project, tid, source["id"], now)
+        eid = store.log_event(db, project, tid, None, "create", goal, actor, now)
+        db.execute("INSERT INTO developer_event_details VALUES(?,?,?)", (eid, source["id"], "[]"))
+        return dict(task_id=tid, uri=task_uri(project, tid), parent_id=parent["id"], event_id=eid, version=1)
+
+    task = _task(db, project, a.get("task_id"))
+    tid = task["id"]
+    source = _source(db, project, actor, a)
+    _attach(db, project, tid, source["id"], now)
+    if name == "attach_task_source":
+        return dict(task_id=tid, source_agent=source["source_agent"],
+                    session_id=source["session_id"], daisy_session_id=source["id"])
+
+    kind = need(a.get("kind"), "kind")
+    body = need(a.get("body"), "body")
+    if kind in {"create", "reuse", "correct", "correction"}:
+        fail("invalid_input", "choose a developer event kind such as progress, blocker or delivery")
+    if "status" in a or "expected_version" in a:
+        _version(task, a.get("expected_version"))
+    evidence = a.get("evidence", [])
+    messages = _check_evidence(db, project, evidence)
+    changes = {"status": a["status"]} if "status" in a else {}
+    store.update_task(db, project, task, changes)
+    eid = store.log_event(db, project, tid, None, kind, body, actor, now)
+    db.execute("INSERT INTO developer_event_details VALUES(?,?,?)", (eid, source["id"], packed(evidence)))
+    db.executemany("INSERT INTO sources VALUES(?,?,?)", ((eid, project, mid) for mid in sorted(messages)))
+    return dict(task_id=tid, event_id=eid, version=task["version"] + 1)
+
+
+def call(store, name, args, actor):
+    """Apply an already-authorized developer tool call; scope every lookup to its project."""
+    project = need(args.get("project"), "project")
+    need(actor, "actor")
+    if project not in store.projects:
+        fail("forbidden", "project is outside authorization", 403)
+    if name in ("search_tasks", "task_detail"):
+        with store.connection() as db:
+            return _search(db, args, actor) if name == "search_tasks" else _detail(db, args)
+    if name not in ("attach_task_source", "append_task_event", "create_subtask"):
+        fail("invalid_input", "unknown developer tool")
+    key = need(args.get("request_key"), "request_key")
+    fingerprint = digest(packed(args))
+    scope = (project, actor, name, key)
+    with store.connection(True) as db:
+        previous = db.execute(
+            """SELECT fingerprint,response FROM developer_requests
+               WHERE project=? AND actor=? AND tool=? AND request_key=?""", scope
+        ).fetchone()
+        if previous:
+            if fingerprint != previous["fingerprint"]:
+                fail("conflict", "request key already used with different arguments", 409)
+            return json.loads(previous["response"])
+        response = _write(store, db, name, args, actor)
+        db.execute("INSERT INTO developer_requests VALUES(?,?,?,?,?,?)", (*scope, fingerprint, packed(response)))
+        return response

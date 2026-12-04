@@ -112,6 +112,23 @@ CREATE TABLE IF NOT EXISTS receipts(run_id TEXT PRIMARY KEY REFERENCES runs(id),
  request_key TEXT NOT NULL,body_hash TEXT NOT NULL,payload TEXT NOT NULL,created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,project TEXT NOT NULL,kind TEXT NOT NULL,
  target_id TEXT NOT NULL,body TEXT NOT NULL,actor TEXT NOT NULL,created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS developer_task_specs(
+ project TEXT NOT NULL,task_id TEXT NOT NULL,goal TEXT NOT NULL,acceptance TEXT NOT NULL,
+ PRIMARY KEY(project,task_id), FOREIGN KEY(project,task_id) REFERENCES tasks(project,id));
+CREATE TABLE IF NOT EXISTS developer_sources(
+ id TEXT PRIMARY KEY,project TEXT NOT NULL,actor TEXT NOT NULL,source_agent TEXT NOT NULL,session_id TEXT NOT NULL,
+ UNIQUE(project,actor,source_agent,session_id), UNIQUE(project,id));
+CREATE TABLE IF NOT EXISTS task_agent_sources(
+ project TEXT NOT NULL,task_id TEXT NOT NULL,source_id TEXT NOT NULL,created REAL NOT NULL,
+ PRIMARY KEY(project,task_id,source_id), FOREIGN KEY(project,task_id) REFERENCES tasks(project,id),
+ FOREIGN KEY(project,source_id) REFERENCES developer_sources(project,id));
+CREATE TABLE IF NOT EXISTS developer_event_details(
+ event_id TEXT PRIMARY KEY REFERENCES events(id),source_id TEXT NOT NULL REFERENCES developer_sources(id),
+ evidence TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS developer_requests(
+ project TEXT NOT NULL,actor TEXT NOT NULL,tool TEXT NOT NULL,request_key TEXT NOT NULL,
+ fingerprint TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(project,actor,tool,request_key));
+CREATE INDEX IF NOT EXISTS events_by_project_task ON events(project,task_id);
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
 """
@@ -126,6 +143,7 @@ for table, operation, trigger in (
     ("receipts", "INSERT", "receipt"),
     ("events", "INSERT", "event"),
     ("notes", "INSERT", "note"),
+    ("task_agent_sources", "INSERT", "task_source"),
 ):
     SCHEMA += f"""
 CREATE TRIGGER IF NOT EXISTS dispatcher_progress_{trigger} AFTER {operation} ON {table}
@@ -1350,6 +1368,8 @@ class Store:
             return response
 
     def snapshot(self, project):
+        from .developer import enrich_snapshot
+
         tables = (
             "tasks",
             "events",
@@ -1386,6 +1406,7 @@ class Store:
             )
             data["receipts"] = [json.loads(r["payload"]) for r in data["receipts"]]
             data["runs"] = [self.public_run(r) for r in data["runs"]]
+            enrich_snapshot(db, project, data)
             return dict(data, project=project)
 
     def topic_args(self, project, token, bid):

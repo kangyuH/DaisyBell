@@ -104,8 +104,7 @@ async function refresh({ observedDispatcher = null, followLatest = false } = {})
   const revision = dispatcher?.revision ?? null;
   const data = await api(url("/snapshot"));
   if (stamp !== state.clock) return;
-  if (!data.permissions?.includes("dispatcher")) dispatcher = null;
-  else if (!dispatcher) dispatcher = await api(url("/dispatcher"));
+  if (!dispatcher && data.permissions?.includes("read")) dispatcher = await api(url("/dispatcher"));
   if (stamp !== state.clock) return;
   const oldSteps = steps();
   const atLatestEnd = followLatest && $("tree-time").value === "latest" &&
@@ -120,10 +119,10 @@ async function refresh({ observedDispatcher = null, followLatest = false } = {})
 }
 function renderDispatcher() {
   const settings = state.dispatcher;
-  $("dispatcher-controls").hidden = !settings;
+  $("dispatcher-controls").hidden = !settings?.can_write;
   $("debug-toggle").setAttribute("aria-checked", String(!!settings?.debug_enabled));
   $("debug-toggle").disabled = !settings?.can_write || state.dispatcherBusy;
-  $("debug-settings").hidden = !settings?.debug_enabled;
+  $("debug-settings").hidden = !settings?.can_write || !settings.debug_enabled;
   $("dispatcher-runtime").value = settings?.runtime || "";
   const locked = !settings?.debug_enabled || !settings?.can_write || state.dispatcherBusy;
   $("dispatcher-runtime").disabled = locked;
@@ -417,7 +416,12 @@ function scopeTasks(at) {
     if (!latest.has(h.task_id) || latest.get(h.task_id).version < h.version)
       latest.set(h.task_id, { ...h, id: h.task_id });
   }
-  return all("tasks").map((t) => latest.get(t.id)).filter(Boolean);
+  return all("tasks").flatMap(task => {
+    const historical = latest.get(task.id);
+    if (!historical) return [];
+    return [{ ...historical, goal: task.goal, acceptance: task.acceptance,
+      agent_sources: (task.agent_sources || []).filter(source => !at.initial && source.created <= at.time) }];
+  });
 }
 function runsFor(b) {
   return b
@@ -641,6 +645,7 @@ function renderTree(reveal) {
     );
     for (const s of all("sources").filter((s) => s.event_id === event.id))
       card.append(linkMessage(s.message_id));
+    appendEvidence(card, event);
     history.append(card);
   }
   box.append(history);
@@ -907,6 +912,13 @@ function notes(parent, kind, id) {
       ),
     );
 }
+function appendEvidence(card, event) {
+  for (const item of event.evidence || []) {
+    const evidence = el("p", "依据 · " + (item.label || item.kind) + " ", "meta");
+    evidence.append(el("code", item.ref));
+    card.append(evidence);
+  }
+}
 function taskDetail(parent, row, asOf = null) {
   parent.append(
     el("h2", label(row)),
@@ -921,6 +933,16 @@ function taskDetail(parent, row, asOf = null) {
     const p = el("p", "父任务 ");
     p.append(linkTask(row.parent_id, asOf));
     parent.append(p);
+  }
+  if (row.goal) section(parent, "任务目标").append(el("p", row.goal));
+  if (row.acceptance) section(parent, "验收条件").append(el("p", row.acceptance));
+  if (row.agent_sources?.length) {
+    const sources = section(parent, "办理来源");
+    for (const source of row.agent_sources) {
+      const entry = el("p", source.source_agent + " · ");
+      entry.append(el("code", source.session_id));
+      sources.append(entry);
+    }
   }
   const events = section(parent, "事件与原话");
   const relevant = all("events").filter(
@@ -937,6 +959,7 @@ function taskDetail(parent, row, asOf = null) {
     );
     for (const s of all("sources").filter((s) => s.event_id === ev.id))
       card.append(linkMessage(s.message_id));
+    appendEvidence(card, ev);
     if (ev.supersedes) card.append(el("small", "更正自 " + ev.supersedes));
     if (asOf === null && can("corrections"))
       card.append(

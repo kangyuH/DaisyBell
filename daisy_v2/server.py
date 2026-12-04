@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from . import developer_protocol as protocol
 from .store import Problem, Store, digest, fail, need, packed
 
 STRING = {"type": "string"}
@@ -181,6 +182,58 @@ TOOLS = {
 }
 
 
+# Developer tools retain the shared task_detail name while exposing a distinct
+# live task view and cursor. Dispatcher reads remain batch- and lease-scoped.
+PAGE = {"cursor": STRING, "limit": INTEGER}
+SOURCE = {"source_agent": STRING, "session_id": STRING, "daisy_session_id": STRING}
+EVIDENCE = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {"kind": STRING, "ref": STRING, "label": STRING},
+        "required": ["kind", "ref"],
+        "additionalProperties": False,
+    },
+}
+DEVELOPER_TOOLS = {
+    "search_tasks": spec(
+        "developer", "Find project tasks by title or by native source agent and session.", "",
+        query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
+    ),
+    "task_detail": spec(
+        "developer", "Read the current task, hierarchy, evidence, events and source attributes.",
+        "task_id", task_id=STRING, **PAGE,
+    ),
+    "attach_task_source": spec(
+        "developer", "Attach a native source_agent and session_id or reuse their "
+        "previously registered daisy_session_id for this task.",
+        "task_id request_key", task_id=STRING, request_key=STRING, **SOURCE,
+    ),
+    "append_task_event": spec(
+        "developer", "Append a sourced task event. Provide source_agent and session_id "
+        "or their daisy_session_id. Changing status requires expected_version.",
+        "task_id kind body request_key", task_id=STRING, kind=STRING, body=STRING,
+        evidence=EVIDENCE, status=STRING, expected_version=INTEGER, request_key=STRING, **SOURCE,
+    ),
+    "create_subtask": spec(
+        "developer", "Create a child under the explicit parent. Provide source_agent and "
+        "session_id or their daisy_session_id. Reuse the request key for retries.",
+        "parent_id title goal acceptance request_key", parent_id=STRING, title=STRING,
+        goal=STRING, acceptance=STRING, expected_parent_version=INTEGER, request_key=STRING, **SOURCE,
+    ),
+}
+for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
+    definition["annotations"] = {
+        "readOnlyHint": tool_name in {"search_tasks", "task_detail"},
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+
+
+def tools_for(role):
+    return DEVELOPER_TOOLS if role == "developer" else TOOLS
+
+
 def verify_args(schema, args):
     if (
         not isinstance(args, dict)
@@ -206,7 +259,16 @@ class Application:
             not t
             or not isinstance(v, dict)
             or not set(v["projects"]) <= config["projects"].keys()
-            or v["role"] not in {"human", "daemon", "ingress", "sender"}
+            or v["role"] not in {"human", "daemon", "ingress", "sender", "developer"}
+            or (
+                v["role"] == "developer"
+                and (
+                    not isinstance(v["projects"], list)
+                    or not v["projects"]
+                    or not isinstance(v.get("actor"), str)
+                    or not v["actor"].strip()
+                )
+            )
             for t, v in self.tokens.items()
         ):
             raise ValueError("invalid credentials configuration")
@@ -263,12 +325,15 @@ class Application:
         )
 
     def call(self, auth, token, name, args):
-        tool = TOOLS.get(name)
+        tool = tools_for(auth["role"]).get(name) if isinstance(name, str) else None
         if not tool or auth["role"] not in tool[0]:
             fail("forbidden", "tool unavailable for this role", 403)
         verify_args(tool[1]["inputSchema"], args)
         project = args["project"]
         self.project(auth, project)
+        if auth["role"] == "developer":
+            from . import developer
+            return developer.call(self.store, name, args, auth["actor"])
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
         if name == "send_message":
@@ -325,8 +390,17 @@ class Application:
             for item in data[resource]:
                 if item["id"] == oid:
                     if resource == "tasks":
-                        with self.store.connection() as db:
-                            return self.store.task_detail(db, project, oid)
+                        # Reuse this authorized snapshot, including its chronological
+                        # order, all events and developer metadata, for the human view.
+                        events = {
+                            event["id"]: dict(event, sources=[], evidence=event.get("evidence", []))
+                            for event in data["events"] if event["task_id"] == oid
+                        }
+                        for source in data["sources"]:
+                            event = events.get(source["event_id"])
+                            if event is not None:
+                                event["sources"].append(source["message_id"])
+                        return dict(item, events=list(events.values()))
                     return item
         fail("not_found", "resource not found", 404)
 
@@ -373,21 +447,34 @@ class Handler(BaseHTTPRequestHandler):
         params = req.get("params", {})
         if not isinstance(params, dict):
             return self.rpc_error(req, -32602, "invalid parameters")
-        if method == "initialize":
-            versions = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+        try:
+            modern = protocol.checked_modern_request(self.headers, method, params)
+        except protocol.RPCError as exc:
+            return self.rpc_error(req, exc.code, str(exc), exc.status, exc.data)
+        if method == "server/discover" and modern:
+            result = {
+                "supportedVersions": protocol.VERSIONS,
+                "capabilities": protocol.capabilities(auth["role"], True),
+            }
+        elif method == "initialize" and not modern:
             v = params.get("protocolVersion")
             result = {
-                "protocolVersion": v if v in versions else "2025-06-18",
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "Daisy", "version": "2"},
+                "protocolVersion": v if v in protocol.LEGACY else "2025-06-18",
+                "capabilities": protocol.capabilities(auth["role"], False),
+                "serverInfo": protocol.SERVER_INFO,
             }
+        elif method in {"resources/list", "resources/templates/list", "resources/read", "skills/list", "skills/get"}:
+            try:
+                result = protocol.resource_request(self.server.app, auth, token, method, params, modern)
+            except protocol.RPCError as exc:
+                return self.rpc_error(req, exc.code, str(exc), exc.status, exc.data)
         elif method == "ping":
             result = {}
         elif method == "tools/list":
             result = {
                 "tools": [
                     dict(name=n, **tool)
-                    for n, (roles, tool) in TOOLS.items()
+                    for n, (roles, tool) in tools_for(auth["role"]).items()
                     if auth["role"] in roles
                 ]
             }
@@ -398,7 +485,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 error = False
             except Problem as ex:
-                out = {"error": {"code": ex.code, "message": str(ex)}}
+                detail = {"code": ex.code, "message": str(ex)}
+                if getattr(ex, "details", None):
+                    detail["details"] = ex.details
+                out = {"error": detail}
                 error = True
             result = {
                 "isError": error,
@@ -406,18 +496,16 @@ class Handler(BaseHTTPRequestHandler):
                 "content": [{"type": "text", "text": packed(out)}],
             }
         else:
-            return self.rpc_error(req, -32601, "method not found")
+            return self.rpc_error(req, -32601, "method not found", 404 if modern else 200)
+        if modern:
+            result = protocol.modern_result(method, result)
         return self.reply(200, {"jsonrpc": "2.0", "id": req["id"], "result": result})
 
-    def rpc_error(self, req, code, message):
-        return self.reply(
-            200,
-            {
-                "jsonrpc": "2.0",
-                "id": req.get("id"),
-                "error": {"code": code, "message": message},
-            },
-        )
+    def rpc_error(self, req, code, message, status=200, data=None):
+        error = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        return self.reply(status, {"jsonrpc": "2.0", "id": req.get("id"), "error": error})
 
     def serve(self):
         app = self.server.app
