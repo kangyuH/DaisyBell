@@ -1,0 +1,252 @@
+"use strict";
+
+// Offline Chromium regression. Requires Node + playwright. Set
+// DAISY_BROWSER_CHANNEL=chrome to use an installed Chrome.
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { chromium } = require("playwright");
+
+function snapshot() {
+  const data = {
+    permissions: [], messages: [], batches: [], members: [], runs: [], receipts: [],
+    tasks: [], task_history: [], events: [], sources: [],
+  };
+
+  function task(id, parent, created) {
+    const t = { id, title: id, parent_id: parent, version: 1, status: "open" };
+    data.tasks.push(t);
+    data.task_history.push({ ...t, task_id: id, event_id: "seed", created });
+    return t;
+  }
+  task("family-B", null, 1);
+  task("B1", "family-B", 1);
+  task("family-A", null, 1);
+  task("A1", "family-A", 1);
+  task("A2", "family-A", 1);
+
+  function message() {
+    const seq = data.messages.length + 1;
+    const m = { id: "m" + seq, seq, received: seq * 100, platform_ts: seq * 1000,
+      chat_id: "fixture", identity: "reader", topic_id: "fixture-topic", text: "Message " + seq };
+    data.messages.push(m);
+    return m;
+  }
+  function commit(ids, titles = {}) {
+    const m = message();
+    m.topic_id = ids.includes("B1") ? "topic-B" : "topic-A";
+    const b = { id: "b" + m.seq, anchor: m.id, topic_id: m.topic_id, created: m.received };
+    const r = { id: "r" + m.seq, batch_id: b.id, reason: "mention", state: "completed", created: m.received };
+    data.batches.push(b);
+    data.members.push({ batch_id: b.id, message_id: m.id, position: 0 });
+    data.runs.push(r);
+    // The batch may finish long after subsequent messages have been ingested.
+    const created = m.received + 1001;
+    const actions = ids.map((id, i) => {
+      const existing = data.tasks.find((row) => row.id === id);
+      const t = existing || task(id, "family-B", created);
+      if (titles[id]) t.title = titles[id];
+      const e = { id: "e" + m.seq + "-" + i, task_id: id, run_id: r.id,
+        kind: existing ? "follow" : "create", created, body: "Update " + m.seq + " on " + id };
+      data.events.push(e);
+      if (existing) {
+        t.version++;
+        data.task_history.push({ ...t, task_id: id, event_id: e.id, created });
+      } else {
+        data.task_history.at(-1).event_id = e.id;
+      }
+      data.sources.push({ event_id: e.id, message_id: m.id });
+      return { ref: e.id, kind: e.kind, event_id: e.id, task_id: id };
+    });
+    const disposition = actions.length
+      ? { message_id: m.id, actions: actions.map((a) => a.ref) }
+      : { message_id: m.id, noop: "Acknowledgement only" };
+    data.receipts.push({ batch_id: b.id, run_id: r.id, actions, created, dispositions: [disposition] });
+  }
+  commit(["A1"], { A1: "A1 draft" });
+  commit(["B1"]);
+  commit(["A2", "A1"], { A1: "A1 renamed" }); // Opposite to their creation order.
+  commit([]);
+  message();             // Ordinary message after the no-op batch.
+  for (let i = 0; i < 5; i++) commit(["B1"]);
+  commit(["late-child", "B1"]);
+
+  // The no-op in topic A completes just after topic B's next update, even
+  // though that update's anchor is still beyond the ordinary-message cursor.
+  data.receipts[3].created = data.receipts[4].created + 1;
+
+  // A later rejudgment reuses the original two events. It creates no task
+  // versions; latest activity must still belong to B1 and the late child.
+  const original = data.receipts[2];
+  const reuseRun = { id: "reuse", reason: "rerun", batch_id: original.batch_id,
+    state: "completed", created: data.receipts.at(-1).created + 10 };
+  data.runs.push(reuseRun);
+  data.receipts.push({ ...original, run_id: reuseRun.id, created: reuseRun.created + 1,
+    actions: original.actions.map((action) => ({ ...action, kind: "reuse" })) });
+  return data;
+}
+
+async function check(page) {
+  const rows = page.locator("#tree .tree-row");
+  const one = (id) => rows.locator('xpath=self::*[@data-task="' + id + '"]');
+  const order = () => rows.evaluateAll((elements) => elements.map((e) => e.dataset.task));
+  const colors = new Map();
+  const heat = async (id, direct, descendant = null) => {
+    const row = one(id);
+    assert.equal(await row.getAttribute("data-heat"), direct, id + " own activity");
+    assert.equal(await row.getAttribute("data-descendant-heat"), descendant, id + " descendant activity");
+    const [bar, dot] = await row.evaluate((element) => {
+      function color(target, pseudo) {
+        if (!target) return null;
+        const style = getComputedStyle(target, pseudo);
+        return style.content === "none" ? null : style.backgroundColor;
+      }
+      return [color(element, "::before"), color(element.querySelector(".fold"), "::after")];
+    });
+    for (const [band, color] of [[direct, bar], [descendant, dot]]) {
+      if (!band) assert.equal(color, null, id + " should not be painted");
+      else {
+        assert.ok(color && color !== "rgba(0, 0, 0, 0)", "visible " + band + " activity");
+        if (colors.has(band)) assert.equal(color, colors.get(band), "consistent " + band + " color");
+        else colors.set(band, color);
+      }
+    }
+  };
+  const label = (id) => one(id).locator(".heat-label").textContent();
+  const click = (id) => page.locator("#" + id).click();
+  const leftFirst = ["family-A", "A1", "A2", "family-B", "B1"];
+  const rightFirst = ["family-B", "B1", "family-A", "A1", "A2"];
+
+  await page.locator("#token").fill("synthetic");
+  await page.locator("#signin button").click();
+  await page.locator("#workspace").waitFor();
+  await click("start");
+  assert.deepEqual(await order(), rightFirst);
+  assert.equal(await rows.locator("xpath=self::*[@data-heat or @data-descendant-heat]").count(), 0);
+  await click("next");
+  assert.deepEqual(await order(), leftFirst);
+  await heat("family-A", null, "current");
+  await heat("A1", "current");
+  assert.equal(await label("A1"), "本批");
+
+  // Both message actions and batch member dispositions link to the task as
+  // it was when this receipt committed. This task is renamed two steps later.
+  const detail = page.locator("#detail");
+  const originalAction = detail.locator(".history").getByRole("button", { name: "A1 draft", exact: true });
+  const originalMember = detail.locator("section").filter({
+    has: page.getByRole("heading", { name: "批次成员与本次处置" }),
+  }).getByRole("button", { name: "A1 draft", exact: true });
+  assert.equal(await originalAction.count(), 1, "action link shows the title at receipt time");
+  assert.equal(await originalMember.count(), 1, "member link shows the same historical title");
+  assert.equal(await detail.getByRole("button", { name: "A1 renamed" }).count(), 0);
+  await originalMember.click();
+  await page.locator("#node-detail").getByRole("button", { name: "查看任务详情" }).click();
+  const dialog = page.locator("#task-dialog");
+  await dialog.getByRole("heading", { name: "A1 draft", exact: true }).waitFor();
+  assert.equal(await dialog.getByText("Update 1 on A1", { exact: true }).count(), 1);
+  assert.equal(await dialog.getByText("Update 3 on A1", { exact: true }).count(), 0);
+  await dialog.getByRole("button", { name: "查看最新任务详情" }).click();
+  await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
+  assert.equal(await dialog.getByText("Update 3 on A1", { exact: true }).count(), 1);
+  await page.keyboard.press("Escape");
+  await click("next");
+  assert.deepEqual(await order(), rightFirst);
+  await heat("family-B", null, "current");
+  await heat("family-A", null, "recent");
+  await heat("A1", "recent");
+
+  await click("next");
+  assert.deepEqual(await order(), leftFirst, "two siblings share one action step");
+  await heat("A1", "current");
+  await heat("A2", "current");
+  await heat("B1", "recent");
+  assert.equal(await label("A2"), "本批");
+
+  // Search and collapse hide the active children; they still rank their branch.
+  await page.locator("#filter").fill("family");
+  assert.deepEqual(await order(), ["family-A", "family-B"]);
+  await page.locator("#filter").fill("");
+  await click("fold");
+  assert.deepEqual(await order(), ["family-A", "family-B"]);
+  await heat("family-A", null, "current");
+  await click("fold");
+  assert.deepEqual(await order(), leftFirst);
+
+  await click("next");
+  assert.deepEqual(await order(), leftFirst, "no-op keeps previous action step");
+  assert.equal(await label("A1"), "最近变更");
+  await click("mode-message");
+  await click("next");
+  assert.equal(await page.locator("#position").textContent(), "消息 #5");
+  assert.deepEqual(await order(), leftFirst);
+  await heat("A1", "current");
+  await heat("B1", "recent");
+  assert.equal(await label("A1"), "最近变更");
+
+  for (const band of ["recent", "recent", "warm", "warm", "warm", null]) {
+    await click("next");
+    await heat("A1", band);
+    await heat("A2", band);
+    await heat("family-A", null, band);
+    await heat("B1", "current");
+  }
+  assert.equal(new Set(colors.values()).size, 3, "current, recent and warm have different rendered colors");
+  const finalOrder = ["family-B", "B1", "late-child", "family-A", "A1", "A2"];
+  assert.deepEqual(await order(), finalOrder, "newly created sibling shares B1's step");
+  await click("prev");
+  await heat("A1", "warm");
+  assert.equal(await one("late-child").count(), 0, "future task is hidden when stepping back");
+  for (let i = 0; i < 7; i++) await click("prev");
+  assert.deepEqual(await order(), leftFirst);
+  await heat("A1", "current");
+  await heat("B1", "recent");
+  assert.equal(await label("A1"), "本批");
+
+  await page.locator("#tree-time").selectOption("latest");
+  assert.deepEqual(await order(), finalOrder, "latest is independent of historical cursor");
+  await heat("B1", "current");
+  assert.equal(await label("B1"), "本次");
+  await heat("A1", null);
+  await page.locator("#tree-time").selectOption("history");
+  assert.deepEqual(await order(), leftFirst);
+  assert.equal(await one("late-child").count(), 0);
+  await heat("family-A", null, "current");
+  await click("prev");
+  assert.deepEqual(await order(), rightFirst);
+  await click("next");
+  assert.deepEqual(await order(), leftFirst, "repeating the same step is deterministic");
+}
+
+async function main() {
+  const browser = await chromium.launch({ channel: process.env.DAISY_BROWSER_CHANNEL });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(4000);
+    const assets = path.resolve(__dirname, "../../daisy_ui");
+    const fixture = snapshot();
+    const requests = [], errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/*", async (route) => {
+      const req = route.request(), u = new URL(req.url());
+      assert.equal(u.origin, "http://daisy.test");
+      assert.equal(req.method(), "GET", "fixture is read-only");
+      const files = { "/": ["index.html", "text/html"], "/ui/app.css": ["app.css", "text/css"], "/ui/app.js": ["app.js", "text/javascript"] };
+      if (files[u.pathname]) {
+        const [file, contentType] = files[u.pathname];
+        return route.fulfill({ contentType, body: await fs.readFile(path.join(assets, file)) });
+      }
+      requests.push(u.pathname);
+      if (u.pathname === "/api/projects") return route.fulfill({ json: { projects: [{ id: "fixture" }] } });
+      if (u.pathname === "/api/projects/fixture/snapshot") return route.fulfill({ json: fixture });
+      throw new Error("unexpected fixture URL " + u.pathname);
+    });
+    await page.goto("http://daisy.test/");
+    await check(page);
+    assert.deepEqual(requests, ["/api/projects", "/api/projects/fixture/snapshot"]);
+    assert.deepEqual(errors, []);
+    console.log("Tree activity browser regression passed on Chromium " + browser.version());
+  } finally {
+    await browser.close();
+  }
+}
+main().catch((e) => { console.error(e); process.exitCode = 1; });
