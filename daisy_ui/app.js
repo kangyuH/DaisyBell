@@ -15,6 +15,7 @@ const state = {
   topicMemory: new Map(),
   run: null,
   time: null,
+  beforeRun: null,
   clock: 0,
   projectEpoch: 0,
   dispatcher: null,
@@ -269,8 +270,26 @@ function topicKey(m) {
 function rebuildIndex() {
   index.messages = new Map(all("messages").map((m) => [m.id, m]));
   index.anchors = new Map(all("batches").map((b) => [b.anchor, b]));
+  index.events = new Map(all("events").map((e) => [e.id, e]));
+  const batches = new Map(all("batches").map((b) => [b.id, b]));
+  const receipts = new Map(all("receipts").map((r) => [r.run_id, r]));
+  const firstReceipts = new Map();
+  index.runAnchors = new Map();
+  for (const run of all("runs")) {
+    const anchor = batches.get(run.batch_id)?.anchor;
+    if (anchor) index.runAnchors.set(run.id, sourceMessage(anchor)?.seq);
+    if (run.reason === "mention" && receipts.has(run.id))
+      firstReceipts.set(anchor, receipts.get(run.id).created);
+  }
+  // Messages can be ingested long before their batches finish during a replay.
+  index.messageTimes = new Map();
+  let time = -Infinity;
+  for (const message of all("messages")) {
+    time = Math.max(time, message.received, firstReceipts.get(message.id) ?? -Infinity);
+    index.messageTimes.set(message.id, time);
+  }
   index.membership = new Map(
-    all("members").map((m) => [m.message_id, byId("batches", m.batch_id)]),
+    all("members").map((m) => [m.message_id, batches.get(m.batch_id)]),
   );
   index.topics = new Map();
   for (const m of all("messages")) {
@@ -309,6 +328,7 @@ function setPane(value) {
 function navigate(id, mode = state.mode, batchId = null, focusMember = false) {
   const msg = sourceMessage(id);
   if (!msg) return;
+  state.beforeRun = null;
   const own = index.membership.get(id);
   const batch = batchId ? byId("batches", batchId) : own;
   const nextMode = mode === "batch" && batch ? "batch" : "message";
@@ -325,6 +345,7 @@ function navigate(id, mode = state.mode, batchId = null, focusMember = false) {
 }
 function jump(index) {
   if (index === 0) {
+    state.beforeRun = null;
     state.initial = true;
     state.cursor = null;
     state.focus = null;
@@ -373,32 +394,30 @@ function dayOf(m) {
 }
 function historyCutoff() {
   if ($("tree-time").value === "latest") return null;
-  if (state.initial) {
-    // Initial seeded tasks precede the first observation, including idle projects.
-    return (
-      all("messages")[0]?.received ??
-      Math.min(...all("events").map((e) => e.created), Infinity) - 0.000001
-    );
-  }
+  if (state.beforeRun) return state.beforeRun;
   const cursor = sourceMessage(state.cursor);
-  const batch = index.anchors.get(cursor?.id);
-  const first =
-    batch &&
-    all("runs").find((r) => r.batch_id === batch.id && r.reason === "mention");
-  const receipt = first && all("receipts").find((r) => r.run_id === first.id);
-  return receipt?.created ?? cursor?.received ?? null;
+  if (state.initial || !cursor)
+    return { time: all("messages")[0]?.received ?? Infinity, initial: true };
+  return { time: index.messageTimes.get(cursor.id), seq: cursor.seq };
+}
+function eventVisible(event, scope) {
+  if (scope == null) return true;
+  if (scope.initial || event.created > scope.time) return false;
+  if (scope.beforeRun) return event.run_id !== scope.beforeRun;
+  // Work in another topic can finish ahead of this cursor's own batch.
+  return scope.seq == null || (index.runAnchors.get(event.run_id) ?? -Infinity) <= scope.seq;
 }
 function scopeTasks(at) {
   if (at == null) return all("tasks");
   const latest = new Map();
   for (const h of all("task_history")) {
-    if (
-      h.created <= at &&
-      (!latest.has(h.task_id) || latest.get(h.task_id).version < h.version)
-    )
+    if (h.created > at.time) continue;
+    const event = index.events.get(h.event_id);
+    if (event ? !eventVisible(event, at) : at.initial && h.event_id !== "seed") continue;
+    if (!latest.has(h.task_id) || latest.get(h.task_id).version < h.version)
       latest.set(h.task_id, { ...h, id: h.task_id });
   }
-  return [...latest.values()];
+  return all("tasks").map((t) => latest.get(t.id)).filter(Boolean);
 }
 function runsFor(b) {
   return b
@@ -418,10 +437,41 @@ function focusedActions(b, whole = false) {
   if (!relevant(b)) return [];
   const active = activeFor(b);
   const receipt = all("receipts").find((r) => r.run_id === active?.id);
+  if (state.time && (!receipt || receipt.created > state.time.time || state.time.beforeRun === active?.id))
+    return [];
   if (whole) return receipt?.actions || [];
   const d = receipt?.dispositions?.find((d) => d.message_id === state.focus);
   return (receipt?.actions || []).filter((a) => d?.actions?.includes(a.ref));
 }
+function treeActivity(scope) {
+  const events = all("events").filter((e) => eventVisible(e, scope));
+  const replaced = new Set(events.map((e) => e.supersedes).filter(Boolean));
+  const steps = new Map(), own = new Map();
+  let lastRun = null;
+  for (const event of events) {
+    // All events in a dispatcher commit share a run; a manual edit is one commit.
+    const key = event.run_id || event.id;
+    if (!steps.has(key)) {
+      steps.set(key, steps.size + 1);
+      lastRun = event.run_id;
+    }
+    if (!replaced.has(event.id)) own.set(event.task_id, steps.get(key));
+  }
+  return { own, lastStep: steps.size, lastRun };
+}
+function heatBand(step, lastStep) {
+  if (!step) return "";
+  const age = lastStep - step;
+  if (age === 0) return "current";
+  if (age <= 2) return "recent";
+  if (age <= 5) return "warm";
+  return "";
+}
+const heatAge = {
+  current: "最近一次有变更的提交",
+  recent: "前 1 至 2 次有变更的提交",
+  warm: "前 3 至 5 次有变更的提交",
+};
 function renderTree(reveal) {
   const rows = scopeTasks(state.time),
     nodes = new Map(rows.map((t) => [t.id, t])),
@@ -450,6 +500,23 @@ function renderTree(reveal) {
       children.get(t.parent_id).push(t);
     }
   }
+  const activity = treeActivity(state.time);
+  const branchStep = new Map(), descendantStep = new Map();
+  function rank(t) {
+    let newestChild = 0;
+    for (const child of children.get(t.id) || [])
+      newestChild = Math.max(newestChild, rank(child));
+    descendantStep.set(t.id, newestChild);
+    const step = Math.max(activity.own.get(t.id) || 0, newestChild);
+    branchStep.set(t.id, step);
+    return step;
+  }
+  for (const t of root) rank(t);
+  for (const siblings of [root, ...children.values()])
+    siblings.sort((a, b) => branchStep.get(b.id) - branchStep.get(a.id));
+  const cursorRun = activeFor(index.anchors.get(state.cursor));
+  const currentLabel = state.time == null ? "本次"
+    : !state.time.beforeRun && cursorRun && cursorRun.id === activity.lastRun ? "本批" : "最近变更";
   if (reveal) {
     state.task =
       affected.find((id) => nodes.has(id)) ||
@@ -488,6 +555,18 @@ function renderTree(reveal) {
     if (query && !visible.has(t.id)) return;
     const row = el("div", null, "tree-row");
     row.dataset.task = t.id;
+    const ownStep = activity.own.get(t.id) || 0, childStep = descendantStep.get(t.id);
+    const ownHeat = heatBand(ownStep, activity.lastStep);
+    const childHeat = heatBand(childStep, activity.lastStep);
+    const hints = [];
+    if (ownHeat) {
+      row.dataset.heat = ownHeat;
+      hints.push("此任务有变更：" + heatAge[ownHeat]);
+    }
+    if (childStep > ownStep && childHeat && childHeat !== ownHeat) {
+      row.dataset.descendantHeat = childHeat;
+      hints.push("下级任务有变更：" + heatAge[childHeat]);
+    }
     const kind = impacts.get(t.id);
     if (kind) {
       row.dataset.impact = kind;
@@ -508,7 +587,8 @@ function renderTree(reveal) {
         "fold",
       );
       fold.setAttribute("aria-expanded", String(Boolean(open)));
-      fold.setAttribute("aria-label", (open ? "折叠" : "展开") + t.title);
+      const descendantHint = row.dataset.descendantHeat ? "，下级任务有变更：" + heatAge[childHeat] : "";
+      fold.setAttribute("aria-label", (open ? "折叠" : "展开") + t.title + descendantHint);
       row.append(fold);
     } else row.append(el("span", "·", "leaf"));
     const item = button(
@@ -520,7 +600,12 @@ function renderTree(reveal) {
       "tree-title",
     );
     item.setAttribute("aria-pressed", String(state.task === t.id));
+    if (hints.length) {
+      row.title = hints.join("。");
+      item.setAttribute("aria-description", row.title);
+    }
     row.append(item);
+    if (ownHeat === "current") row.append(el("small", currentLabel, "heat-label"));
     if (impacts.has(t.id))
       row.append(el("small", kindName(impacts.get(t.id)), "impact"));
     tree.append(row);
@@ -543,7 +628,7 @@ function renderTree(reveal) {
   const changes = all("events").filter(
     (e) =>
       e.task_id === selected.id &&
-      (state.time == null || e.created <= state.time),
+      eventVisible(e, state.time),
   );
   const history = el("details");
   history.open = true;
@@ -574,6 +659,10 @@ function kindName(k) {
     }[k] || k
   );
 }
+function receiptScope(receipt) {
+  // A receipt describes the whole ledger at commit time, independent of the message cursor.
+  return receipt?.created == null ? null : { time: receipt.created };
+}
 function openTask(id, at = null) {
   state.dialogTask = id;
   state.dialogTime = at;
@@ -588,7 +677,7 @@ function openTask(id, at = null) {
   if (!$("task-dialog").open) $("task-dialog").showModal();
 }
 function linkTask(id, at = null) {
-  const atTask = scopeTasks(at).find((t) => t.id === id) || byId("tasks", id);
+  const atTask = scopeTasks(at).find((t) => t.id === id);
   return button(
     atTask ? label(atTask) : id,
     () => {
@@ -596,16 +685,17 @@ function linkTask(id, at = null) {
         openTask(id, at);
         return;
       }
-      if (!scopeTasks(state.time).some((t) => t.id === id)) {
+      let tree = scopeTasks(state.time);
+      if (!tree.some((t) => t.id === id)) {
         $("tree-time").value = "latest";
         state.time = null;
+        state.beforeRun = null;
+        tree = scopeTasks(null);
       }
       state.task = id;
-      let parent = atTask?.parent_id;
-      while (parent) {
+      const parents = new Map(tree.map((t) => [t.id, t.parent_id]));
+      for (let parent = parents.get(id); parent; parent = parents.get(parent))
         state.collapsed.delete(parent);
-        parent = byId("tasks", parent)?.parent_id;
-      }
       renderTree(false);
       setPane("tree");
       const row = [...$("tree").querySelectorAll("[data-task]")].find(
@@ -786,7 +876,7 @@ function inspectMessage(parent, msg, batch) {
     const card = el("div", null, "history");
     card.append(
       el("small", kindName(act.kind)),
-      linkTask(act.task_id, receipt?.created),
+      linkTask(act.task_id, receiptScope(receipt)),
     );
     const event = byId("events", act.event_id);
     if (event) card.append(el("p", event.body));
@@ -826,7 +916,7 @@ function taskDetail(parent, row, asOf = null) {
       "meta",
     ),
   );
-  if (asOf !== null) parent.append(el("p", "历史时点 " + date(asOf), "pill"));
+  if (asOf !== null) parent.append(el("p", "历史时点 " + date(asOf.time), "pill"));
   if (row.parent_id) {
     const p = el("p", "父任务 ");
     p.append(linkTask(row.parent_id, asOf));
@@ -834,7 +924,7 @@ function taskDetail(parent, row, asOf = null) {
   }
   const events = section(parent, "事件与原话");
   const relevant = all("events").filter(
-    (e) => e.task_id === row.id && (asOf === null || e.created <= asOf),
+    (e) => e.task_id === row.id && eventVisible(e, asOf),
   );
   for (const ev of [...relevant].reverse()) {
     const card = el("div", null, "history");
@@ -1045,7 +1135,8 @@ function batchDetail(parent, row) {
           "查看处理开始时的任务树",
           () => {
             $("tree-time").value = "history";
-            state.time = active.started;
+            state.beforeRun = { time: active.started, beforeRun: active.id };
+            state.time = state.beforeRun;
             renderTree(false);
             setPane("tree");
           },
@@ -1070,7 +1161,7 @@ function batchDetail(parent, row) {
         if (a)
           item.append(
             el("small", a.kind + " "),
-            linkTask(a.task_id, receipt.created ?? null),
+            linkTask(a.task_id, receiptScope(receipt)),
           );
       }
     box.append(item);
@@ -1192,6 +1283,7 @@ function resetView() {
   state.task = null;
   state.run = null;
   state.time = null;
+  state.beforeRun = null;
   state.initial = false;
   state.dialogTask = null;
   state.topicMemory.clear();
@@ -1230,6 +1322,7 @@ $("project").onchange = () => {
 };
 $("filter").oninput = () => renderTree(false);
 $("tree-time").onchange = () => {
+  state.beforeRun = null;
   state.time = historyCutoff();
   renderTree(false);
 };

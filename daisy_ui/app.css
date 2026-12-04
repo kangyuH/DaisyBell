@@ -363,11 +363,56 @@ small,
   padding: 9px 5px;
 }
 .tree-row {
+  position: relative;
   display: flex;
   align-items: center;
-  padding-left: calc(var(--depth) * 11px);
+  padding-inline-start: calc(9px + var(--depth) * 11px);
   min-height: 29px;
   border-radius: 4px;
+}
+.tree-row[data-heat="current"],
+.tree-row[data-descendant-heat="current"] > .fold {
+  --tree-marker: #185ba2;
+}
+.tree-row[data-heat="recent"],
+.tree-row[data-descendant-heat="recent"] > .fold {
+  --tree-marker: #4b7da8;
+}
+.tree-row[data-heat="warm"],
+.tree-row[data-descendant-heat="warm"] > .fold {
+  --tree-marker: #8497aa;
+}
+.tree-row[data-heat]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 5px;
+  inset-block: 5px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--tree-marker);
+  pointer-events: none;
+}
+.tree-row[data-descendant-heat] > .fold {
+  position: relative;
+}
+.tree-row[data-descendant-heat] > .fold::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 0;
+  top: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tree-marker);
+  pointer-events: none;
+}
+.heat-label {
+  margin-inline: 3px;
+  flex: none;
+  color: var(--tree-marker);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .tree-row.affected {
   background: var(--tint);
@@ -382,6 +427,7 @@ small,
   text-align: left;
 }
 .tree-title {
+  min-width: 0;
   padding: 4px 2px;
   overflow-wrap: anywhere;
   line-height: 1.35;
