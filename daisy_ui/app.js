@@ -13,6 +13,8 @@ const state = {
   wholeBatch: true,
   collapsed: new Set(),
   topicMemory: new Map(),
+  displayNames: new Map(),
+  manualCopyTask: null,
   run: null,
   time: null,
   beforeRun: null,
@@ -94,7 +96,36 @@ async function api(path, method = "GET", data) {
 function url(suffix) {
   return "/api/projects/" + encodeURIComponent(state.project) + suffix;
 }
-async function refresh({ observedDispatcher = null, followLatest = false } = {}) {
+function personLabel(tag, message, id) {
+  if (!id) return el(tag, "未知发送者");
+  const key = JSON.stringify([message.identity, message.chat_id, id]);
+  const node = el(tag, state.displayNames.get(key) || id);
+  node.dataset.person = key;
+  node.title = id;
+  return node;
+}
+
+async function loadDisplayNames() {
+  const epoch = state.projectEpoch, token = state.token, project = state.project;
+  if (!token || !project) return;
+  const names = new Map();
+  try {
+    const { entries } = await api(url("/display-names"));
+    for (const entry of entries) {
+      if (!entry || ![entry.identity, entry.chat_id, entry.id, entry.name]
+          .every(value => typeof value === "string" && value.trim())) continue;
+      names.set(JSON.stringify([entry.identity, entry.chat_id, entry.id]), entry.name);
+    }
+  } catch {
+    // The private directory is optional. Keep the message's source ID when unavailable.
+  }
+  if (epoch !== state.projectEpoch || token !== state.token || project !== state.project) return;
+  state.displayNames = names;
+  for (const node of document.querySelectorAll("[data-person]"))
+    node.textContent = names.get(node.dataset.person) || node.title;
+}
+
+async function refresh({ observedDispatcher = null, followLatest = false, loadNames = false } = {}) {
   const stamp = ++state.clock;
   // Read the revision first so changes committed during the snapshot are
   // observed again on the next poll. On first login permissions come from the snapshot.
@@ -116,6 +147,8 @@ async function refresh({ observedDispatcher = null, followLatest = false } = {})
   rebuildIndex();
   if (atLatestEnd) jump(steps().length);
   else render();
+  if (loadNames && data.messages?.some(m => m.sender || m.mentions?.length))
+    void loadDisplayNames();
 }
 function renderDispatcher() {
   const settings = state.dispatcher;
@@ -247,7 +280,7 @@ async function signIn(event) {
     for (const item of projects)
       $("project").append(new Option(label(item), item.id));
     state.project = $("project").value;
-    await refresh();
+    await refresh({ loadNames: true });
     $("token").value = "";
     $("login").hidden = true;
     $("tools").hidden = false;
@@ -599,15 +632,18 @@ function renderTree(reveal) {
       t.title,
       () => {
         state.task = t.id;
+        state.manualCopyTask = null;
         renderTree(false);
+        void copyTaskCommand(t.id);
       },
       "tree-title",
     );
+    item.append(el("code", t.id, "tree-task-id"));
+    item.setAttribute("aria-label", t.title);
     item.setAttribute("aria-pressed", String(state.task === t.id));
-    if (hints.length) {
-      row.title = hints.join("。");
-      item.setAttribute("aria-description", row.title);
-    }
+    item.title = "复制拉取命令 · " + t.id;
+    if (hints.length) row.title = hints.join("。");
+    item.setAttribute("aria-description", ["编号 " + t.id, "选择并复制拉取命令", ...hints].join("。"));
     row.append(item);
     if (ownHeat === "current") row.append(el("small", currentLabel, "heat-label"));
     if (impacts.has(t.id))
@@ -629,6 +665,14 @@ function renderTree(reveal) {
     el("h3", selected.title),
     el("p", selected.id + " · 版本 " + selected.version, "meta"),
   );
+  if (state.manualCopyTask === selected.id) {
+    const input = el("input");
+    input.id = "manual-task-command";
+    input.readOnly = true;
+    input.setAttribute("aria-label", "手动复制拉取命令");
+    input.value = taskCommand(selected.id);
+    box.append(input);
+  }
   const changes = all("events").filter(
     (e) =>
       e.task_id === selected.id &&
@@ -653,6 +697,28 @@ function renderTree(reveal) {
     button("查看任务详情", () => openTask(selected.id, state.time), "link"),
   );
 }
+function taskCommand(id) {
+  return "daisy拉取任务 Task " + id;
+}
+
+async function copyTaskCommand(id) {
+  const epoch = state.projectEpoch;
+  try {
+    await navigator.clipboard.writeText(taskCommand(id));
+    if (epoch === state.projectEpoch && state.task === id) notice("已复制拉取命令");
+  } catch {
+    if (epoch !== state.projectEpoch || state.task !== id) return;
+    state.manualCopyTask = id;
+    renderTree(false);
+    const input = $("manual-task-command");
+    if (input) {
+      input.focus();
+      input.select();
+      notice("请选择复制，或按 Ctrl+C / ⌘C 复制拉取命令。");
+    }
+  }
+}
+
 function kindName(k) {
   return (
     {
@@ -755,7 +821,7 @@ function renderMessages(reveal) {
     node.setAttribute("aria-current", String(on));
     const head = el("div", null, "bubble-head");
     head.append(
-      el("b", m.sender || "未知发送者"),
+      personLabel("b", m, m.sender),
       el("small", date(m.platform_ts || m.received)),
     );
     node.append(head);
@@ -844,6 +910,17 @@ function inspectMessage(parent, msg, batch) {
     el("p", msg.text, "original"),
     el("p", msg.id + " · " + date(msg.platform_ts || msg.received), "meta"),
   );
+  const sender = el("p", "发送者 ", "meta");
+  sender.append(personLabel("span", msg, msg.sender));
+  fold.append(sender);
+  if (msg.mentions?.length) {
+    const mentions = el("p", "提及 ", "meta");
+    msg.mentions.forEach((id, i) => {
+      if (i) mentions.append("、");
+      mentions.append("@", personLabel("span", msg, id));
+    });
+    fold.append(mentions);
+  }
   parent.append(fold);
   if (!batch) {
     parent.append(el("h3", "本步没有终态处置"));
@@ -1289,7 +1366,7 @@ $("action-form").onsubmit = async (event) => {
 $("signin").onsubmit = signIn;
 $("cancel").onclick = () => $("dialog").close();
 $("sync").onclick = () =>
-  refresh()
+  refresh({ loadNames: true })
     .then(() => notice("已刷新"))
     .catch((e) => notice(e.message, true));
 function resetView() {
@@ -1310,6 +1387,8 @@ function resetView() {
   state.initial = false;
   state.dialogTask = null;
   state.topicMemory.clear();
+  state.displayNames.clear();
+  state.manualCopyTask = null;
   state.collapsed.clear();
   $("message-search").value = "";
   searchMessages();
@@ -1341,7 +1420,7 @@ $("exit").onclick = () => {
 $("project").onchange = () => {
   state.project = $("project").value;
   resetView();
-  refresh().catch((e) => notice(e.message, true));
+  refresh({ loadNames: true }).catch((e) => notice(e.message, true));
 };
 $("filter").oninput = () => renderTree(false);
 $("tree-time").onchange = () => {

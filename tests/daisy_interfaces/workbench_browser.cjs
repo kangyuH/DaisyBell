@@ -82,7 +82,10 @@ async function main() {
     const faults = [];
     page.on("pageerror", () => faults.push("script error"));
     page.on("response", r => {
-      if (r.url().startsWith(env.origin + "/") && r.status() >= 400) faults.push("request failure " + r.status());
+      // A checkout without the private deployment directory returns 404 for optional display names.
+      const missingDirectory = r.status() === 404 && new URL(r.url()).pathname.endsWith("/display-names");
+      if (r.url().startsWith(env.origin + "/") && r.status() >= 400 && !missingDirectory)
+        faults.push("request failure " + r.status());
     });
     stage = "sign in";
     await page.goto(env.origin);
