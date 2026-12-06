@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light" />
+    <title>Daisy · 项目工作台</title>
+    <link rel="stylesheet" href="/ui/app.css" />
+    <script defer src="/ui/app.js"></script>
+  </head>
+  <body>
+    <header class="mast">
+      <div class="brand"><i aria-hidden="true">✳</i> Daisy</div>
+      <h1>项目工作台</h1>
+      <div id="tools" hidden>
+        <label class="sr" for="project">项目</label
+        ><select id="project"></select>
+        <div id="dispatcher-controls" role="group" aria-label="项目调试" hidden>
+          <button type="button" id="debug-toggle" role="switch" aria-checked="false" aria-controls="debug-settings">
+            Debug 模式
+          </button>
+        </div>
+        <button id="sync">刷新</button><button id="exit">退出</button>
+      </div>
+    </header>
+    <main id="login">
+      <form id="signin">
+        <h2>打开项目工作台</h2>
+        <label for="token">人工复核访问令牌</label>
+        <input
+          id="token"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        /><button class="primary">连接服务</button>
+      </form>
+    </main>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <main id="workspace" data-pane="chat" hidden>
+      <section id="debug-settings" aria-label="调试运行控制" hidden>
+        <label for="dispatcher-runtime">Dispatcher 执行器</label>
+        <select id="dispatcher-runtime">
+          <option value="" disabled>沿用启动配置</option>
+          <option value="pi">Pi</option>
+          <option value="cursor-cli">Cursor CLI</option>
+        </select>
+        <div class="queue-player" role="group" aria-label="实际队列控制">
+          <button id="queue-toggle" type="button">
+            <span id="queue-icon" aria-hidden="true"></span><span id="queue-action"></span>
+          </button>
+          <button id="queue-step" type="button"><span aria-hidden="true">▸│</span>下一批</button>
+        </div>
+        <output id="queue-state" aria-live="polite"></output>
+      </section>
+      <nav class="playback" aria-label="回放导航">
+        <div class="play-row">
+          <div class="switch" aria-label="选择步进范围">
+            <button id="mode-batch">按唤醒批</button
+            ><button id="mode-message">全部消息</button>
+          </div>
+          <div class="pager">
+            <button id="prev" aria-label="上一步">←</button
+            ><output id="counter"></output
+            ><button id="next" aria-label="下一步">→</button>
+          </div>
+          <div class="ends">
+            <button id="saved">已存备注</button
+            ><button id="start">初始树</button><button id="end">末步树</button
+            ><label>定位日期 <input type="date" id="day" /></label>
+          </div>
+        </div>
+        <div class="scrub">
+          <input
+            id="scrub"
+            type="range"
+            min="0"
+            max="1"
+            value="0"
+            aria-label="回放进度"
+          /><span id="position"></span>
+        </div>
+      </nav>
+      <nav class="mobile-tabs" aria-label="选择面板">
+        <button data-pane="tree">任务树</button
+        ><button data-pane="chat">原始消息</button
+        ><button data-pane="record">消息与处理</button>
+      </nav>
+      <div class="layout">
+        <section class="pane" id="tree-pane" aria-labelledby="tree-heading">
+          <div class="pane-heading">
+            <div>
+              <h2 id="tree-heading">任务树</h2>
+              <small id="tree-count"></small>
+            </div>
+            <select id="tree-time" aria-label="任务树时点">
+              <option value="history">回放时点</option>
+              <option value="latest">最新账本</option>
+            </select>
+          </div>
+          <div class="filter-row">
+            <label for="filter" class="sr">查找任务</label
+            ><input type="search" id="filter" placeholder="查找任务" /><button
+              id="fold"
+            >
+              展开全部
+            </button>
+          </div>
+          <div id="tree" class="scroll" aria-label="任务层级"></div>
+          <section id="node-detail" aria-label="选中任务"></section>
+        </section>
+        <section class="pane" id="chat-pane" aria-labelledby="chat-heading">
+          <div class="pane-heading">
+            <div>
+              <h2 id="chat-heading">原始消息</h2>
+              <small id="chat-count"></small>
+            </div>
+          </div>
+          <label class="thread-control"
+            >话题<select id="thread" aria-label="选择原始话题"></select
+          ></label>
+          <div class="message-search">
+            <input
+              type="search"
+              id="message-search"
+              aria-label="查找项目原文或消息标识"
+              placeholder="查找原文或消息标识"
+            />
+            <div id="search-results" hidden></div>
+          </div>
+          <div id="messages" class="scroll" aria-label="话题原文"></div>
+        </section>
+        <section class="pane" id="record-pane" aria-labelledby="record-heading">
+          <div class="pane-heading">
+            <div>
+              <h2 id="record-heading">消息与处理</h2>
+              <small id="record-count"></small>
+            </div>
+          </div>
+          <article id="detail" class="scroll"></article>
+        </section>
+      </div>
+    </main>
+    <dialog id="debug-dialog" aria-labelledby="debug-heading" aria-describedby="debug-warning">
+      <h2 id="debug-heading">开启项目 Debug 模式？</h2>
+      <p id="debug-warning"></p>
+      <div class="actions">
+        <button type="button" id="debug-cancel" autofocus>取消</button>
+        <button type="button" class="primary" id="debug-confirm">开启 Debug</button>
+      </div>
+    </dialog>
+    <dialog id="task-dialog">
+      <div class="bar">
+        <h2>任务详情</h2>
+        <button id="close-task">关闭</button>
+      </div>
+      <div id="task-content"></div>
+    </dialog>
+    <dialog id="notes-dialog">
+      <div class="bar">
+        <h2>已存备注</h2>
+        <button id="close-notes">关闭</button>
+      </div>
+      <div id="notes-content"></div>
+    </dialog>
+    <dialog id="dialog">
+      <form id="action-form">
+        <h2 id="action-title"></h2>
+        <div id="fields"></div>
+        <p id="form-error" role="alert"></p>
+        <div class="actions">
+          <button type="button" id="cancel">取消</button
+          ><button class="primary" id="submit">提交</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
