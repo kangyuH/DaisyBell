@@ -432,6 +432,16 @@ small,
   overflow-wrap: anywhere;
   line-height: 1.35;
 }
+.tree-task-id {
+  display: block;
+  color: var(--muted);
+  font: 11px/1.4 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+#manual-task-command {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+}
 .fold,
 .leaf {
   flex: 0 0 20px;
