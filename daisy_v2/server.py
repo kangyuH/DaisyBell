@@ -39,6 +39,16 @@ DISPOSITION = {
     "properties": {"message_id": STRING, "actions": STRINGS, "noop": STRING},
     "required": ["message_id"],
 }
+SEND_FIELDS = {
+    "key": STRING,
+    "text": STRING,
+    "task_id": STRING,
+    "reply_to": STRING,
+    "binding_chat_id": STRING,
+    "binding_identity": STRING,
+    "markdown": {**BOOLEAN, "description": "Render text as Feishu Markdown when true."},
+    "mention_open_ids": {**STRINGS, "description": "Feishu user open IDs to @mention."},
+}
 
 
 def spec(roles, description, required, **props):
@@ -117,7 +127,8 @@ TOOLS = {
     ),
     "batch_context": spec(
         "dispatcher",
-        "Read all frozen members page by page before deciding.",
+        "Read all frozen members page by page before deciding. "
+        "Direct replies to registered outbound messages include reply_to_task_id.",
         "batch_id",
         batch_id=STRING,
         offset=INTEGER,
@@ -145,7 +156,7 @@ TOOLS = {
     ),
     "message_context": spec(
         "dispatcher",
-        "Read a visible message and preceding same-topic history.",
+        "Read a visible message and preceding same-topic history, including any reply_to_task_id.",
         "message_id",
         message_id=STRING,
         before_seq=INTEGER,
@@ -171,13 +182,10 @@ TOOLS = {
     ),
     "send_message": spec(
         "sender",
-        "Explicitly send or reply via the project's configured platform identity.",
+        "Send or reply via the project's configured Feishu identity. "
+        "Supply task_id to register the outbound message to a task. Reuse key on retry.",
         "key text",
-        key=STRING,
-        text=STRING,
-        reply_to=STRING,
-        binding_chat_id=STRING,
-        binding_identity=STRING,
+        **SEND_FIELDS,
     ),
 }
 
@@ -201,7 +209,7 @@ DEVELOPER_TOOLS = {
         query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
     ),
     "task_detail": spec(
-        "developer", "Read the current task, hierarchy, evidence, events and source attributes.",
+        "developer", "Read the current task, hierarchy, evidence, events, sources and outbound messages.",
         "task_id", task_id=STRING, **PAGE,
     ),
     "attach_task_source": spec(
@@ -221,12 +229,19 @@ DEVELOPER_TOOLS = {
         "parent_id title goal acceptance request_key", parent_id=STRING, title=STRING,
         goal=STRING, acceptance=STRING, expected_parent_version=INTEGER, request_key=STRING, **SOURCE,
     ),
+    "send_message": spec(
+        "developer",
+        "Send or reply to Feishu on behalf of a project task. "
+        "Uses a send-enabled project binding and registers the sent message to task_id. Reuse key on retry.",
+        "task_id key text",
+        **SEND_FIELDS,
+    ),
 }
 for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
     definition["annotations"] = {
         "readOnlyHint": tool_name in {"search_tasks", "task_detail"},
         "idempotentHint": True,
-        "openWorldHint": False,
+        "openWorldHint": tool_name == "send_message",
     }
 
 
@@ -306,11 +321,13 @@ class Application:
             fail("platform_error", str(exc), getattr(exc, "status", 502))
 
     def send(self, project, actor, a):
+        task_id = need(a["task_id"], "task_id") if "task_id" in a else None
         target = self.store.send_args(
             project,
             a.get("binding_chat_id"),
             a.get("reply_to"),
             a.get("binding_identity"),
+            task_id=task_id,
         )
         return self.gateway_call(
             "send",
@@ -320,6 +337,9 @@ class Application:
                 actor=actor,
                 key=need(a.get("key"), "key"),
                 text=need(a.get("text"), "text"),
+                task_id=task_id,
+                markdown=a.get("markdown", False),
+                mention_open_ids=a.get("mention_open_ids"),
                 **target,
             ),
         )
@@ -331,13 +351,13 @@ class Application:
         verify_args(tool[1]["inputSchema"], args)
         project = args["project"]
         self.project(auth, project)
+        if name == "send_message":
+            return self.send(project, auth["actor"], args)
         if auth["role"] == "developer":
             from . import developer
             return developer.call(self.store, name, args, auth["actor"])
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
-        if name == "send_message":
-            return self.send(project, auth["actor"], args)
         if name == "topic_history":
             data = self.store.topic_args(project, token, args["batch_id"])
             return self.gateway_call(

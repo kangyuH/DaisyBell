@@ -3,11 +3,14 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+
+from daisy_v2.store import OUTBOX_SCHEMA
 
 
 class LarkError(ValueError):
@@ -166,29 +169,52 @@ def history(*, identity, chat_id, topic_id, until_ms, page_token=None):
     }
 
 
-def send(db_path, *, project_id, identity, chat_id, actor, key, text, reply_to=None):
+def outbound_content(text, markdown, mentions):
+    if not markdown and not mentions:
+        return ["--text", "-"], text
+    paragraphs = []
+    if mentions:
+        paragraphs.append([{"tag": "at", "user_id": user_id} for user_id in mentions])
+    paragraphs.append([{"tag": "md" if markdown else "text", "text": text}])
+    content = json.dumps({"zh_cn": {"content": paragraphs}}, ensure_ascii=False)
+    return ["--msg-type", "post", "--content", "-"], content
+
+
+def send(
+    db_path, *, project_id, identity, chat_id, actor, key, text, reply_to=None,
+    task_id=None, markdown=False, mention_open_ids=None,
+):
     executable, binding, identity_type = settings(identity, chat_id, "send")
     if not all(
         isinstance(x, str) and x.strip()
         for x in (project_id, actor, key, text, chat_id)
     ):
         raise LarkError(422, "Project, actor, key, chat and text are required")
+    if type(markdown) is not bool:
+        raise LarkError(422, "markdown must be a boolean")
+    open_ids = [] if mention_open_ids is None else mention_open_ids
+    if not isinstance(open_ids, list) or not all(
+        isinstance(user_id, str) and re.fullmatch(r"ou_[A-Za-z0-9_-]+", user_id)
+        for user_id in open_ids
+    ):
+        raise LarkError(422, "mention_open_ids must be an array of Feishu open IDs")
+    mentions = list(dict.fromkeys(open_ids))
+    payload = [actor, identity, chat_id, reply_to, text]
+    # Preserve the fingerprint of plain sends recorded by older versions.
+    if task_id is not None or markdown or mentions:
+        payload.append([task_id, markdown, mentions])
     fingerprint = hashlib.sha256(
-        json.dumps(
-            [actor, identity, chat_id, reply_to, text],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode()
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     ).hexdigest()
     request_id = hashlib.sha256(
         json.dumps([project_id, key], separators=(",", ":")).encode()
     ).hexdigest()[:40]
+    receipt = {"request_id": request_id}
+    if task_id is not None:
+        receipt["task_id"] = task_id
     with closing(sqlite3.connect(db_path, timeout=15)) as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS lark_outbox
-                   (project TEXT, request_key TEXT, fingerprint TEXT NOT NULL, actor TEXT NOT NULL,
-                    identity TEXT NOT NULL, chat_id TEXT NOT NULL, reply_to TEXT,
-                    status TEXT NOT NULL, message_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY(project, request_key))""")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(OUTBOX_SCHEMA)
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute(
             "SELECT fingerprint,status,message_id FROM lark_outbox "
@@ -198,11 +224,7 @@ def send(db_path, *, project_id, identity, chat_id, actor, key, text, reply_to=N
         if previous:
             if previous[0] != fingerprint:
                 raise LarkError(409, "Outbound key was used for different content")
-            return {
-                "request_id": request_id,
-                "status": previous[1],
-                "message_id": previous[2],
-            }
+            return dict(receipt, status=previous[1], message_id=previous[2])
         # Reserve before crossing the network; a crash may leave an unknown result.
         # A retried client must inspect it instead of issuing a second real send.
         db.execute(
@@ -210,30 +232,38 @@ def send(db_path, *, project_id, identity, chat_id, actor, key, text, reply_to=N
             "reply_to,status) VALUES(?,?,?,?,?,?,?,'unknown')",
             (project_id, key, fingerprint, actor, identity, chat_id, reply_to),
         )
+        if task_id is not None:
+            db.execute(
+                "INSERT INTO lark_outbox_tasks (project,request_key,task_id) VALUES (?,?,?)",
+                (project_id, key, task_id),
+            )
         db.commit()
         args = (
             ["im", "+messages-reply", "--message-id", reply_to]
             if reply_to
             else ["im", "+messages-send", "--chat-id", chat_id]
         )
-        args += ["--text", "-", "--format", "json", "--idempotency-key", request_id]
+        content_args, content = outbound_content(text, markdown, mentions)
+        args += [*content_args, "--format", "json", "--idempotency-key", request_id]
         message_id = None
         status = "unknown"
         try:
             result = subprocess.run(
                 command(executable, binding, identity_type, args),
-                input=text,
+                input=content,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 timeout=45,
                 check=True,
             )
             raw = json.loads(result.stdout)
             data = raw.get("data", raw)
             message = data.get("message") or data
-            message_id = message.get("message_id")
-            if raw.get("ok") is not False and message_id:
-                status = "sent"
+            platform_id = message.get("message_id")
+            if isinstance(platform_id, str) and platform_id.strip():
+                message_id = platform_id
+                if raw.get("ok") is not False:
+                    status = "sent"
         except (FileNotFoundError, PermissionError):
             status = "failed"
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
@@ -243,4 +273,4 @@ def send(db_path, *, project_id, identity, chat_id, actor, key, text, reply_to=N
             (status, message_id, project_id, key),
         )
         db.commit()
-        return {"request_id": request_id, "status": status, "message_id": message_id}
+        return dict(receipt, status=status, message_id=message_id)
