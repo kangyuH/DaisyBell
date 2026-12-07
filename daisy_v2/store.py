@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import secrets
 import re
 import sqlite3
@@ -76,6 +77,9 @@ CREATE TABLE IF NOT EXISTS seed_init(project TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS dispatcher_settings(
  project TEXT PRIMARY KEY, debug_enabled INTEGER NOT NULL DEFAULT 0, runtime TEXT,
  paused INTEGER NOT NULL DEFAULT 0, step_run TEXT REFERENCES runs(id));
+CREATE TABLE IF NOT EXISTS sender_names(
+ project TEXT NOT NULL, identity TEXT NOT NULL, chat_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
+ PRIMARY KEY(project,identity,chat_id,id));
 CREATE TABLE IF NOT EXISTS dispatcher_progress(project TEXT PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS dispatcher_steps(
  project TEXT NOT NULL, key TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id),
@@ -154,6 +158,7 @@ CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NUL
 # as each visible change, including a no-op receipt. Lease renewal is not a change.
 for table, operation, trigger in (
     ("messages", "INSERT", "message"),
+    ("sender_names", "INSERT", "sender_name"),
     ("runs", "INSERT", "new_run"),
     ("runs", "UPDATE OF state,attempts", "run_state"),
     ("receipts", "INSERT", "receipt"),
@@ -249,7 +254,19 @@ class Store:
         finally:
             db.close()
 
-    def ingest(self, msg, allowed):
+    def save_sender_names(self, project, identity, chat, names):
+        with self.connection(True) as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO sender_names(project,identity,chat_id,id,name) VALUES(?,?,?,?,?)",
+                ((project, identity, chat, sender, name) for sender, name in names.items()),
+            )
+
+    @staticmethod
+    def display_name_entries(db, project):
+        return allrows(db, "SELECT identity,chat_id,id,name FROM sender_names "
+                           "WHERE project=? ORDER BY identity,chat_id,id", (project,))
+
+    def ingest(self, msg, allowed, *, on_sender=None):
         chat = need(msg.get("chat_id"), "chat_id")
         identity = need(msg.get("identity"), "identity")
         platform_id = need(msg.get("message_id"), "message_id")
@@ -410,13 +427,19 @@ class Store:
                 )
             else:
                 bid = rid = None
-            return {
-                "project": project,
-                "message_id": mid,
-                "platform_message_id": platform_id,
-                "batch_id": bid,
-                "run_id": rid,
-            }
+            sender = existing["sender"] if existing is not None else msg.get("sender")
+        if on_sender is not None:
+            try:
+                on_sender(project, identity, chat, sender)
+            except Exception as exc:
+                logging.warning("Could not schedule sender name lookup (%s)", type(exc).__name__)
+        return {
+            "project": project,
+            "message_id": mid,
+            "platform_message_id": platform_id,
+            "batch_id": bid,
+            "run_id": rid,
+        }
 
     @staticmethod
     def public_run(run):
@@ -1430,6 +1453,9 @@ class Store:
                 (project,),
             )
             self.enrich_messages(db, data["messages"])
+            names = self.display_name_entries(db, project)
+            if names:
+                data["display_names"] = names
             data["attempts"] = allrows(
                 db,
                 """SELECT h.id,h.run_id,h.owner,h.started,m.product,m.skill_version,m.session_id,
