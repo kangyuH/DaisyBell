@@ -93,6 +93,20 @@ The developer MCP tool `send_message` requires `project`, `task_id`, `key` and `
 
 Daisy lists successful sends in `task_detail.outbound_messages`. An incoming direct reply to a task-linked send carries `reply_to_task_id` in the dispatcher message context. Use the same `key` and arguments to read the original receipt after a timeout. Verify delivery before retrying an `unknown` result with a new key. The existing `sender` role can also send at project level with an optional `task_id`.
 
+## Run the core in a container
+
+Pull the published core image by its digest. The image includes the HTTP service, workbench assets and developer MCP skill. Configure the private service JSON to listen on `0.0.0.0:8090` inside the container and set its `db` to `/var/lib/daisy/ledger.sqlite3`. Give the container user write access to the dedicated ledger directory, including SQLite's journal files.
+
+```bash
+export DAISY_CORE_IMAGE='ghcr.io/kangyuh/daisybell-core@sha256:<digest>'
+export DAISY_CORE_USER="$(id -u):$(id -g)"
+export DAISY_CORE_CONFIG="$HOME/daisy-state/service.json"
+export DAISY_CORE_DATA="$HOME/daisy-state/ledger"
+docker compose -f deployment/compose.core.yaml up -d --wait
+```
+
+Set `DAISY_CORE_PORT` to choose the host loopback port. For Feishu operations, use a private Compose override for `DAISY_LARK_CONFIG`, its executable and the required profile files. Ingress and dispatcher processes continue using the HTTP endpoint. The Core image workflow tests pull requests and publishes the tested image on `main`; the publish job records its digest in the run summary. Run `python3 acceptance/core_image.py IMAGE` to repeat the packaged HTTP, MCP, SQLite restart and simulated reply checks locally.
+
 ## Delivery and acceptance
 
 1. Verify the selected frozen reference and the synthetic domain tests. Exchange private reference material out of band and keep it outside the checkout.
