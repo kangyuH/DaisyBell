@@ -1,8 +1,8 @@
 ---
 name: daisy-developer
-description: 在 Codex 或 Cursor 中办理、恢复和交接 Daisy 开发任务，读取目标与证据、登记当前会话、记录进展或拆建子任务。
+description: 在 Codex 或 Cursor 中办理、恢复和交接 Daisy 开发任务，读取目标与证据、记录进展、拆建子任务和发送有任务归属的飞书消息。
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # 办理 Daisy 开发任务
@@ -21,3 +21,8 @@ metadata:
 - 用 `append_task_event` 记录已经发生的进展、阻塞或交接。携带 `project`、`task_id`、`kind`、`body`、办理来源、`request_key`。关联依据可传 `evidence: [{kind, ref, label}]`，其中 `label` 可省略。改变状态时一并传 `status` 和刚读到的 `expected_version`。
 - 用 `create_subtask` 在选定父任务下拆出可独立验收的工作，携带 `project`、`parent_id`、`title`、`goal`、字符串 `acceptance`、办理来源及 `request_key`。若拆分依赖当前父任务状态，一并传 `expected_parent_version`。用返回的子任务 URI 交接。
 - 写请求的来源字段平铺传入 `source_agent` 加 `session_id`，或使用已返回的 `daisy_session_id`。为每个逻辑写入选一个稳定、唯一的请求键。响应丢失时用原键和完全相同的参数重试。键内容冲突时查明原操作；版本冲突时重读详情，重新判断是否仍需改动，为改变过的操作生成新键。拿到回执后报告事件 ID、任务 URI 或新版本，可用 `task_detail` 核实。开发任务写入只作用于 Daisy 账本。
+
+## 发送飞书消息
+
+- 用户已授权发送时，用 `send_message` 提交 `project`、`task_id`、稳定的 `key` 和 `text`。用 `mention_open_ids` 传需要 @ 的飞书用户 open ID。需要 Markdown 渲染时传 `markdown: true`。引用回复时传 `reply_to`。如项目有多个群或发送身份，用 `binding_chat_id` 和 `binding_identity` 选定用户指定的目标。
+- 发送成功后报告飞书 `message_id`，可在任务详情的 `outbound_messages` 核实关联。响应丢失时用相同的 `key` 和参数查询回执。若回执是 `unknown`，先核实飞书是否已送达，再决定后续操作。

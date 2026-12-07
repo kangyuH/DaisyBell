@@ -155,7 +155,16 @@ def _detail(db, a):
             "SELECT message_id FROM sources WHERE project=? AND event_id=? ORDER BY rowid",
             (project, event["id"]),
         )]
-    return dict(task, events=events, next_cursor=cursor)
+    outbound_messages = allrows(
+        db,
+        """SELECT outbox.message_id,outbox.chat_id,outbox.reply_to,outbox.actor,outbox.created_at
+           FROM lark_outbox_tasks link JOIN lark_outbox outbox
+             ON outbox.project=link.project AND outbox.request_key=link.request_key
+           WHERE link.project=? AND link.task_id=? AND outbox.status='sent'
+           ORDER BY outbox.rowid DESC""",
+        (project, tid),
+    )
+    return dict(task, events=events, outbound_messages=outbound_messages, next_cursor=cursor)
 
 
 def _source(db, project, actor, a):

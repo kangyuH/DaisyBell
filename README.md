@@ -77,7 +77,7 @@ Dispatcher settings survive a service restart. Closing Debug leaves both the sel
 
 ## Connect an authorized Feishu chat
 
-Set `DAISY_LARK_CONFIG` to a private JSON file for the ingress process and for the service when enabling live history or sending. The top-level `identities` map contains an entry per configured identity, with `chats` (allowed chat IDs), optional `profile`, `as`, `read_history` and `send`. Specify `executable` at the top level if the CLI is outside the usual user installation. Use the trusted structured mention identity in the service configuration. Real sending requires both a sender permission and an enabled Feishu binding.
+Set `DAISY_LARK_CONFIG` to a private JSON file for the ingress process and for the service when enabling live history or sending. The top-level `identities` map contains an entry per configured identity, with `chats` (allowed chat IDs), optional `profile`, `as`, `read_history` and `send`. Specify `executable` at the top level if the CLI is outside the usual user installation. Use the trusted structured mention identity in the service configuration. Sending requires authorization for the project and a Feishu binding with `send: true` and a send-capable CLI.
 
 ```bash
 python3 -m daisy_lark.consumer --service http://127.0.0.1:8090 \
@@ -86,6 +86,12 @@ python3 -m daisy_lark.consumer --service http://127.0.0.1:8090 \
 ```
 
 The CLI subscribes to event pushes. The consumer persists incoming envelopes in a local spool and forwards them in order. To run unattended, use `deployment/install_unit.py ingress` with the same `--identity`, `--token-file`, `--spool`, a `--url` and the private `--env-file`. The daemon polls Daisy's queue independently of Feishu.
+
+### Send or reply from a task
+
+The developer MCP tool `send_message` requires `project`, `task_id`, `key` and `text`. Add `mention_open_ids` to mention specific people by their Feishu open IDs. Set `markdown: true` to render the text as a Feishu Markdown post. Set `reply_to` to a known message ID to send a quoted reply. Select a unique configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings.
+
+Daisy lists successful sends in `task_detail.outbound_messages`. An incoming direct reply to a task-linked send carries `reply_to_task_id` in the dispatcher message context. Use the same `key` and arguments to read the original receipt after a timeout. Verify delivery before retrying an `unknown` result with a new key. The existing `sender` role can also send at project level with an optional `task_id`.
 
 ## Delivery and acceptance
 

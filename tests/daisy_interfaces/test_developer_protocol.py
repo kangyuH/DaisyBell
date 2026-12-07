@@ -100,15 +100,21 @@ class DeveloperProtocolTests(unittest.TestCase):
         self.assertEqual(forbidden["structuredContent"]["error"]["code"], "forbidden")
 
     def test_developer_catalog_isolated_and_legacy_works(self):
-        five = {"search_tasks", "task_detail", "attach_task_source", "append_task_event", "create_subtask"}
+        expected = {
+            "search_tasks", "task_detail", "attach_task_source", "append_task_event", "create_subtask", "send_message",
+        }
         for version in [protocol.MODERN, "2025-03-26"]:
             tools = self.result("tools/list", version=version)["tools"]
-            self.assertEqual({tool["name"] for tool in tools}, five)
+            self.assertEqual({tool["name"] for tool in tools}, expected)
             for tool in tools:
                 hints = tool["annotations"]
                 self.assertEqual(hints["readOnlyHint"], tool["name"] in {"search_tasks", "task_detail"})
                 self.assertTrue(hints["idempotentHint"])
-                self.assertFalse(hints["openWorldHint"])
+                self.assertEqual(hints["openWorldHint"], tool["name"] == "send_message")
+            send_tool = next(tool for tool in tools if tool["name"] == "send_message")
+            self.assertEqual(set(send_tool["inputSchema"]["required"]), {"project", "task_id", "key", "text"})
+            self.assertIn("markdown", send_tool["inputSchema"]["properties"])
+            self.assertIn("mention_open_ids", send_tool["inputSchema"]["properties"])
         self.assertTrue(self.result("tools/call", {"name": "queue_claim", "arguments": {}})["isError"])
         old = self.result("initialize", {"protocolVersion": "2025-03-26"}, token="daemon", version="2025-03-26")
         self.assertEqual(old["protocolVersion"], "2025-03-26")

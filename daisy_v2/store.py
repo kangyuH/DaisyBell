@@ -55,6 +55,22 @@ def one(db, sql, params=(), what="record"):
     return dict(row)
 
 
+OUTBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lark_outbox (
+ project TEXT,request_key TEXT,fingerprint TEXT NOT NULL,actor TEXT NOT NULL,
+ identity TEXT NOT NULL,chat_id TEXT NOT NULL,reply_to TEXT,status TEXT NOT NULL,
+ message_id TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(project,request_key));
+CREATE TABLE IF NOT EXISTS lark_outbox_tasks (
+ project TEXT NOT NULL,request_key TEXT NOT NULL,task_id TEXT NOT NULL,
+ PRIMARY KEY(project,request_key),
+ FOREIGN KEY(project,request_key) REFERENCES lark_outbox(project,request_key),
+ FOREIGN KEY(project,task_id) REFERENCES tasks(project,id));
+CREATE INDEX IF NOT EXISTS lark_outbox_by_message ON lark_outbox(project,identity,chat_id,message_id)
+ WHERE status='sent';
+CREATE INDEX IF NOT EXISTS lark_outbox_tasks_by_task ON lark_outbox_tasks(project,task_id);
+"""
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS seed_init(project TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS dispatcher_settings(
@@ -131,7 +147,7 @@ CREATE TABLE IF NOT EXISTS developer_requests(
 CREATE INDEX IF NOT EXISTS events_by_project_task ON events(project,task_id);
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
-"""
+""" + OUTBOX_SCHEMA
 
 
 # The workbench polls this per-project counter. Update it in the same transaction
@@ -809,17 +825,34 @@ class Store:
         for offset in range(0, len(messages), 500):
             segment = messages[offset : offset + 500]
             slots = ",".join("?" for _ in segment)
+            params = (project, *(row["id"] for row in segment))
             details = {
                 r["id"]: r
                 for r in db.execute(
                     f"SELECT id,mentions,root_id FROM message_details WHERE project=? AND id IN ({slots})",
-                    (project, *(row["id"] for row in segment)),
+                    params,
                 )
             }
+            reply_tasks = dict(db.execute(
+                f"""SELECT m.id,min(link.task_id)
+                    FROM messages m
+                    LEFT JOIN platform_messages parent
+                      ON parent.project=m.project AND parent.identity=m.identity
+                      AND parent.canonical_id=m.reply_to
+                    JOIN lark_outbox outbox
+                      ON outbox.project=m.project AND outbox.identity=m.identity AND outbox.chat_id=m.chat_id
+                      AND outbox.message_id=coalesce(parent.platform_id,m.reply_to)
+                    JOIN lark_outbox_tasks link ON link.project=outbox.project AND link.request_key=outbox.request_key
+                    WHERE m.project=? AND m.id IN ({slots}) AND outbox.status='sent'
+                    GROUP BY m.id HAVING min(link.task_id)=max(link.task_id)""",
+                params,
+            ))
             for row in segment:
                 extra = details.get(row["id"])
                 row["mentions"] = json.loads(extra["mentions"]) if extra else []
                 row["root_id"] = extra["root_id"] if extra else None
+                if row["id"] in reply_tasks:
+                    row["reply_to_task_id"] = reply_tasks[row["id"]]
         return messages
 
     def read_session(self, name, a, token):
@@ -1435,7 +1468,7 @@ class Store:
             except (TypeError, ValueError, OverflowError):
                 fail("context_unavailable", "invalid platform timestamp", 409)
 
-    def send_args(self, project, chat, reply, binding_identity=None):
+    def send_args(self, project, chat, reply, binding_identity=None, *, task_id=None):
         matches = [
             b
             for (identity, c), (p, b) in self.bindings.items()
@@ -1446,14 +1479,27 @@ class Store:
         if len(matches) != 1:
             fail("invalid_binding", "select a unique project binding")
         b = matches[0]
-        if reply:
+        if task_id is not None or reply:
             with self.connection() as db:
-                row = one(
-                    db,
-                    """SELECT p.platform_id FROM messages m JOIN platform_messages p
-                    ON p.project=m.project AND p.canonical_id=m.id WHERE m.project=? AND m.identity=? AND m.chat_id=? AND m.id=?""",
-                    (project, b["identity"], b["chat_id"], reply),
-                    "reply target",
-                )
-                reply = row["platform_id"]
+                if task_id is not None:
+                    one(
+                        db, "SELECT id FROM tasks WHERE project=? AND id=?",
+                        (project, task_id), "task",
+                    )
+                if reply:
+                    scope = (project, b["identity"], b["chat_id"], reply)
+                    row = one(
+                        db,
+                        """SELECT p.platform_id FROM messages m JOIN platform_messages p
+                           ON p.project=m.project AND p.canonical_id=m.id
+                           WHERE m.project=? AND m.identity=? AND m.chat_id=?
+                             AND (m.id=? OR p.platform_id=?)
+                           UNION ALL
+                           SELECT message_id FROM lark_outbox
+                           WHERE project=? AND identity=? AND chat_id=? AND message_id=? AND status='sent'
+                           LIMIT 1""",
+                        (*scope, reply, *scope),
+                        "reply target",
+                    )
+                    reply = row["platform_id"]
         return dict(identity=b["identity"], chat_id=b["chat_id"], reply_to=reply)

@@ -1,8 +1,10 @@
 """Exercise a real local service against a synthetic CLI; no platform account is used."""
 
+import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 
+from daisy_agent.mcp import Client, MCPError
 from daisy_lark.consumer import Spool, normalize
 from daisy_lark.gateway import LarkError, history, send
 from daisy_ui.assets import asset
@@ -88,6 +91,130 @@ else:
         self.assertIn("+messages-reply", calls[1][0])
         self.assertEqual(calls[0][1], "@literal-file-name")
         self.assertNotIn("@literal-file-name", calls[0][0])
+
+    def test_old_plain_send_receipt_and_structured_mention(self):
+        db_path = self.root / "legacy.sqlite"
+        db = sqlite3.connect(db_path)
+        try:
+            db.execute("""CREATE TABLE lark_outbox (
+                project TEXT, request_key TEXT, fingerprint TEXT NOT NULL, actor TEXT NOT NULL,
+                identity TEXT NOT NULL, chat_id TEXT NOT NULL, reply_to TEXT, status TEXT NOT NULL,
+                message_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(project, request_key))""")
+            payload = ["tester", "receiver", "room", None, "Hello"]
+            fingerprint = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+            db.execute(
+                """INSERT INTO lark_outbox
+                   (project,request_key,fingerprint,actor,identity,chat_id,status,message_id)
+                   VALUES ('sample','old',?,'tester','receiver','room','sent','old-message')""",
+                (fingerprint,),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        params = dict(db_path=db_path, project_id="sample", actor="tester", identity="receiver",
+                      chat_id="room", key="old", text="Hello")
+        self.assertEqual(send(**params)["message_id"], "old-message")
+        self.assertFalse(self.calls.exists())
+        with self.assertRaisesRegex(LarkError, "open IDs"):
+            send(**dict(params, key="bad", mention_open_ids=["display name"]))
+        send(**dict(params, key="mention", mention_open_ids=["ou_example", "ou_example"]))
+        (args, body), = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(args[args.index("--msg-type") + 1], "post")
+        self.assertEqual(json.loads(body)["zh_cn"]["content"], [
+            [{"tag": "at", "user_id": "ou_example"}], [{"tag": "text", "text": "Hello"}],
+        ])
+
+    def test_developer_send_links_platform_message_to_task(self):
+        project = "sample"
+        http = server({
+            "db": str(self.root / "task-sends.sqlite"), "port": 0,
+            "projects": {
+                project: {
+                    "bindings": [
+                        {"identity": "receiver", "chat_id": "room", "mentions": ["target"]},
+                        {"identity": "reader", "chat_id": "another-room"},
+                    ],
+                    "seed_tasks": [{"id": "T-1", "title": "Primary"}, {"id": "T-2", "title": "Other"}],
+                },
+                "other": {"identity": "receiver", "chat_id": "other-project",
+                          "seed_tasks": [{"id": "T-3", "title": "Outside scope"}]},
+            },
+            "tokens": {
+                "developer": {"role": "developer", "actor": "engineer", "projects": [project]},
+                "daemon": {"role": "daemon", "projects": [project]},
+            },
+        })
+        thread = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(http.shutdown)
+        url = f"http://127.0.0.1:{http.server_port}/mcp"
+        developer = Client(url, "developer")
+        daemon = Client(url, "daemon")
+        store = http.app.store
+        incoming = dict(identity="receiver", chat_id="room", topic_id="topic", text="Example")
+        store.ingest(dict(incoming, message_id="parent"), [project])
+        args = dict(project=project, task_id="T-1", binding_chat_id="room", reply_to="parent",
+                    text="**Ready?**", markdown=True, mention_open_ids=["ou_reader"], key="ask")
+        sent = developer.call("send_message", **args)
+        self.assertEqual((sent["task_id"], sent["status"], sent["message_id"]),
+                         ("T-1", "sent", "sent-by-test"))
+        self.assertEqual(developer.call("send_message", **args), sent)
+
+        for client, overrides, error in [
+            (daemon, {}, "forbidden"),
+            (developer, {"project": "other"}, "forbidden"),
+            (developer, {"task_id": "T-3"}, "not_found"),
+            (developer, {"task_id": "T-2"}, "platform_error"),
+            (developer, {"reply_to": "missing"}, "not_found"),
+        ]:
+            with self.subTest(overrides=overrides, error=error), self.assertRaises(MCPError) as caught:
+                client.call("send_message", **dict(args, **overrides))
+            self.assertEqual(caught.exception.code, error)
+
+        platform_config = self.root / "platform.json"
+        disabled_config = json.loads(platform_config.read_text())
+        disabled_config["identities"]["receiver"]["send"] = False
+        disabled_path = self.root / "disabled-platform.json"
+        disabled_path.write_text(json.dumps(disabled_config))
+        with patch.dict(os.environ, {"DAISY_LARK_CONFIG": str(disabled_path)}):
+            with self.assertRaisesRegex(MCPError, "capability is disabled"):
+                developer.call("send_message", **dict(args, key="disabled"))
+
+        (command, body), = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertIn("+messages-reply", command)
+        self.assertEqual(command[command.index("--message-id") + 1], "parent")
+        self.assertEqual(json.loads(body)["zh_cn"]["content"], [
+            [{"tag": "at", "user_id": "ou_reader"}], [{"tag": "md", "text": "**Ready?**"}],
+        ])
+        task = developer.call("task_detail", project=project, task_id="T-1")
+        message, = task["outbound_messages"]
+        self.assertEqual((message["message_id"], message["actor"]), ("sent-by-test", "engineer"))
+        self.assertEqual(task["events"], [])
+        self.assertEqual(store.send_args(project, "room", "sent-by-test")["reply_to"], "sent-by-test")
+
+        # Resolve a direct reply before the outbound platform event is present locally.
+        batch = store.ingest(dict(incoming, message_id="reply", reply_to="sent-by-test", mentions=["target"]), [project])
+        claim = daemon.call("queue_claim", project=project, run_id=batch["run_id"], owner="test")
+        dispatcher = Client(url, claim["session_token"])
+        context = dispatcher.call("message_context", project=project, message_id="reply")
+        self.assertEqual(context["message"]["reply_to_task_id"], "T-1")
+
+        # Resolve a canonical parent ID too, without linking from another chat.
+        other_room = dict(identity="reader", chat_id="another-room", text="Example")
+        store.ingest(dict(other_room, message_id="sent-by-test"), [project])
+        store.ingest(dict(incoming, message_id="sent-by-test"), [project])
+        store.ingest(dict(incoming, message_id="canonical-reply", reply_to="sent-by-test"), [project])
+        store.ingest(dict(other_room, message_id="different-chat", reply_to="sent-by-test"), [project])
+        messages = {m["id"]: m for m in store.snapshot(project)["messages"]}
+        parent = messages["canonical-reply"]["reply_to"]
+        self.assertNotEqual(parent, "sent-by-test")
+        self.assertEqual(store.send_args(project, "room", parent)["reply_to"], "sent-by-test")
+        self.assertEqual(store.send_args(project, "room", "sent-by-test")["reply_to"], "sent-by-test")
+        self.assertEqual(messages["canonical-reply"]["reply_to_task_id"], "T-1")
+        self.assertNotIn("reply_to_task_id", messages["different-chat"])
 
     def test_history_respects_chat_and_cutoff(self):
         got = history(
