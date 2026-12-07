@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!LICENSE
+!daisy_v2/
+!daisy_v2/*.py
+!daisy_ui/
+!daisy_ui/*.py
+!daisy_ui/index.html
+!daisy_ui/app.css
+!daisy_ui/app.js
+!daisy_lark/
+!daisy_lark/__init__.py
+!daisy_lark/gateway.py
+!daisy_agent/
+!daisy_agent/skills/
+!daisy_agent/skills/daisy-developer/
+!daisy_agent/skills/daisy-developer/SKILL.md

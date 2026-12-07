@@ -1,0 +1,31 @@
+services:
+  core:
+    image: ${DAISY_CORE_IMAGE:?Set the tested image digest}
+    user: ${DAISY_CORE_USER:?Set the data owner UID and GID}
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${DAISY_CORE_PORT:-8090}:8090"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    volumes:
+      - type: bind
+        source: ${DAISY_CORE_CONFIG:?Set the private service configuration path}
+        target: /run/daisy/service.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DAISY_CORE_DATA:?Set the private ledger directory}
+        target: ${DAISY_CORE_DATA_TARGET:-/var/lib/daisy}
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
