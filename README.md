@@ -87,6 +87,12 @@ python3 -m daisy_lark.consumer --service http://127.0.0.1:8090 \
 
 The CLI subscribes to event pushes. The consumer persists incoming envelopes in a local spool and forwards them in order. To run unattended, use `deployment/install_unit.py ingress` with the same `--identity`, `--token-file`, `--spool`, a `--url` and the private `--env-file`. The daemon polls Daisy's queue independently of Feishu.
 
+### Cache sender display names
+
+To resolve first-time senders, set `members_executable` on each enabled identity in the private `DAISY_LARK_CONFIG`. Use the CLI that can list that identity's bound chats with its configured bot profile. Message delivery commits before the member lookup starts. Concurrent observations in one chat share one lookup. Only observed senders' names are saved in the local SQLite ledger, scoped by project, identity and chat. Known senders reuse the stored name across restarts. A failed or missing lookup leaves the sender ID visible and can retry on a later event after a short cooldown.
+
+The authenticated project snapshot and `GET /api/projects/{project}/display-names` expose the saved names to readers of that project. Existing private name maps can be imported before enabling lookups.
+
 ### Send or reply from a task
 
 The developer MCP tool `send_message` requires `project`, `task_id`, `key` and `text`. Add `mention_open_ids` to mention specific people by their Feishu open IDs. Set `markdown: true` to render the text as a Feishu Markdown post. Set `reply_to` to a known message ID to send a quoted reply. Select a unique configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings.

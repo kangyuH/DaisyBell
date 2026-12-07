@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import subprocess
 from contextlib import closing
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from daisy_v2.store import OUTBOX_SCHEMA
@@ -44,6 +46,49 @@ def command(executable, binding, identity_type, args):
     if binding.get("profile"):
         argv.extend(["--profile", binding["profile"]])
     return argv
+
+
+def member_routes():
+    """Build routes only for identities that opted into member lookups."""
+    path = os.getenv("DAISY_LARK_CONFIG")
+    if not path:
+        return {}
+    routes = {}
+    try:
+        identities = json.loads(Path(path).read_text(encoding="utf-8"))["identities"]
+        for identity, binding in identities.items():
+            if not isinstance(binding, dict) or not isinstance(binding.get("chats"), list):
+                continue
+            executable = binding.get("members_executable")
+            if not isinstance(executable, str) or not executable or binding.get("as", "bot") != "bot":
+                continue
+            for chat in binding["chats"]:
+                if isinstance(chat, str) and chat:
+                    routes[identity, chat] = partial(chat_member_names, executable, binding, chat)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        logging.warning("Feishu member lookup configuration unavailable")
+    return routes
+
+
+def chat_member_names(executable, binding, chat):
+    args = ["im", "+chat-members-list", "--chat-id", chat, "--page-all", "--page-limit", "0",
+            "--member-id-type", "open_id", "--format", "json"]
+    result = subprocess.run(command(executable, binding, "bot", args), stdin=subprocess.DEVNULL,
+                            capture_output=True, check=True, timeout=60)
+    response = json.loads(result.stdout)
+    data = response["data"]
+    if response.get("ok") is not True or data.get("chat_id") != chat or data.get("has_more") or data.get("truncations"):
+        raise ValueError("Incomplete or mismatched chat membership")
+    names = {}
+    for member in data["users"] + data["bots"]:
+        name = member.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        for field in ("member_id", "app_id"):
+            identifier = member.get(field)
+            if isinstance(identifier, str) and identifier:
+                names[identifier] = name.strip()
+    return names
 
 
 def as_ms(value):

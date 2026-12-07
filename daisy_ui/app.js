@@ -105,24 +105,29 @@ function personLabel(tag, message, id) {
   return node;
 }
 
+function displayNameMap(entries) {
+  const names = new Map();
+  for (const entry of entries) {
+    if (!entry || ![entry.identity, entry.chat_id, entry.id, entry.name]
+        .every(value => typeof value === "string" && value.trim())) continue;
+    names.set(JSON.stringify([entry.identity, entry.chat_id, entry.id]), entry.name);
+  }
+  return names;
+}
+
 async function loadDisplayNames() {
   const epoch = state.projectEpoch, token = state.token, project = state.project;
   if (!token || !project) return;
-  const names = new Map();
   try {
     const { entries } = await api(url("/display-names"));
-    for (const entry of entries) {
-      if (!entry || ![entry.identity, entry.chat_id, entry.id, entry.name]
-          .every(value => typeof value === "string" && value.trim())) continue;
-      names.set(JSON.stringify([entry.identity, entry.chat_id, entry.id]), entry.name);
-    }
+    if (epoch !== state.projectEpoch || token !== state.token || project !== state.project ||
+        Array.isArray(state.data?.display_names)) return;
+    state.displayNames = displayNameMap(entries);
+    for (const node of document.querySelectorAll("[data-person]"))
+      node.textContent = state.displayNames.get(node.dataset.person) || node.title;
   } catch {
-    // The private directory is optional. Keep the message's source ID when unavailable.
+    // Older instances may supply their own optional display-name directory.
   }
-  if (epoch !== state.projectEpoch || token !== state.token || project !== state.project) return;
-  state.displayNames = names;
-  for (const node of document.querySelectorAll("[data-person]"))
-    node.textContent = names.get(node.dataset.person) || node.title;
 }
 
 async function refresh({ observedDispatcher = null, followLatest = false, loadNames = false } = {}) {
@@ -141,13 +146,14 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
   const atLatestEnd = followLatest && $("tree-time").value === "latest" &&
     (!oldSteps.length || (!state.initial && state.cursor === oldSteps.at(-1)));
   state.data = data;
+  if (Array.isArray(data.display_names)) state.displayNames = displayNameMap(data.display_names);
   state.dispatcher = dispatcher;
   state.snapshotRevision = revision;
   renderDispatcher();
   rebuildIndex();
   if (atLatestEnd) jump(steps().length);
   else render();
-  if (loadNames && data.messages?.some(m => m.sender || m.mentions?.length))
+  if (!Array.isArray(data.display_names) && loadNames && data.messages?.some(m => m.sender || m.mentions?.length))
     void loadDisplayNames();
 }
 function renderDispatcher() {

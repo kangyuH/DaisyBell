@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import developer_protocol as protocol
+from .sender_names import SenderNames
 from .store import Problem, Store, digest, fail, need, packed
 
 STRING = {"type": "string"}
@@ -269,6 +270,13 @@ class Application:
         self.store = Store(
             config["db"], config["projects"], config.get("lease_seconds", 90)
         )
+        try:
+            from daisy_lark.gateway import member_routes
+        except ImportError:
+            routes = {}
+        else:
+            routes = member_routes()
+        self.sender_names = SenderNames(self.store, routes)
         self.tokens = config["tokens"]
         if any(
             not t
@@ -369,7 +377,7 @@ class Application:
 
     def api(self, method, parts, auth, a):
         if parts == ["events"] and method == "POST" and auth["role"] == "ingress":
-            return self.store.ingest(a, auth["projects"])
+            return self.store.ingest(a, auth["projects"], on_sender=self.sender_names.observe)
         if auth["role"] != "human":
             fail("forbidden", "human credential required", 403)
         if method == "GET" and parts == ["projects"]:
@@ -398,6 +406,9 @@ class Application:
             fail("forbidden", "read permission required", 403)
         if len(parts) == 3 and resource == "dispatcher":
             return dict(self.store.dispatcher(project), can_write="dispatcher" in permissions)
+        if len(parts) == 3 and resource == "display-names":
+            with self.store.connection() as db:
+                return {"entries": self.store.display_name_entries(db, project)}
         data = self.store.snapshot(project)
         if len(parts) == 3 and resource == "snapshot":
             return dict(data, permissions=permissions)
