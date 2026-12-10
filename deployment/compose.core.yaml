@@ -10,7 +10,7 @@ services:
     ports:
       - "127.0.0.1:${DAISY_CORE_PORT:-8090}:8090"
     tmpfs:
-      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+      - /tmp:rw,nosuid,nodev,size=128m,mode=1777
     volumes:
       - type: bind
         source: ${DAISY_CORE_CONFIG:?Set the private service configuration path}

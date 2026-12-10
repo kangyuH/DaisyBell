@@ -278,7 +278,6 @@ def send(
     outbound = message_content(
         text=text, markdown=markdown, mentions=mentions, msg_type=msg_type, content=content,
         media=media, video_cover=video_cover, attachment_keys=attachment_keys,
-        hosts=binding.get("media_url_hosts", []),
     )
     request_id = hashlib.sha256(
         json.dumps([project_id, key], separators=(",", ":")).encode()
