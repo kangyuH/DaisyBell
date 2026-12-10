@@ -10,7 +10,7 @@ import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 IMAGE_LIMIT = 5 * 1024 * 1024
 FILE_LIMIT = 100 * 1024 * 1024
@@ -109,26 +109,21 @@ def post_with_attachments(content, keys):
     return content
 
 
-def source_url(value, hosts):
-    if not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,8192}", value) or "\\" in value:
-        raise LarkError(422, "media URL must be an HTTPS URL")
+def source_url(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[!-~]+", value) or "\\" in value:
+        raise LarkError(422, "media URL must be an HTTP or HTTPS URL")
     try:
         target = urlsplit(value)
         host = target.hostname
-        port = target.port
+        target.port  # Reject malformed explicit ports.
     except ValueError as exc:
-        raise LarkError(422, "media URL must be an HTTPS URL") from exc
-    if (
-        target.scheme != "https" or not host or port not in (None, 443)
-        or target.username is not None or "#" in value
-    ):
-        raise LarkError(422, "media URL must use HTTPS with no credentials or fragment")
-    if not isinstance(hosts, list) or host not in hosts:
-        raise LarkError(403, "media URL host is outside the configured Feishu binding")
+        raise LarkError(422, "media URL must be an HTTP or HTTPS URL") from exc
+    if target.scheme not in ("http", "https") or not host or target.username is not None:
+        raise LarkError(422, "media URL must use HTTP or HTTPS without credentials")
     return target
 
 
-def media_source(flag, key_field, source, hosts):
+def media_source(flag, key_field, source):
     if not isinstance(source, dict) or source.keys() - {"key", "url", "filename", "data_base64"}:
         raise LarkError(422, "Media source must contain key, url, or data_base64")
     if len(source.keys() & {"key", "url", "data_base64"}) != 1:
@@ -144,7 +139,7 @@ def media_source(flag, key_field, source, hosts):
     data = url = None
     if "url" in source:
         url = source["url"]
-        target = source_url(url, hosts)
+        target = source_url(url)
         if "filename" not in source:
             filename = unquote(posixpath.basename(target.path)) or "download"
     else:
@@ -169,16 +164,16 @@ def media_source(flag, key_field, source, hosts):
     return [flag, path], placeholder, Upload(path, limit, data, url)
 
 
-def media_content(msg_type, source, cover, hosts):
+def media_content(msg_type, source, cover):
     if msg_type not in MEDIA_FIELDS or (cover is not None) != (msg_type == "media"):
         raise LarkError(422, "Media requires a media message type and a cover for video")
     flag, key_field = MEDIA_FIELDS[msg_type]
-    args, key, upload = media_source(flag, key_field, source, hosts)
+    args, key, upload = media_source(flag, key_field, source)
     outbound = Outbound(msg_type, {key_field: key}, args)
     if upload is not None:
         outbound.uploads.append(upload)
     if cover is not None:
-        args, key, upload = media_source("--video-cover", "image_key", cover, hosts)
+        args, key, upload = media_source("--video-cover", "image_key", cover)
         outbound.args.extend(args)
         outbound.content["image_key"] = key
         if upload is not None:
@@ -186,7 +181,7 @@ def media_content(msg_type, source, cover, hosts):
     return outbound
 
 
-def message_content(*, text, markdown, mentions, msg_type, content, media, video_cover, attachment_keys, hosts):
+def message_content(*, text, markdown, mentions, msg_type, content, media, video_cover, attachment_keys):
     if sum(value is not None for value in (text, content, media)) != 1:
         raise LarkError(422, "Specify exactly one of text, content, or media")
     if attachment_keys is not None and not isinstance(attachment_keys, list):
@@ -208,7 +203,7 @@ def message_content(*, text, markdown, mentions, msg_type, content, media, video
     if keys and msg_type != "post":
         raise LarkError(422, "attachment_keys require a rich-text post")
     if media is not None:
-        return media_content(msg_type, media, video_cover, hosts)
+        return media_content(msg_type, media, video_cover)
     if video_cover is not None:
         raise LarkError(422, "video_cover applies only to media")
     validate_native(msg_type, content)
@@ -240,40 +235,61 @@ def connect_public(address, timeout, source_address):
     raise OSError("Could not connect to the media host")
 
 
+def save_download(response, destination, limit, deadline):
+    header = response.getheader("Content-Length")
+    expected = int(header) if header is not None else None
+    if expected is not None and not 0 < expected <= limit:
+        raise LarkError(422, "URL media is empty or exceeds its upload size limit")
+    total = 0
+    with destination.open("wb") as output:
+        while chunk := response.read1(64 * 1024):
+            total += len(chunk)
+            if total > limit:
+                raise LarkError(422, "URL media exceeds its upload size limit")
+            if monotonic() > deadline:
+                raise LarkError(502, "media URL download timed out")
+            output.write(chunk)
+    if total == 0 or (expected is not None and total != expected):
+        raise LarkError(502, "media URL returned an empty or incomplete file")
+
+
 def download_media(url, destination, limit):
-    target = urlsplit(url)
-    connection = http.client.HTTPSConnection(target.hostname, timeout=8)
-    # HTTPSConnection uses this dialer before wrapping the socket with hostname verification.
-    connection._create_connection = connect_public
-    path = target.path or "/"
-    if target.query:
-        path += "?" + target.query
+    target = source_url(url)
     deadline = monotonic() + 30
     try:
-        connection.request("GET", path)
-        with connection.getresponse() as response, destination.open("wb") as output:
-            if response.status != 200:
-                raise LarkError(502, "media URL must return the file directly")
-            header = response.getheader("Content-Length")
-            expected = int(header) if header is not None else None
-            if expected is not None and not 0 < expected <= limit:
-                raise LarkError(422, "URL media is empty or exceeds its upload size limit")
-            total = 0
-            while chunk := response.read1(64 * 1024):
-                total += len(chunk)
-                if total > limit:
-                    raise LarkError(422, "URL media exceeds its upload size limit")
-                if monotonic() > deadline:
-                    raise LarkError(502, "media URL download timed out")
-                output.write(chunk)
-            if total == 0 or (expected is not None and total != expected):
-                raise LarkError(502, "media URL returned an empty or incomplete file")
+        for _ in range(5):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise LarkError(502, "media URL download timed out")
+            connect = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+            connection = connect(target.hostname, target.port, timeout=min(8, remaining))
+            # The dialer checks every redirect destination and retains TLS hostname verification.
+            connection._create_connection = connect_public
+            path = target.path or "/"
+            if target.query:
+                path += "?" + target.query
+            try:
+                connection.request("GET", path)
+                with connection.getresponse() as response:
+                    if response.status == 200:
+                        save_download(response, destination, limit, deadline)
+                        return
+                    if response.status not in (301, 302, 303, 307, 308):
+                        raise LarkError(502, "media URL did not return a file")
+                    location = response.getheader("Location")
+                    if not location:
+                        raise LarkError(502, "media URL redirect has no location")
+                    redirected = source_url(urljoin(target.geturl(), location))
+                    if target.scheme == "https" and redirected.scheme == "http":
+                        raise LarkError(403, "media URL cannot redirect from HTTPS to HTTP")
+                    target = redirected
+            finally:
+                connection.close()
+        raise LarkError(502, "media URL returned too many redirects")
     except LarkError:
         raise
     except (OSError, ValueError, http.client.HTTPException) as exc:
         raise LarkError(502, "media URL could not be downloaded") from exc
-    finally:
-        connection.close()
 
 
 def stage_uploads(uploads, directory):

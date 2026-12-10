@@ -88,7 +88,7 @@ else:
     def set_binding(self, **overrides):
         binding = {
             "as": "bot", "profile": "sample", "chats": ["room", "outside-room"], "send": True,
-            "read_reply": True, "media_url_hosts": ["cdn.example.test"],
+            "read_reply": True,
         }
         self.config.write_text(json.dumps({
             "executable": str(self.platform), "identities": {"robot": dict(binding, **overrides)},
@@ -155,7 +155,7 @@ else:
                 self.assertEqual(flags[flags.index("--msg-type") + 1], kind)
                 self.assertEqual(json.loads(record["stdin"]), content)
 
-    def test_upload_inline_video_and_approved_cover_and_preview(self):
+    def test_upload_inline_video_and_url_cover_and_preview(self):
         data = base64.b64encode(b"synthetic video").decode()
         cover = base64.b64encode(b"synthetic cover").decode()
         args = dict(
@@ -261,9 +261,8 @@ else:
             {"msg_type": "interactive", "content": {"type": "template", "data": {}}},
             {"msg_type": "file", "media": {"filename": "report.pdf", "data_base64": "invalid!"}},
             {"msg_type": "file", "media": {"filename": "../report.pdf", "data_base64": "QQ=="}},
-            {"msg_type": "file", "media": {"url": "https://other.example.test/report.pdf"}},
-            {"msg_type": "file", "media": {"url": "https://cdn.example.test:8443/report.pdf"}},
-            {"msg_type": "file", "media": {"url": "http://cdn.example.test/report.pdf"}},
+            {"msg_type": "file", "media": {"url": "file:///report.pdf"}},
+            {"msg_type": "file", "media": {"url": "https://cdn.example.test:notaport/report.pdf"}},
             {"msg_type": "media", "media": {"key": "file_missing_cover"}},
             {"msg_type": "audio", "media": {"key": "file_example"}, "attachment_keys": ["file_attachment"]},
             {"reply_in_thread": True, "text": "missing target"},
@@ -286,10 +285,10 @@ class MediaDownloadTests(unittest.TestCase):
                 connect_public(("cdn.example.test", 443), 5, None)
             connect.assert_not_called()
 
-    def test_download_rejects_redirects_oversize_and_truncated_files(self):
+    def test_download_rejects_failed_responses_oversize_and_truncated_files(self):
         url = "https://cdn.example.test/report.pdf?signature=sample"
         cases = [
-            (302, None, [], "return the file directly"),
+            (404, None, [], "did not return a file"),
             (200, "5", [], "exceeds its upload size limit"),
             (200, None, [b"abcde"], "exceeds its upload size limit"),
             (200, "4", [b"ab", b""], "empty or incomplete"),
@@ -314,3 +313,38 @@ class MediaDownloadTests(unittest.TestCase):
                         self.assertEqual(output.read_bytes(), b"abcd")
                     connection.request.assert_called_once_with("GET", "/report.pdf?signature=sample")
                     connection.close.assert_called_once()
+
+    def test_redirect_can_cross_public_host_and_upgrade_to_https(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("daisy_lark.outbound.http.client.HTTPConnection") as http, \
+             patch("daisy_lark.outbound.http.client.HTTPSConnection") as https:
+            redirect = http.return_value.getresponse.return_value.__enter__.return_value
+            redirect.status = 302
+            redirect.getheader.return_value = "https://assets.example.test/report.pdf?ref=example"
+            response = https.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.getheader.return_value = "4"
+            response.read1.side_effect = [b"data", b""]
+            output = Path(directory) / "report.pdf"
+            download_media("http://downloads.example.test:8080/report", output, 4)
+            self.assertEqual(output.read_bytes(), b"data")
+            self.assertEqual(http.call_args.args, ("downloads.example.test", 8080))
+            self.assertEqual(https.call_args.args, ("assets.example.test", None))
+            self.assertIs(http.return_value._create_connection, connect_public)
+            self.assertIs(https.return_value._create_connection, connect_public)
+            https.return_value.request.assert_called_once_with("GET", "/report.pdf?ref=example")
+            http.return_value.close.assert_called_once()
+            https.return_value.close.assert_called_once()
+
+    def test_redirect_cannot_downgrade_tls(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("daisy_lark.outbound.http.client.HTTPConnection") as http, \
+             patch("daisy_lark.outbound.http.client.HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            response.getheader.return_value = "http://assets.example.test/report.pdf"
+            output = Path(directory) / "report.pdf"
+            with self.assertRaisesRegex(LarkError, "cannot redirect from HTTPS to HTTP"):
+                download_media("https://downloads.example.test/report", output, 4)
+            self.assertFalse(output.exists())
+            http.assert_not_called()

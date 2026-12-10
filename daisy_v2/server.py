@@ -44,7 +44,7 @@ MEDIA_SOURCE = {
     "type": "object",
     "properties": {
         "key": {**STRING, "description": "Existing Feishu resource key."},
-        "url": {**STRING, "description": "HTTPS URL from a host enabled for this binding."},
+        "url": {**STRING, "description": "Public HTTP or HTTPS URL for the media file."},
         "filename": STRING,
         "data_base64": {**STRING, "description": "Inline file content. Requires filename."},
     },
