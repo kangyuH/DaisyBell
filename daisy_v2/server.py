@@ -40,15 +40,41 @@ DISPOSITION = {
     "properties": {"message_id": STRING, "actions": STRINGS, "noop": STRING},
     "required": ["message_id"],
 }
+MEDIA_SOURCE = {
+    "type": "object",
+    "properties": {
+        "key": {**STRING, "description": "Existing Feishu resource key."},
+        "url": {**STRING, "description": "HTTPS URL from a host enabled for this binding."},
+        "filename": STRING,
+        "data_base64": {**STRING, "description": "Inline file content. Requires filename."},
+    },
+    "additionalProperties": False,
+    "oneOf": [
+        {"required": ["key"]},
+        {"required": ["url"]},
+        {"required": ["filename", "data_base64"]},
+    ],
+}
 SEND_FIELDS = {
     "key": STRING,
-    "text": STRING,
+    "text": {**STRING, "description": "Text body. Use text, content, or media."},
     "task_id": STRING,
     "reply_to": STRING,
     "binding_chat_id": STRING,
     "binding_identity": STRING,
     "markdown": {**BOOLEAN, "description": "Render text as Feishu Markdown when true."},
     "mention_open_ids": {**STRINGS, "description": "Feishu user open IDs to @mention."},
+    "msg_type": {
+        **STRING,
+        "enum": ["text", "post", "image", "file", "audio", "media", "interactive", "share_chat", "share_user"],
+        "description": "Native Feishu message type for content or media.",
+    },
+    "content": {"type": "object", "description": "Native Feishu content JSON for msg_type."},
+    "media": MEDIA_SOURCE,
+    "video_cover": {**MEDIA_SOURCE, "description": "Cover image source for a video sent via media."},
+    "attachment_keys": {**STRINGS, "description": "Feishu file keys for a post's attachment area."},
+    "reply_in_thread": {**BOOLEAN, "description": "With reply_to, request a reply in the target thread."},
+    "dry_run": {**BOOLEAN, "description": "Preview the bound request without uploads, delivery or outbox writes."},
 }
 
 
@@ -65,6 +91,16 @@ def spec(roles, description, required, **props):
             },
         },
     )
+
+
+def send_spec(role, description, required):
+    roles, tool = spec(role, description, required, **SEND_FIELDS)
+    tool["inputSchema"]["oneOf"] = [
+        {"required": ["text"]},
+        {"required": ["msg_type", "content"]},
+        {"required": ["msg_type", "media"]},
+    ]
+    return roles, tool
 
 
 TOOLS = {
@@ -181,12 +217,11 @@ TOOLS = {
         actions={"type": "array", "items": ACTION},
         dispositions={"type": "array", "items": DISPOSITION},
     ),
-    "send_message": spec(
+    "send_message": send_spec(
         "sender",
-        "Send or reply via the project's configured Feishu identity. "
-        "Supply task_id to register the outbound message to a task. Reuse key on retry.",
-        "key text",
-        **SEND_FIELDS,
+        "Send, reply or preview a Feishu message using a project binding. "
+        "Supply task_id to register delivery to a task. Reuse key on retry.",
+        "key",
     ),
 }
 
@@ -230,12 +265,11 @@ DEVELOPER_TOOLS = {
         "parent_id title goal acceptance request_key", parent_id=STRING, title=STRING,
         goal=STRING, acceptance=STRING, expected_parent_version=INTEGER, request_key=STRING, **SOURCE,
     ),
-    "send_message": spec(
+    "send_message": send_spec(
         "developer",
-        "Send or reply to Feishu on behalf of a project task. "
-        "Uses a send-enabled project binding and registers the sent message to task_id. Reuse key on retry.",
-        "task_id key text",
-        **SEND_FIELDS,
+        "Send, reply or preview a Feishu message on behalf of a project task. "
+        "Uses a send-enabled project binding and registers delivery to task_id. Reuse key on retry.",
+        "task_id key",
     ),
 }
 for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
@@ -257,7 +291,7 @@ def verify_args(schema, args):
         or args.keys() - schema["properties"].keys()
     ):
         fail("invalid_input", "missing or unexpected tool arguments")
-    types = {"string": str, "integer": int, "boolean": bool, "array": list}
+    types = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}
     for name, value in args.items():
         kind = schema["properties"][name]["type"]
         if type(value) is not types[kind]:
@@ -344,10 +378,17 @@ class Application:
                 project_id=project,
                 actor=actor,
                 key=need(a.get("key"), "key"),
-                text=need(a.get("text"), "text"),
+                text=need(a["text"], "text") if "text" in a else None,
                 task_id=task_id,
                 markdown=a.get("markdown", False),
                 mention_open_ids=a.get("mention_open_ids"),
+                msg_type=a.get("msg_type"),
+                content=a.get("content"),
+                media=a.get("media"),
+                video_cover=a.get("video_cover"),
+                attachment_keys=a.get("attachment_keys"),
+                reply_in_thread=a.get("reply_in_thread", False),
+                dry_run=a.get("dry_run", False),
                 **target,
             ),
         )

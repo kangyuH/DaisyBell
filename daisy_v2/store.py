@@ -1505,6 +1505,7 @@ class Store:
         if len(matches) != 1:
             fail("invalid_binding", "select a unique project binding")
         b = matches[0]
+        verify_reply = False
         if task_id is not None or reply:
             with self.connection() as db:
                 if task_id is not None:
@@ -1514,8 +1515,7 @@ class Store:
                     )
                 if reply:
                     scope = (project, b["identity"], b["chat_id"], reply)
-                    row = one(
-                        db,
+                    row = db.execute(
                         """SELECT p.platform_id FROM messages m JOIN platform_messages p
                            ON p.project=m.project AND p.canonical_id=m.id
                            WHERE m.project=? AND m.identity=? AND m.chat_id=?
@@ -1525,7 +1525,11 @@ class Store:
                            WHERE project=? AND identity=? AND chat_id=? AND message_id=? AND status='sent'
                            LIMIT 1""",
                         (*scope, reply, *scope),
-                        "reply target",
-                    )
-                    reply = row["platform_id"]
-        return dict(identity=b["identity"], chat_id=b["chat_id"], reply_to=reply)
+                    ).fetchone()
+                    if row is not None:
+                        reply = row["platform_id"]
+                    elif reply.startswith("om_"):
+                        verify_reply = True
+                    else:
+                        fail("not_found", "reply target not found", 404)
+        return dict(identity=b["identity"], chat_id=b["chat_id"], reply_to=reply, verify_reply=verify_reply)

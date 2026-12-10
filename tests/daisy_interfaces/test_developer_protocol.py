@@ -112,9 +112,17 @@ class DeveloperProtocolTests(unittest.TestCase):
                 self.assertTrue(hints["idempotentHint"])
                 self.assertEqual(hints["openWorldHint"], tool["name"] == "send_message")
             send_tool = next(tool for tool in tools if tool["name"] == "send_message")
-            self.assertEqual(set(send_tool["inputSchema"]["required"]), {"project", "task_id", "key", "text"})
-            self.assertIn("markdown", send_tool["inputSchema"]["properties"])
-            self.assertIn("mention_open_ids", send_tool["inputSchema"]["properties"])
+            schema = send_tool["inputSchema"]
+            self.assertEqual(set(schema["required"]), {"project", "task_id", "key"})
+            self.assertEqual(schema["oneOf"], [
+                {"required": ["text"]},
+                {"required": ["msg_type", "content"]},
+                {"required": ["msg_type", "media"]},
+            ])
+            self.assertTrue({
+                "markdown", "mention_open_ids", "msg_type", "content", "media", "video_cover",
+                "attachment_keys", "reply_in_thread", "dry_run",
+            } <= schema["properties"].keys())
         self.assertTrue(self.result("tools/call", {"name": "queue_claim", "arguments": {}})["isError"])
         old = self.result("initialize", {"protocolVersion": "2025-03-26"}, token="daemon", version="2025-03-26")
         self.assertEqual(old["protocolVersion"], "2025-03-26")

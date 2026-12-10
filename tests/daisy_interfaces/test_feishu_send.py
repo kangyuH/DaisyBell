@@ -1,0 +1,316 @@
+"""Exercise Feishu message extensions through the MCP entry point with a synthetic CLI."""
+
+import base64
+import json
+import os
+import socket
+import sqlite3
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from daisy_agent.mcp import Client, MCPError
+from daisy_lark.outbound import LarkError, connect_public, download_media
+from daisy_v2.server import server
+
+
+class FeishuSendTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.db_path = self.root / "ledger.sqlite"
+        self.calls = self.root / "calls.jsonl"
+        self.config = self.root / "platform.json"
+        self.platform = self.root / "fake-feishu"
+        self.platform.write_text("""#!/usr/bin/env python3
+import base64, json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+stdin = sys.stdin.read()
+media = {}
+for flag in ("--image", "--file", "--audio", "--video", "--video-cover"):
+    if flag in args:
+        value = args[args.index(flag) + 1]
+        if not value.startswith(("img_", "file_")):
+            media[flag] = base64.b64encode(Path(value).read_bytes()).decode()
+with open(os.environ["FAKE_SEND_LOG"], "a") as log:
+    print(json.dumps({"args": args, "stdin": stdin, "media": media}), file=log)
+if args[:2] == ["api", "GET"]:
+    message_id = args[2].rsplit("/", 1)[-1]
+    if message_id == "om_unavailable":
+        raise SystemExit(1)
+    items = [{
+        "message_id": message_id,
+        "chat_id": "outside-room" if message_id == "om_outside" else "room",
+        "deleted": message_id == "om_deleted",
+    }] if message_id != "om_missing" else []
+    print(json.dumps({"ok": True, "data": {"items": items}}))
+else:
+    print(json.dumps({"ok": True, "data": {"message_id": "om_test_receipt"}}))
+""")
+        self.platform.chmod(0o700)
+        self.set_binding()
+        env = patch.dict(os.environ, {
+            "DAISY_LARK_CONFIG": str(self.config), "FAKE_SEND_LOG": str(self.calls),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        http = server({
+            "db": str(self.db_path),
+            "port": 0,
+            "projects": {
+                "sample": {
+                    "identity": "robot", "chat_id": "room",
+                    "seed_tasks": [{"id": "T-1", "title": "Sample task"}],
+                },
+                "outside": {"identity": "robot", "chat_id": "outside-room"},
+            },
+            "tokens": {
+                "developer": {"role": "developer", "actor": "engineer", "projects": ["sample"]},
+                "sender": {"role": "sender", "projects": ["sample"]},
+            },
+        })
+        thread = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(http.shutdown)
+        self.store = http.app.store
+        url = f"http://127.0.0.1:{http.server_port}/mcp"
+        self.developer = Client(url, "developer")
+        self.sender = Client(url, "sender")
+
+    def set_binding(self, **overrides):
+        binding = {
+            "as": "bot", "profile": "sample", "chats": ["room", "outside-room"], "send": True,
+            "read_reply": True, "media_url_hosts": ["cdn.example.test"],
+        }
+        self.config.write_text(json.dumps({
+            "executable": str(self.platform), "identities": {"robot": dict(binding, **overrides)},
+        }))
+
+    def send(self, **args):
+        return self.developer.call("send_message", project="sample", task_id="T-1", **args)
+
+    def records(self):
+        return [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+
+    def outbox_count(self):
+        with sqlite3.connect(self.db_path) as db:
+            return db.execute("SELECT COUNT(*) FROM lark_outbox").fetchone()[0]
+
+    def test_preview_then_send_native_post_with_attachments(self):
+        post = {
+            "zh_cn": {"title": "进度", "content": [[{"tag": "text", "text": "完成"}]]},
+            "en_us": {"title": "Progress", "content": [[{"tag": "text", "text": "Complete"}]]},
+        }
+        args = dict(key="post", msg_type="post", content=post, attachment_keys=["file_example"])
+        preview = self.send(**args, dry_run=True)
+        expected = dict(post, files=[{"key": "file_example"}])
+        self.assertEqual((preview["status"], preview["chat_id"], preview["msg_type"]), ("preview", "room", "post"))
+        self.assertEqual(preview["content"], expected)
+        self.assertEqual(preview["task_id"], "T-1")
+        self.assertEqual(self.outbox_count(), 0)
+        self.assertEqual(self.records(), [])
+
+        result = self.send(**args)
+        self.assertEqual((result["status"], result["task_id"]), ("sent", "T-1"))
+        self.assertEqual(preview["request_id"], result["request_id"])
+        self.assertEqual(self.send(**args), result)
+        with self.assertRaisesRegex(MCPError, "key was used for different content"):
+            self.send(**dict(args, attachment_keys=["file_different"]))
+        record, = self.records()
+        self.assertEqual(json.loads(record["stdin"]), expected)
+        self.assertIn("+messages-send", record["args"])
+        detail = self.developer.call("task_detail", project="sample", task_id="T-1")
+        self.assertEqual(detail["outbound_messages"][0]["message_id"], "om_test_receipt")
+
+    def test_native_card_and_name_cards(self):
+        cases = [
+            ("interactive", {"schema": "2.0", "body": {"elements": [
+                {"tag": "button", "text": {"tag": "plain_text", "content": "Open"},
+                 "behaviors": [{"type": "open_url", "default_url": "https://example.test/"}]},
+            ]}}),
+            ("share_chat", {"chat_id": "oc_example"}),
+            ("share_user", {"user_id": "ou_example"}),
+            ("image", {"image_key": "img_example"}),
+            ("file", {"file_key": "file_example"}),
+            ("audio", {"file_key": "file_example"}),
+            ("media", {"file_key": "file_video", "image_key": "img_cover"}),
+        ]
+        for kind, content in cases:
+            with self.subTest(kind=kind):
+                result = self.sender.call(
+                    "send_message", project="sample", key=kind, msg_type=kind, content=content,
+                )
+                self.assertEqual(result["status"], "sent")
+                self.assertNotIn("task_id", result)
+                record = self.records()[-1]
+                flags = record["args"]
+                self.assertEqual(flags[flags.index("--msg-type") + 1], kind)
+                self.assertEqual(json.loads(record["stdin"]), content)
+
+    def test_upload_inline_video_and_approved_cover_and_preview(self):
+        data = base64.b64encode(b"synthetic video").decode()
+        cover = base64.b64encode(b"synthetic cover").decode()
+        args = dict(
+            key="video", msg_type="media",
+            media={"filename": "sample.mp4", "data_base64": data},
+            video_cover={"url": "https://cdn.example.test/cover.png?signature=sample"},
+        )
+
+        def write_download(_url, path, _limit):
+            path.write_bytes(b"synthetic cover")
+
+        with patch("daisy_lark.outbound.download_media", side_effect=write_download) as download:
+            preview = self.send(**args, dry_run=True)
+            self.assertEqual(preview["content"], {
+                "file_key": "file_dryrun_upload", "image_key": "img_dryrun_upload",
+            })
+            self.assertEqual(preview["uploads"], [
+                {"source": "inline", "filename": "sample.mp4"},
+                {"source": "url", "filename": "cover.png"},
+            ])
+            self.assertEqual(self.outbox_count(), 0)
+            self.assertEqual(self.records(), [])
+            download.assert_not_called()
+            result = self.send(**args)
+            self.assertEqual(result["status"], "sent")
+            self.assertEqual(self.send(**args), result)
+            download.assert_called_once()
+            self.assertFalse(download.call_args.args[1].exists())
+        record, = self.records()
+        self.assertEqual(record["media"], {"--video": data, "--video-cover": cover})
+        self.assertNotIn(args["video_cover"]["url"], record["args"])
+
+    def test_concurrent_requests_upload_and_send_only_once(self):
+        args = dict(key="concurrent", msg_type="file", media={"url": "https://cdn.example.test/report.pdf"})
+        ready = threading.Barrier(2)
+
+        def write_download(_url, path, _limit):
+            ready.wait(timeout=5)
+            path.write_bytes(b"sample file")
+
+        with patch("daisy_lark.outbound.download_media", side_effect=write_download):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                requests = [pool.submit(self.send, **args) for _ in range(2)]
+                results = [request.result(timeout=10) for request in requests]
+        self.assertEqual({result["request_id"] for result in results}, {self.send(**args)["request_id"]})
+        self.assertIn("sent", {result["status"] for result in results})
+        self.assertEqual(self.outbox_count(), 1)
+        record, = self.records()
+        self.assertEqual(record["args"][:2], ["im", "+messages-send"])
+
+    def test_download_failure_preserves_key_for_retry(self):
+        args = dict(key="file", msg_type="file", media={"url": "https://cdn.example.test/report.pdf"})
+        with patch("daisy_lark.outbound.download_media", side_effect=LarkError(502, "Download failed")):
+            with self.assertRaisesRegex(MCPError, "Download failed"):
+                self.send(**args)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.outbox_count(), 0)
+        result = self.send(key="file", msg_type="file", media={"key": "file_example"})
+        self.assertEqual(result["status"], "sent")
+
+    def test_thread_replies_verify_platform_and_reuse_receipt(self):
+        args = dict(key="thread", text="Sample reply", reply_to="om_unrecorded", reply_in_thread=True)
+        preview = self.send(**args, dry_run=True)
+        self.assertTrue(preview["reply_in_thread"])
+        self.assertFalse(preview["reply_verified"])
+        self.assertEqual(self.records(), [])
+        result = self.send(**args)
+        self.assertEqual(self.send(**args), result)
+        with self.assertRaisesRegex(MCPError, "key was used for different content"):
+            self.send(**dict(args, reply_in_thread=False))
+        lookup, reply = self.records()
+        self.assertEqual(lookup["args"][:3], ["api", "GET", "/open-apis/im/v1/messages/om_unrecorded"])
+        self.assertEqual(lookup["args"][-4:], ["--as", "bot", "--profile", "sample"])
+        self.assertIn("--reply-in-thread", reply["args"])
+        self.assertEqual(reply["args"][reply["args"].index("--message-id") + 1], "om_unrecorded")
+
+        self.store.ingest({"project": "sample", "identity": "robot", "chat_id": "room",
+                           "message_id": "om_known", "text": "Sample"}, ["sample"])
+        self.send(**dict(args, key="known", reply_to="om_known"))
+        self.assertEqual([row["args"][:2] for row in self.records()], [
+            ["api", "GET"], ["im", "+messages-reply"], ["im", "+messages-reply"],
+        ])
+
+    def test_reply_lookup_refuses_wrong_chat_and_unverified_targets(self):
+        for identifier in ("om_outside", "om_deleted", "om_missing", "om_unavailable"):
+            with self.subTest(identifier=identifier), self.assertRaises(MCPError):
+                self.send(key=identifier, text="Sample", reply_to=identifier)
+        self.assertEqual(self.outbox_count(), 0)
+        records = self.records()
+        self.assertEqual(len(records), 4)
+        self.assertTrue(all(row["args"][:2] == ["api", "GET"] for row in records))
+        self.set_binding(read_reply=False)
+        with self.assertRaisesRegex(MCPError, "lookup is disabled"):
+            self.send(key="disabled", text="Sample", reply_to="om_unrecorded")
+        self.assertEqual(self.records(), records)
+
+    def test_invalid_inputs_are_rejected_before_transport(self):
+        cases = [
+            {},
+            {"text": "sample", "content": {"text": "duplicate"}, "msg_type": "text"},
+            {"msg_type": "image", "content": {"image_key": "file_wrong"}},
+            {"msg_type": "post", "content": {"title": "missing structure"}},
+            {"msg_type": "interactive", "content": {"type": "template", "data": {}}},
+            {"msg_type": "file", "media": {"filename": "report.pdf", "data_base64": "invalid!"}},
+            {"msg_type": "file", "media": {"filename": "../report.pdf", "data_base64": "QQ=="}},
+            {"msg_type": "file", "media": {"url": "https://other.example.test/report.pdf"}},
+            {"msg_type": "file", "media": {"url": "https://cdn.example.test:8443/report.pdf"}},
+            {"msg_type": "file", "media": {"url": "http://cdn.example.test/report.pdf"}},
+            {"msg_type": "media", "media": {"key": "file_missing_cover"}},
+            {"msg_type": "audio", "media": {"key": "file_example"}, "attachment_keys": ["file_attachment"]},
+            {"reply_in_thread": True, "text": "missing target"},
+            {"reply_to": "om_bad/id", "text": "invalid ID"},
+            {"text": "sample", "binding_chat_id": "outside-room"},
+        ]
+        for args in cases:
+            with self.subTest(args=args), self.assertRaises(MCPError):
+                self.send(key="invalid", **args)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.outbox_count(), 0)
+
+
+class MediaDownloadTests(unittest.TestCase):
+    def test_private_dns_results_are_rejected_before_connection(self):
+        address = (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.1", 443))
+        with patch("daisy_lark.outbound.socket.getaddrinfo", return_value=[address]), \
+             patch("daisy_lark.outbound.socket.create_connection") as connect:
+            with self.assertRaisesRegex(LarkError, "public network address"):
+                connect_public(("cdn.example.test", 443), 5, None)
+            connect.assert_not_called()
+
+    def test_download_rejects_redirects_oversize_and_truncated_files(self):
+        url = "https://cdn.example.test/report.pdf?signature=sample"
+        cases = [
+            (302, None, [], "return the file directly"),
+            (200, "5", [], "exceeds its upload size limit"),
+            (200, None, [b"abcde"], "exceeds its upload size limit"),
+            (200, "4", [b"ab", b""], "empty or incomplete"),
+            (200, "4", [b"ab", b"cd", b""], None),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.pdf"
+            for status, length, chunks, error in cases:
+                with self.subTest(status=status, length=length, chunks=chunks), \
+                     patch("daisy_lark.outbound.http.client.HTTPSConnection") as https:
+                    connection = https.return_value
+                    response = MagicMock()
+                    connection.getresponse.return_value.__enter__.return_value = response
+                    response.status = status
+                    response.getheader.return_value = length
+                    response.read1.side_effect = chunks
+                    if error:
+                        with self.assertRaisesRegex(LarkError, error):
+                            download_media(url, output, 4)
+                    else:
+                        download_media(url, output, 4)
+                        self.assertEqual(output.read_bytes(), b"abcd")
+                    connection.request.assert_called_once_with("GET", "/report.pdf?signature=sample")
+                    connection.close.assert_called_once()

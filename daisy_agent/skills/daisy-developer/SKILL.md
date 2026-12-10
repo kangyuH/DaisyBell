@@ -24,5 +24,9 @@ metadata:
 
 ## 发送飞书消息
 
-- 用户已授权发送时，用 `send_message` 提交 `project`、`task_id`、稳定的 `key` 和 `text`。用 `mention_open_ids` 传需要 @ 的飞书用户 open ID。需要 Markdown 渲染时传 `markdown: true`。引用回复时传 `reply_to`。如项目有多个群或发送身份，用 `binding_chat_id` 和 `binding_identity` 选定用户指定的目标。
+- 用 `send_message` 提交 `project`、`task_id` 和稳定的 `key`。如项目有多个群或发送身份，用 `binding_chat_id` 和 `binding_identity` 选定用户指定的目标。用户已授权对应的收件群、发送身份和内容后才实际发送。
+- 文本用 `text`。需要 Markdown 渲染或 @ 人时，传 `markdown: true` 或 `mention_open_ids`。卡片、名片、自定义富文本和已有资源 Key 的消息可传 `msg_type` 和原生 JSON 对象 `content`。可以给富文本加 `attachment_keys`。
+- 发送媒体也可以传 `msg_type` 和 `media`。媒体来源使用 `key`、绑定已允许的 HTTPS `url`，或 `filename` 加 `data_base64`。发视频时另传同样格式的 `video_cover`。
+- 引用回复用 `reply_to`。要发到目标话题线程，再传 `reply_in_thread: true`。对尚未入账的飞书消息，发送时需通过绑定机器人的群归属校验。
+- 用 `dry_run: true` 预览目标和消息内容。预览中，待上传媒体显示占位 Key，待核验回复目标显示 `reply_verified: false`。确认后用相同参数和 `key` 正式发送。
 - 发送成功后报告飞书 `message_id`，可在任务详情的 `outbound_messages` 核实关联。响应丢失时用相同的 `key` 和参数查询回执。若回执是 `unknown`，先核实飞书是否已送达，再决定后续操作。

@@ -7,18 +7,15 @@ import os
 import re
 import sqlite3
 import subprocess
-from contextlib import closing
+import tempfile
+from contextlib import closing, nullcontext
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 
 from daisy_v2.store import OUTBOX_SCHEMA
 
-
-class LarkError(ValueError):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
+from .outbound import LarkError, message_content, stage_uploads
 
 
 def settings(identity, chat_id=None, capability=None):
@@ -214,29 +211,63 @@ def history(*, identity, chat_id, topic_id, until_ms, page_token=None):
     }
 
 
-def outbound_content(text, markdown, mentions):
-    if not markdown and not mentions:
-        return ["--text", "-"], text
-    paragraphs = []
-    if mentions:
-        paragraphs.append([{"tag": "at", "user_id": user_id} for user_id in mentions])
-    paragraphs.append([{"tag": "md" if markdown else "text", "text": text}])
-    content = json.dumps({"zh_cn": {"content": paragraphs}}, ensure_ascii=False)
-    return ["--msg-type", "post", "--content", "-"], content
+def check_reply_target(executable, binding, identity_type, chat_id, message_id):
+    args = ["api", "GET", f"/open-apis/im/v1/messages/{message_id}", "--format", "json"]
+    try:
+        result = subprocess.run(
+            command(executable, binding, identity_type, args),
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=15, check=True,
+        )
+        payload = json.loads(result.stdout)
+        if payload.get("ok") is not True:
+            raise ValueError("lookup rejected")
+        rows = payload["data"]["items"]
+        if not isinstance(rows, list):
+            raise ValueError("unexpected response")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        raise LarkError(502, "Feishu reply target could not be verified") from exc
+    if not any(
+        isinstance(row, dict) and row.get("message_id") == message_id
+        and row.get("chat_id") == chat_id and not row.get("deleted")
+        for row in rows
+    ):
+        raise LarkError(404, "Reply target not found in the selected Feishu chat")
+
+
+def saved_receipt(db, project_id, key, fingerprint, receipt):
+    previous = db.execute(
+        "SELECT fingerprint,status,message_id FROM lark_outbox "
+        "WHERE project=? AND request_key=?",
+        (project_id, key),
+    ).fetchone()
+    if previous:
+        if previous[0] != fingerprint:
+            raise LarkError(409, "Outbound key was used for different content")
+        return dict(receipt, status=previous[1], message_id=previous[2])
+    return None
 
 
 def send(
-    db_path, *, project_id, identity, chat_id, actor, key, text, reply_to=None,
-    task_id=None, markdown=False, mention_open_ids=None,
+    db_path, *, project_id, identity, chat_id, actor, key, text=None, reply_to=None,
+    task_id=None, markdown=False, mention_open_ids=None, msg_type=None, content=None,
+    media=None, video_cover=None, attachment_keys=None, reply_in_thread=False,
+    dry_run=False, verify_reply=False,
 ):
     executable, binding, identity_type = settings(identity, chat_id, "send")
     if not all(
-        isinstance(x, str) and x.strip()
-        for x in (project_id, actor, key, text, chat_id)
+        isinstance(value, str) and value.strip()
+        for value in (project_id, actor, key, chat_id)
     ):
-        raise LarkError(422, "Project, actor, key, chat and text are required")
-    if type(markdown) is not bool:
-        raise LarkError(422, "markdown must be a boolean")
+        raise LarkError(422, "Project, actor, key and chat are required")
+    if any(type(flag) is not bool for flag in (markdown, reply_in_thread, dry_run)):
+        raise LarkError(422, "markdown, reply_in_thread and dry_run must be booleans")
+    if reply_in_thread and not reply_to:
+        raise LarkError(422, "reply_in_thread requires reply_to")
+    if verify_reply:
+        if not isinstance(reply_to, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,128}", reply_to):
+            raise LarkError(422, "Reply target must be a Feishu message ID")
+        if binding.get("read_reply") is not True:
+            raise LarkError(403, "Feishu reply lookup is disabled for this identity")
     open_ids = [] if mention_open_ids is None else mention_open_ids
     if not isinstance(open_ids, list) or not all(
         isinstance(user_id, str) and re.fullmatch(r"ou_[A-Za-z0-9_-]+", user_id)
@@ -244,34 +275,69 @@ def send(
     ):
         raise LarkError(422, "mention_open_ids must be an array of Feishu open IDs")
     mentions = list(dict.fromkeys(open_ids))
-    payload = [actor, identity, chat_id, reply_to, text]
-    # Preserve the fingerprint of plain sends recorded by older versions.
-    if task_id is not None or markdown or mentions:
-        payload.append([task_id, markdown, mentions])
-    fingerprint = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-    ).hexdigest()
+    outbound = message_content(
+        text=text, markdown=markdown, mentions=mentions, msg_type=msg_type, content=content,
+        media=media, video_cover=video_cover, attachment_keys=attachment_keys,
+        hosts=binding.get("media_url_hosts", []),
+    )
     request_id = hashlib.sha256(
         json.dumps([project_id, key], separators=(",", ":")).encode()
     ).hexdigest()[:40]
     receipt = {"request_id": request_id}
     if task_id is not None:
         receipt["task_id"] = task_id
-    with closing(sqlite3.connect(db_path, timeout=15)) as db:
+    if dry_run:
+        preview = dict(
+            receipt, status="preview", chat_id=chat_id, binding_identity=identity,
+            msg_type=outbound.msg_type, content=outbound.content,
+        )
+        if reply_to:
+            preview.update(reply_to=reply_to, reply_in_thread=reply_in_thread, reply_verified=not verify_reply)
+        if outbound.uploads:
+            preview["uploads"] = [
+                {"filename": Path(upload.path).name, "source": "url" if upload.url else "inline"}
+                for upload in outbound.uploads
+            ]
+        return preview
+
+    payload = [actor, identity, chat_id, reply_to, text]
+    # Preserve fingerprints from the original send API.
+    if task_id is not None or markdown or mentions:
+        payload.append([task_id, markdown, mentions])
+    extensions = [msg_type, content, media, video_cover, attachment_keys or None, reply_in_thread]
+    if any(extensions):
+        payload.append(extensions)
+    fingerprint = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    ).hexdigest()
+    args = (
+        ["im", "+messages-reply", "--message-id", reply_to]
+        if reply_to
+        else ["im", "+messages-send", "--chat-id", chat_id]
+    )
+    if reply_in_thread:
+        args.append("--reply-in-thread")
+    args += [*outbound.args, "--format", "json", "--idempotency-key", request_id]
+    temp = tempfile.TemporaryDirectory(prefix="daisy-send-") if outbound.uploads else nullcontext(None)
+    with closing(sqlite3.connect(db_path, timeout=15)) as db, temp as directory:
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(OUTBOX_SCHEMA)
+        if verify_reply or outbound.uploads:
+            previous = saved_receipt(db, project_id, key, fingerprint, receipt)
+            if previous is not None:
+                return previous
+            if verify_reply:
+                check_reply_target(executable, binding, identity_type, chat_id, reply_to)
+            if outbound.uploads:
+                stage_uploads(outbound.uploads, directory)
+                if "/" in executable:
+                    executable = os.path.abspath(executable)
+
+        # Preparation can make read-only requests. Reserve atomically before any upload or send.
         db.execute("BEGIN IMMEDIATE")
-        previous = db.execute(
-            "SELECT fingerprint,status,message_id FROM lark_outbox "
-            "WHERE project=? AND request_key=?",
-            (project_id, key),
-        ).fetchone()
-        if previous:
-            if previous[0] != fingerprint:
-                raise LarkError(409, "Outbound key was used for different content")
-            return dict(receipt, status=previous[1], message_id=previous[2])
-        # Reserve before crossing the network; a crash may leave an unknown result.
-        # A retried client must inspect it instead of issuing a second real send.
+        previous = saved_receipt(db, project_id, key, fingerprint, receipt)
+        if previous is not None:
+            return previous
         db.execute(
             "INSERT INTO lark_outbox(project,request_key,fingerprint,actor,identity,chat_id,"
             "reply_to,status) VALUES(?,?,?,?,?,?,?,'unknown')",
@@ -283,19 +349,14 @@ def send(
                 (project_id, key, task_id),
             )
         db.commit()
-        args = (
-            ["im", "+messages-reply", "--message-id", reply_to]
-            if reply_to
-            else ["im", "+messages-send", "--chat-id", chat_id]
-        )
-        content_args, content = outbound_content(text, markdown, mentions)
-        args += [*content_args, "--format", "json", "--idempotency-key", request_id]
         message_id = None
         status = "unknown"
         try:
             result = subprocess.run(
                 command(executable, binding, identity_type, args),
-                input=content,
+                input=outbound.stdin,
+                stdin=subprocess.DEVNULL if outbound.stdin is None else None,
+                cwd=directory,
                 capture_output=True,
                 encoding="utf-8",
                 timeout=45,

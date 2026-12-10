@@ -95,9 +95,18 @@ The authenticated project snapshot and `GET /api/projects/{project}/display-name
 
 ### Send or reply from a task
 
-The developer MCP tool `send_message` requires `project`, `task_id`, `key` and `text`. Add `mention_open_ids` to mention specific people by their Feishu open IDs. Set `markdown: true` to render the text as a Feishu Markdown post. Set `reply_to` to a known message ID to send a quoted reply. Select a unique configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings.
+The developer MCP tool `send_message` requires `project`, `task_id` and `key`. Select a configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings. The `sender` role uses the same tool with an optional `task_id`.
 
-Daisy lists successful sends in `task_detail.outbound_messages`. An incoming direct reply to a task-linked send carries `reply_to_task_id` in the dispatcher message context. Use the same `key` and arguments to read the original receipt after a timeout. Verify delivery before retrying an `unknown` result with a new key. The existing `sender` role can also send at project level with an optional `task_id`.
+- Use `text` with optional `markdown: true` and `mention_open_ids` for a text or Markdown message.
+- Use `msg_type` and a `content` JSON object for a native Feishu message. Types include `post` for localized rich text, `interactive` for cards, `share_chat` and `share_user` for name cards, and `image`, `file`, `audio` or `media` with Feishu resource keys. A card action that submits data to a server requires a configured Feishu callback handler.
+- Use `msg_type` and `media` for a file, image, voice message, or video. A media source accepts `key`, `url`, or `data_base64` with `filename`. For video (`msg_type: "media"`), supply a `video_cover` image source in the same format. Use an Opus file for voice uploads. Inline files must fit within the 8 MiB MCP JSON request, including Base64 encoding. The caller reads and encodes files from its own machine. Pre-upload large local files and send their Feishu keys.
+- Add `attachment_keys` to a text, Markdown or native `post` to add Feishu file keys to its attachment area. Native posts can also specify attachments in `content.files`.
+- Set `reply_to` to the target message ID. Set `reply_in_thread: true` to explicitly request a thread reply. Enable `read_reply: true` on a binding to allow replies to Feishu messages outside the Daisy ledger. Daisy checks the target's chat with the same identity before sending.
+- Set `dry_run: true` to receive a preview with the bound chat, message content, and reply settings. Media pending upload use placeholder keys. An unrecorded reply target has `reply_verified: false` in the preview and is checked on actual send. The preview only reads Daisy data. Sending reserves the request key and writes the receipt.
+
+Set `media_url_hosts` on each authorized identity in the private `DAISY_LARK_CONFIG` to allow direct HTTPS media URLs from those exact public hostnames. URLs must return the file directly. The bot needs Feishu resource upload access for inline and URL media. For `read_reply`, enable the bot's message-read permission and allow the fixed `lark-cli api GET /open-apis/im/v1/messages/<message_id>` route if the deployment wraps the CLI.
+
+Daisy lists successful sends in `task_detail.outbound_messages`. An incoming direct reply to a task-linked send carries `reply_to_task_id` in the dispatcher message context. Use the same `key` and arguments to read the original receipt after a timeout. Verify delivery before retrying an `unknown` result with a new key.
 
 ## Run the core in a container
 
