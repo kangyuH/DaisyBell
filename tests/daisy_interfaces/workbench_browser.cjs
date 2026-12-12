@@ -20,18 +20,14 @@ function config() {
   return { origin: endpoint.origin, project: process.env.DAISY_UI_PROJECT, token };
 }
 
-const panes = ["tree", "chat", "record"];
-const headings = ["任务树", "原始消息", "消息与处理"];
+const panes = ["tree", "chat"];
+const headings = ["任务树", "消息列表"];
 let stage = "configuration";
 
 async function desktopLayout(page) {
   const boxes = await Promise.all(panes.map((pane) => page.locator("#" + pane + "-pane").boundingBox()));
   assert.ok(boxes.every((box) => box && box.width > 160 && box.height > 300), "pane dimensions");
-  const totalWidth = boxes.reduce((sum, box) => sum + box.width, 0);
-  for (let i = 0; i < panes.length; i++) {
-    const nominal = [0.27, 0.36, 0.37][i];
-    assert.ok(Math.abs(boxes[i].width / totalWidth - nominal) < 0.045, "pane proportion");
-  }
+  assert.equal(await page.locator(".layout > .pane").count(), panes.length, "two workbench panes");
   for (let i = 0; i < boxes.length - 1; i++) {
     assert.ok(Math.abs(boxes[i].y - boxes[i + 1].y) <= 2, "aligned desktop panes");
     assert.ok(boxes[i].x + boxes[i].width <= boxes[i + 1].x + 1, "separate desktop columns");
@@ -49,18 +45,10 @@ async function checkedMessage(page) {
   });
 }
 
-async function sameSelection(page) {
-  await page.waitForFunction(() => {
-    const id = document.querySelector('#messages [data-message][aria-current="true"]')?.dataset.message;
-    return Boolean(id && document.querySelector("#detail")?.dataset.message === id);
-  });
-  return checkedMessage(page);
-}
-
 async function mobileLayout(page) {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-pane').waitFor({state:"visible"});
-  for (const active of ["chat", "tree", "record", "chat"]) {
+  for (const active of ["chat", "tree", "chat"]) {
     const tab = page.locator('button[data-pane="' + active + '"]');
     await tab.click();
     for (const pane of panes) {
@@ -103,7 +91,7 @@ async function main() {
     assert.ok(response.ok(), "snapshot permissions");
     const snap = await response.json();
     assert.ok(snap.messages.length >= 2 && snap.sources.length && snap.batches.length, "fixture lacks a completed sourced batch");
-    stage = "desktop three columns";
+    stage = "desktop two columns";
     const widths = await desktopLayout(page);
 
     stage = "message and batch navigation";
@@ -114,10 +102,10 @@ async function main() {
     assert.equal(await checkedMessage(page), null, "initial state has no selected message");
     await page.locator("#end").click();
     assert.equal(await page.locator("#next").isDisabled(), true, "last boundary");
-    const old = await sameSelection(page);
+    const old = await checkedMessage(page);
     const step = Number(await page.locator("#scrub").inputValue()) > 1 ? "#prev" : "#next";
     await page.locator(step).click();
-    const moved = await sameSelection(page);
+    const moved = await checkedMessage(page);
     assert.notEqual(moved, old, "move to another original message");
     const pre = snap.members.find(member => {
       const own = snap.batches.find(b => b.id === member.batch_id);
@@ -129,62 +117,81 @@ async function main() {
       slider.value = String(v);
       slider.dispatchEvent(new Event("input", {bubbles:true}));
     }, position);
-    assert.equal(await sameSelection(page), pre.message_id);
-    await page.locator("#record-pane").getByRole("heading", {name:"截至本步尚待判断"}).waitFor();
-    await page.locator("#record-pane").getByRole("button", {name:"查看后续处置批"}).click();
+    assert.equal(await checkedMessage(page), pre.message_id);
+    const message = page.locator("#message-dialog");
+    const selectedBubble = page.locator('#messages [aria-current="true"]');
+    assert.equal(await message.isVisible(), false, "replay navigation keeps the workspace in view");
+    await selectedBubble.click();
+    assert.deepEqual(await message.getByRole("tab").allTextContents(), ["关联任务", "批次消息", "运行情况"]);
+    const taskPanel = message.locator("#message-task");
+    await taskPanel.getByRole("heading", {name:"截至本步尚待判断"}).waitFor();
+    await taskPanel.getByRole("button", {name:"查看后续处置批"}).click();
     assert.equal(await page.locator("#mode-batch").getAttribute("aria-pressed"), "true");
-    let anchor = await sameSelection(page);
-    const bid = await page.locator("#detail").getAttribute("data-batch");
-    const batch = snap.batches.find(b => b.id === bid);
-    const trigger = snap.messages.find(m => m.id === batch?.anchor);
-    assert.ok(trigger && snap.members.some(m => m.batch_id === bid && m.message_id === anchor), "batch owns the selected message");
+    const batch = snap.batches.find(b => b.id === pre.batch_id);
+    const trigger = snap.messages.find(m => m.id === batch.anchor);
+    assert.equal(await checkedMessage(page), pre.message_id, "jump to batch keeps member selected");
     assert.ok((await page.locator("#position").textContent()).endsWith("#" + trigger.seq), "batch timeline is at its trigger");
 
-    stage = "message to task";
-    const sourced = new Set(snap.sources.map(edge => edge.message_id));
-    for (const direction of ["#next", "#prev"]) {
-      for (let i = 0; !sourced.has(anchor) && i < snap.batches.length; i++) {
-        if (!(await page.locator(direction).isEnabled())) break;
-        await page.locator(direction).click();
-        anchor = await sameSelection(page);
-      }
+    stage = "batch members and run";
+    await message.getByRole("tab", { name: "批次消息" }).click();
+    const members = snap.members.filter(m => m.batch_id === batch.id).sort((a, b) => a.position - b.position);
+    const entries = message.locator("#batch-messages [data-message]");
+    const memberIds = await entries.evaluateAll(elements => elements.map(e => e.dataset.message));
+    assert.deepEqual(memberIds, members.map(m => m.message_id), "complete batch membership in processing order");
+    for (const [index, member] of members.entries()) {
+      const original = snap.messages.find(m => m.id === member.message_id);
+      if (original?.text)
+        assert.ok((await entries.nth(index).textContent()).includes(original.text), "full message body");
     }
-    const sourceEvents = new Set(snap.sources.filter(x => x.message_id === anchor).map(x => x.event_id));
-    const matchingTasks = new Set(snap.events.filter(e => sourceEvents.has(e.id)).map(e => e.task_id));
-    assert.ok(matchingTasks.size, "selected batch requires a sourced trigger");
-    const tasks = page.locator("#tree .tree-row.affected[data-task]");
-    await tasks.first().waitFor();
-    const taskId = await tasks.first().getAttribute("data-task");
-    assert.ok(matchingTasks.has(taskId), "highlight corresponds to source and task in ledger");
+    await message.getByRole("tab", { name: "运行情况" }).click();
+    const runs = message.locator("#batch-runs");
+    await runs.getByRole("combobox", { name: "选择处理记录" }).waitFor();
+    await runs.getByRole("heading", { name: "Daemon 运行尝试" }).waitFor();
     if (snap.permissions?.includes("reruns")) {
-      const open = page.locator("#record-pane").getByRole("button", {name:"要求重新判断",exact:true});
-      await open.click();
+      await runs.getByRole("button", {name:"要求重新判断",exact:true}).click();
       assert.ok(await page.locator("#action-form").isVisible(), "review action dialog");
       await page.locator("#cancel").click();
       assert.ok(!(await page.locator("#action-form").isVisible()), "review dialog cancellation");
     }
+
+    stage = "message to task";
+    await message.getByRole("tab", { name: "关联任务" }).click();
+    const sourceEvents = new Set(snap.sources.filter(x => x.message_id === pre.message_id).map(x => x.event_id));
+    const matchingTasks = new Set(snap.events.filter(e => sourceEvents.has(e.id)).map(e => e.task_id));
+    const tasks = page.locator("#tree .tree-row.affected[data-task]");
+    const taskId = await tasks.first().getAttribute("data-task");
+    assert.ok(matchingTasks.has(taskId), "highlight corresponds to source and task in ledger");
+    await page.keyboard.press("Escape");
     await tasks.first().locator(".tree-title").click();
     const dialog = page.locator("#task-dialog");
-    assert.equal(await dialog.isVisible(), false, "tree selection keeps the three panes in view");
-    const openTask = page.locator("#node-detail").getByRole("button", {name:"查看任务详情",exact:true});
-    await openTask.click();
     await dialog.waitFor();
-    assert.equal(await dialog.getAttribute("data-task"), taskId, "selected task detail");
+    assert.equal(await dialog.getAttribute("data-task"), taskId, "tree opens selected task");
+    assert.deepEqual(await dialog.getByRole("tab").allTextContents(), ["完整事件线", "会话列表"]);
+    assert.ok(await dialog.locator("#task-content").isVisible());
+    await dialog.getByRole("tab", { name: "会话列表" }).click();
+    assert.ok(await dialog.locator("#task-sessions").isVisible());
     await page.keyboard.press("Escape");
-    assert.equal(await dialog.isVisible(), false);
-    assert.equal(await sameSelection(page), anchor, "closing task preserves the message cursor");
-    await openTask.click();
+    assert.equal(await checkedMessage(page), pre.message_id, "closing task preserves the message cursor");
+    await tasks.first().locator(".tree-title").click();
 
     stage = "task source to message";
-    const source = dialog.locator("button[data-message]").first();
+    const source = dialog.locator("#task-content button[data-message]").first();
     const target = await source.getAttribute("data-message");
     await source.click();
-    assert.equal(await dialog.isVisible(), false, "jump back from task");
-    assert.equal(await sameSelection(page), target, "source jump selects the same original record");
-    assert.equal(await page.locator("#mode-batch").getAttribute("aria-pressed"), "true", "source jump preserves its processing batch");
+    await message.waitFor();
+    assert.equal(await dialog.isVisible(), false, "source jump opens the message");
+    assert.equal(await checkedMessage(page), target, "source jump selects the same original record");
+    if (snap.members.some(member => member.message_id === target))
+      assert.equal(await page.locator("#mode-batch").getAttribute("aria-pressed"), "true", "source jump selects its processing batch");
+    await page.keyboard.press("Escape");
 
     stage = "mobile navigation";
     await mobileLayout(page);
+    await selectedBubble.click();
+    await message.getByRole("tab", { name: "运行情况" }).click();
+    const mobileBounds = await message.boundingBox();
+    assert.ok(mobileBounds && mobileBounds.x >= 0 && mobileBounds.x + mobileBounds.width <= 391, "dialog fits the mobile viewport");
+    await message.locator("#close-message").click();
     await page.setViewportSize({width:1440,height:900});
     await desktopLayout(page);
     assert.deepEqual(faults, [], "browser errors");

@@ -14,7 +14,8 @@ const state = {
   collapsed: new Set(),
   topicMemory: new Map(),
   displayNames: new Map(),
-  manualCopyTask: null,
+  dialogTask: null,
+  dialogTime: null,
   run: null,
   time: null,
   beforeRun: null,
@@ -143,7 +144,7 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
   if (!dispatcher && data.permissions?.includes("read")) dispatcher = await api(url("/dispatcher"));
   if (stamp !== state.clock) return;
   const oldSteps = steps();
-  const atLatestEnd = followLatest && $("tree-time").value === "latest" &&
+  const atLatestEnd = followLatest && !document.querySelector("dialog[open]") && $("tree-time").value === "latest" &&
     (!oldSteps.length || (!state.initial && state.cursor === oldSteps.at(-1)));
   state.data = data;
   if (Array.isArray(data.display_names)) state.displayNames = displayNameMap(data.display_names);
@@ -371,7 +372,7 @@ function navigate(id, mode = state.mode, batchId = null, focusMember = false) {
   const batch = batchId ? byId("batches", batchId) : own;
   const nextMode = mode === "batch" && batch ? "batch" : "message";
   const cursor = nextMode === "batch" ? batch.anchor : id;
-  if (state.cursor !== cursor || state.focus !== id) state.run = null;
+  if (batch?.id !== index.membership.get(state.focus)?.id) state.run = null;
   state.wholeBatch = nextMode === "batch" && !focusMember && id === cursor;
   state.mode = nextMode;
   state.initial = false;
@@ -469,8 +470,7 @@ function runsFor(b) {
         .sort((a, b) => a.created - b.created)
     : [];
 }
-function activeFor(b) {
-  const runs = runsFor(b);
+function activeFor(b, runs = runsFor(b)) {
   return runs.find((r) => r.id === state.run) || runs[0];
 }
 function relevant(b) {
@@ -637,19 +637,23 @@ function renderTree(reveal) {
     const item = button(
       t.title,
       () => {
+        const previous = tree.querySelector(".tree-row.chosen");
+        previous?.classList.remove("chosen");
+        previous?.querySelector(".tree-title").setAttribute("aria-pressed", "false");
         state.task = t.id;
-        state.manualCopyTask = null;
-        renderTree(false);
-        void copyTaskCommand(t.id);
+        row.classList.add("chosen");
+        item.setAttribute("aria-pressed", "true");
+        openTask(t.id);
       },
       "tree-title",
     );
     item.append(el("code", t.id, "tree-task-id"));
     item.setAttribute("aria-label", t.title);
     item.setAttribute("aria-pressed", String(state.task === t.id));
-    item.title = "复制拉取命令 · " + t.id;
+    item.title = "打开任务详情 · " + t.id;
+    item.setAttribute("aria-haspopup", "dialog");
     if (hints.length) row.title = hints.join("。");
-    item.setAttribute("aria-description", ["编号 " + t.id, "选择并复制拉取命令", ...hints].join("。"));
+    item.setAttribute("aria-description", ["编号 " + t.id, "查看任务详情", ...hints].join("。"));
     row.append(item);
     if (ownHeat === "current") row.append(el("small", currentLabel, "heat-label"));
     if (impacts.has(t.id))
@@ -662,46 +666,6 @@ function renderTree(reveal) {
     tree.append(
       el("p", query ? "没有匹配的任务" : "此时尚无任务记录", "empty"),
     );
-  const box = $("node-detail"),
-    selected = nodes.get(state.task);
-  box.replaceChildren();
-  box.hidden = !selected;
-  if (!selected) return;
-  box.append(
-    el("h3", selected.title),
-    el("p", selected.id + " · 版本 " + selected.version, "meta"),
-  );
-  if (state.manualCopyTask === selected.id) {
-    const input = el("input");
-    input.id = "manual-task-command";
-    input.readOnly = true;
-    input.setAttribute("aria-label", "手动复制拉取命令");
-    input.value = taskCommand(selected.id);
-    box.append(input);
-  }
-  const changes = all("events").filter(
-    (e) =>
-      e.task_id === selected.id &&
-      eventVisible(e, state.time),
-  );
-  const history = el("details");
-  history.open = true;
-  history.append(el("summary", "事件时间线 · " + changes.length));
-  for (const event of [...changes].reverse()) {
-    const card = el("div", null, "history");
-    card.append(
-      el("small", kindName(event.kind) + " · " + date(event.created)),
-      el("p", event.body),
-    );
-    for (const s of all("sources").filter((s) => s.event_id === event.id))
-      card.append(linkMessage(s.message_id));
-    appendEvidence(card, event);
-    history.append(card);
-  }
-  box.append(history);
-  box.append(
-    button("查看任务详情", () => openTask(selected.id, state.time), "link"),
-  );
 }
 function taskCommand(id) {
   return "daisy拉取任务 Task " + id;
@@ -709,21 +673,24 @@ function taskCommand(id) {
 
 async function copyTaskCommand(id) {
   const epoch = state.projectEpoch;
+  const stillOpen = () => $("task-dialog").open && state.dialogTask === id && state.projectEpoch === epoch;
+  const status = $("task-copy-status");
   try {
     await navigator.clipboard.writeText(taskCommand(id));
-    if (epoch === state.projectEpoch && state.task === id) notice("已复制拉取命令");
+    if (stillOpen()) status.textContent = "已复制提示词";
   } catch {
-    if (epoch !== state.projectEpoch || state.task !== id) return;
-    state.manualCopyTask = id;
-    renderTree(false);
-    const input = $("manual-task-command");
-    if (input) {
-      input.focus();
-      input.select();
-      notice("请选择复制，或按 Ctrl+C / ⌘C 复制拉取命令。");
-    }
+    if (!stillOpen()) return;
+    const input = el("input");
+    input.id = "manual-task-command";
+    input.readOnly = true;
+    input.value = taskCommand(id);
+    input.setAttribute("aria-label", "手动复制拉取命令");
+    status.replaceChildren("请手动复制提示词（Ctrl+C / ⌘C）", input);
+    input.focus();
+    input.select();
   }
 }
+$("copy-task").onclick = () => copyTaskCommand(state.dialogTask);
 
 function kindName(k) {
   return (
@@ -741,61 +708,97 @@ function receiptScope(receipt) {
   return receipt?.created == null ? null : { time: receipt.created };
 }
 function openTask(id, at = null) {
+  const task = scopeTasks(at).find((row) => row.id === id);
+  if (!task) return;
+  const dialog = $("task-dialog");
   state.dialogTask = id;
   state.dialogTime = at;
-  const task = scopeTasks(at).find((x) => x.id === id);
+  dialog.dataset.task = id;
+  $("task-copy-status").replaceChildren();
+  renderTaskDialog(task);
+  if (!dialog.open) dialog.showModal();
+  selectDetailTab(dialog, "task-content", true);
+  $("task-content").scrollTop = 0;
+  $("task-sessions").scrollTop = 0;
+}
+
+function renderTaskDialog(task = scopeTasks(state.dialogTime).find((row) => row.id === state.dialogTask)) {
   if (!task) return;
-  const box = $("task-content");
-  box.replaceChildren();
-  if (at != null)
-    box.append(button("查看最新任务详情", () => openTask(id, null), "link"));
-  taskDetail(box, task, at);
-  $("task-dialog").dataset.task = id;
-  if (!$("task-dialog").open) $("task-dialog").showModal();
+  $("task-heading").textContent = label(task);
+  const timeline = $("task-content");
+  timeline.replaceChildren();
+  if (state.dialogTime != null)
+    timeline.append(button("查看最新任务详情", () => openTask(task.id), "link"));
+  taskDetail(timeline, task, state.dialogTime);
+  const sessions = $("task-sessions");
+  sessions.replaceChildren();
+  for (const source of task.agent_sources || []) {
+    const card = el("div", null, "history");
+    card.append(el("strong", source.source_agent), el("p", source.session_id, "original"));
+    const details = [source.actor, source.created != null ? "关联于 " + date(source.created) : null];
+    card.append(el("small", details.filter(Boolean).join(" · "), "meta"));
+    sessions.append(card);
+  }
+  if (!sessions.childElementCount) sessions.append(el("p", "暂无关联会话", "empty"));
 }
+
 function linkTask(id, at = null) {
-  const atTask = scopeTasks(at).find((t) => t.id === id);
-  return button(
-    atTask ? label(atTask) : id,
-    () => {
-      if ($("task-dialog").open) {
-        openTask(id, at);
-        return;
-      }
-      let tree = scopeTasks(state.time);
-      if (!tree.some((t) => t.id === id)) {
-        $("tree-time").value = "latest";
-        state.time = null;
-        state.beforeRun = null;
-        tree = scopeTasks(null);
-      }
-      state.task = id;
-      const parents = new Map(tree.map((t) => [t.id, t.parent_id]));
-      for (let parent = parents.get(id); parent; parent = parents.get(parent))
-        state.collapsed.delete(parent);
-      renderTree(false);
-      setPane("tree");
-      const row = [...$("tree").querySelectorAll("[data-task]")].find(
-        (node) => node.dataset.task === id,
-      );
-      if (row) row.scrollIntoView({ block: "nearest" });
-    },
-    "link",
-  );
+  const task = scopeTasks(at).find((row) => row.id === id);
+  const node = button(task ? label(task) : id, () => openTask(id, at), "link");
+  node.setAttribute("aria-haspopup", "dialog");
+  return node;
 }
-function linkMessage(id) {
+
+function selectDetailTab(dialog, panelId, focus = false) {
+  for (const tab of dialog.querySelectorAll('[role="tab"]')) {
+    const panel = $(tab.getAttribute("aria-controls"));
+    const selected = panel.id === panelId;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+    if (selected && focus) tab.focus();
+  }
+}
+
+for (const dialog of document.querySelectorAll(".detail-dialog")) {
+  const tabs = [...dialog.querySelectorAll('[role="tab"]')];
+  for (const [i, tab] of tabs.entries()) {
+    tab.onclick = () => selectDetailTab(dialog, tab.getAttribute("aria-controls"));
+    tab.onkeydown = (event) => {
+      const next = {
+        ArrowLeft: (i + tabs.length - 1) % tabs.length,
+        ArrowRight: (i + 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1,
+      }[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      selectDetailTab(dialog, tabs[next].getAttribute("aria-controls"), true);
+    };
+  }
+}
+
+function openMessage(id, mode = "batch", panelId = "message-task") {
+  if (!sourceMessage(id)) return;
+  if ($("task-dialog").open) $("task-dialog").close();
+  const dialog = $("message-dialog");
+  setPane("chat");
+  navigate(id, mode, null, true);
+  if (!dialog.open) {
+    renderMessageDialog();
+    $("messages").querySelector('[aria-current="true"]')?.focus({ preventScroll: true });
+    dialog.showModal();
+  }
+  selectDetailTab(dialog, panelId, true);
+  $(panelId).scrollTop = 0;
+}
+
+function linkMessage(id, fullText = false) {
   const msg = sourceMessage(id);
-  const node = button(
-    msg ? (msg.text || id).slice(0, 110) : id,
-    () => {
-      if ($("task-dialog").open) $("task-dialog").close();
-      const owner = index.membership.get(id);
-      navigate(id, owner ? "batch" : "message", owner?.id, true);
-      setPane("chat");
-    },
-    "link",
-  );
+  const text = msg?.text || id;
+  const node = button(fullText ? text : text.slice(0, 110), () => openMessage(id), "link");
   node.dataset.message = id;
+  node.setAttribute("aria-haspopup", "dialog");
   return node;
 }
 function renderMessages(reveal) {
@@ -817,14 +820,12 @@ function renderMessages(reveal) {
     const on = m.id === state.focus;
     const node = button(
       "",
-      () => {
-        navigate(m.id, state.mode, null, true);
-        setPane("record");
-      },
+      () => openMessage(m.id, state.mode),
       "bubble" + (on ? " current" : ""),
     );
     node.dataset.message = m.id;
     node.setAttribute("aria-current", String(on));
+    node.setAttribute("aria-haspopup", "dialog");
     const head = el("div", null, "bubble-head");
     head.append(
       personLabel("b", m, m.sender),
@@ -864,9 +865,7 @@ function render(reveal = false) {
     reveal = true;
   }
   const options = steps(),
-    i = state.initial ? 0 : options.indexOf(state.cursor) + 1,
-    msg = sourceMessage(state.focus);
-  const own = msg && index.membership.get(msg.id);
+    i = state.initial ? 0 : options.indexOf(state.cursor) + 1;
   state.time = historyCutoff();
   $("mode-batch").setAttribute("aria-pressed", String(state.mode === "batch"));
   $("mode-message").setAttribute(
@@ -891,25 +890,56 @@ function render(reveal = false) {
   $("position").textContent = state.initial
     ? "初始树"
     : "消息 #" + sourceMessage(state.cursor)?.seq;
-  $("record-count").textContent = msg ? "当前原文 #" + msg.seq : "回放初态";
+  const focused = document.activeElement;
+  const focusedDialog = focused?.closest(".detail-dialog");
   renderTree(reveal);
   renderMessages(reveal);
-  const detail = $("detail");
-  detail.replaceChildren();
-  detail.dataset.message = msg?.id || "";
-  detail.dataset.batch = own?.id || "";
-  if (!msg) {
-    detail.append(el("p", "选择一步回放以查看原文与处置。", "empty"));
-  } else {
-    inspectMessage(detail, msg, own);
-    if (relevant(own)) batchDetail(detail, own);
-    notes(detail, "message", msg.id);
-  }
-  if (reveal) detail.scrollTop = 0;
-  if ($("task-dialog").open && state.dialogTask)
-    openTask(state.dialogTask, state.dialogTime);
+  if ($("message-dialog").open) renderMessageDialog();
+  if ($("task-dialog").open) renderTaskDialog();
+  if (focusedDialog?.open && !focused.isConnected)
+    focusedDialog.querySelector('[role="tab"][aria-selected="true"]').focus();
 }
-function inspectMessage(parent, msg, batch) {
+
+function renderMessageDialog() {
+  const msg = sourceMessage(state.focus);
+  if (!msg) {
+    $("message-dialog").close();
+    return;
+  }
+  const batch = index.membership.get(msg.id);
+  const task = $("message-task"), members = $("batch-messages"), runs = $("batch-runs");
+  $("message-dialog").dataset.message = msg.id;
+  $("message-dialog").dataset.batch = batch?.id || "";
+  $("message-heading").textContent = "消息 #" + msg.seq;
+  for (const panel of [task, members, runs]) panel.replaceChildren();
+  const runsForBatch = runsFor(batch);
+  const active = activeFor(batch, runsForBatch);
+  const receipt = all("receipts").find((row) => row.run_id === active?.id);
+  if (runsForBatch.length > 1) {
+    const runLabel = "所选运行 · " + (active.reason === "rerun" ? "人工重跑" : "首次处理") + " · " + date(active.created);
+    task.append(el("p", runLabel, "meta"));
+    members.append(el("p", runLabel, "meta"));
+  }
+  inspectMessage(task, msg, batch, receipt);
+  task.append(originalMessage(msg));
+  notes(task, "message", msg.id);
+  if (batch) {
+    if (!relevant(batch)) {
+      for (const panel of [members, runs]) {
+        const later = el("div", null, "note");
+        later.append(el("p", "此批次在回放时点之后触发，以下为账本中的批次记录。"),
+          button("跳到批次触发时点", () => navigate(msg.id, "batch", batch.id, true), "link"));
+        panel.append(later);
+      }
+    }
+    batchMessages(members, batch, receipt);
+    batchDetail(runs, batch, runsForBatch, active, receipt);
+  } else {
+    members.append(el("p", "这条消息尚未归入批次", "empty"));
+    runs.append(el("p", "这条消息暂无批次运行记录", "empty"));
+  }
+}
+function originalMessage(msg) {
   const fold = el("details");
   fold.append(
     el("summary", "原文与消息标识"),
@@ -927,9 +957,24 @@ function inspectMessage(parent, msg, batch) {
     });
     fold.append(mentions);
   }
-  parent.append(fold);
+  return fold;
+}
+
+function inspectMessage(parent, msg, batch, receipt) {
+  if (msg.reply_to_task_id) {
+    const reply = section(parent, "回复关联的任务");
+    reply.append(linkTask(msg.reply_to_task_id));
+  }
+  for (const edge of all("sources").filter((s) => s.message_id === msg.id)) {
+    const event = index.events.get(edge.event_id);
+    if (!event || event.run_id || !eventVisible(event, state.time)) continue;
+    const item = el("div", null, "history");
+    item.append(el("small", "事件来源 · " + date(event.created)),
+      linkTask(event.task_id, { time: event.created }), el("p", event.body));
+    parent.append(item);
+  }
   if (!batch) {
-    parent.append(el("h3", "本步没有终态处置"));
+    parent.append(el("p", "这条消息尚未归入批次", "muted"));
     return;
   }
   if (!relevant(batch)) {
@@ -943,12 +988,8 @@ function inspectMessage(parent, msg, batch) {
     );
     return;
   }
-  const active = activeFor(batch),
-    receipt = all("receipts").find((r) => r.run_id === active?.id);
-  const disposition = receipt?.dispositions.find(
-    (d) => d.message_id === msg.id,
-  );
-  const actions = focusedActions(batch);
+  const disposition = receipt?.dispositions?.find((d) => d.message_id === msg.id);
+  const actions = (receipt?.actions || []).filter((action) => disposition?.actions?.includes(action.ref));
   parent.append(
     el(
       "h3",
@@ -1004,14 +1045,9 @@ function appendEvidence(card, event) {
 }
 function taskDetail(parent, row, asOf = null) {
   parent.append(
-    el("h2", label(row)),
-    el(
-      "p",
-      row.id + " · 版本 " + row.version + " · " + (row.status || "—"),
-      "meta",
-    ),
+    el("p", row.id + " · 版本 " + row.version + " · " + (row.status || "—"), "meta"),
+    el("p", asOf === null ? "最新账本" : "历史时点 " + date(asOf.time), "pill"),
   );
-  if (asOf !== null) parent.append(el("p", "历史时点 " + date(asOf.time), "pill"));
   if (row.parent_id) {
     const p = el("p", "父任务 ");
     p.append(linkTask(row.parent_id, asOf));
@@ -1019,14 +1055,6 @@ function taskDetail(parent, row, asOf = null) {
   }
   if (row.goal) section(parent, "任务目标").append(el("p", row.goal));
   if (row.acceptance) section(parent, "验收条件").append(el("p", row.acceptance));
-  if (row.agent_sources?.length) {
-    const sources = section(parent, "办理来源");
-    for (const source of row.agent_sources) {
-      const entry = el("p", source.source_agent + " · ");
-      entry.append(el("code", source.session_id));
-      sources.append(entry);
-    }
-  }
   const events = section(parent, "事件与原话");
   const relevant = all("events").filter(
     (e) => e.task_id === row.id && eventVisible(e, asOf),
@@ -1179,7 +1207,38 @@ function attemptDetails(parent, runId) {
     box.append(card);
   }
 }
-function batchDetail(parent, row) {
+function batchMessages(parent, batch, receipt) {
+  const members = all("members").filter((m) => m.batch_id === batch.id)
+    .sort((a, b) => a.position - b.position);
+  parent.append(el("p", batch.id + " · " + members.length + " 条消息", "meta"));
+  const dispositions = new Map(receipt?.dispositions?.map((d) => [d.message_id, d]));
+  const actions = new Map(receipt?.actions?.map((a) => [a.ref, a]));
+  for (const member of members) {
+    const msg = sourceMessage(member.message_id);
+    const item = el("div", null, "msg batch-message");
+    if (msg) {
+      const head = el("div", null, "bubble-head");
+      head.append(personLabel("b", msg, msg.sender), el("small", date(msg.platform_ts || msg.received)));
+      item.append(head);
+    }
+    if (member.message_id === state.focus) {
+      item.dataset.current = "";
+      item.append(el("small", "当前消息", "badge"));
+    }
+    item.append(linkMessage(member.message_id, true));
+    const disposition = dispositions.get(member.message_id);
+    if (!disposition) item.append(el("small", "等待处置"));
+    else if (disposition.noop) item.append(el("p", "略过 · " + disposition.noop, "meta"));
+    else {
+      for (const ref of disposition.actions || []) {
+        const action = actions.get(ref);
+        if (action) item.append(el("small", kindName(action.kind) + " "), linkTask(action.task_id, receiptScope(receipt)));
+      }
+    }
+    parent.append(item);
+  }
+}
+function batchDetail(parent, row, runs, active, receipt) {
   const anchor = sourceMessage(row.anchor);
   parent.append(
     el("h2", "消息批次"),
@@ -1190,11 +1249,6 @@ function batchDetail(parent, row) {
     b.append(linkMessage(anchor.id));
     parent.append(b);
   }
-  const runs = runsFor(row);
-  const active = activeFor(row);
-  state.run = active?.id;
-  const receipts = all("receipts"),
-    receipt = receipts.find((r) => r.run_id === state.run);
   const runBox = section(parent, "处理记录");
   if (active) {
     const choice = document.createElement("select");
@@ -1214,6 +1268,7 @@ function batchDetail(parent, row) {
     choice.onchange = () => {
       state.run = choice.value;
       render();
+      $("batch-runs").querySelector("select").focus();
     };
     runBox.append(
       choice,
@@ -1243,35 +1298,17 @@ function batchDetail(parent, row) {
             $("tree-time").value = "history";
             state.beforeRun = { time: active.started, beforeRun: active.id };
             state.time = state.beforeRun;
+            $("message-dialog").close();
             renderTree(false);
             setPane("tree");
+            $("tree-time").focus();
           },
           "link",
         ),
       );
     attemptDetails(parent, active.id);
   } else runBox.append(el("p", "没有处理记录", "muted"));
-  const members = all("members")
-    .filter((m) => m.batch_id === row.id)
-    .sort((a, b) => a.position - b.position);
-  const box = section(parent, "批次成员与本次处置");
-  for (const m of members) {
-    const item = el("div", null, "msg");
-    item.append(linkMessage(m.message_id));
-    const d = receipt?.dispositions?.find((d) => d.message_id === m.message_id);
-    if (!d) item.append(el("small", "等待处置"));
-    else if (d.noop) item.append(el("p", "略过 · " + d.noop, "meta"));
-    else
-      for (const ref of d.actions || []) {
-        const a = receipt.actions?.find((a) => a.ref === ref);
-        if (a)
-          item.append(
-            el("small", a.kind + " "),
-            linkTask(a.task_id, receiptScope(receipt)),
-          );
-      }
-    box.append(item);
-  }
+  if (!relevant(row)) return;
   if (can("retries") && active?.state === "failed" && !receipt)
     parent.append(
       button("恢复处理", () =>
@@ -1394,7 +1431,7 @@ function resetView() {
   state.dialogTask = null;
   state.topicMemory.clear();
   state.displayNames.clear();
-  state.manualCopyTask = null;
+  state.dialogTime = null;
   state.collapsed.clear();
   $("message-search").value = "";
   searchMessages();
@@ -1404,14 +1441,17 @@ function resetView() {
   for (const id of [
     "tree",
     "messages",
-    "detail",
-    "node-detail",
+    "message-task",
+    "batch-messages",
+    "batch-runs",
     "task-content",
+    "task-sessions",
+    "task-copy-status",
     "notes-content",
     "thread",
   ])
     $(id).replaceChildren();
-  for (const id of ["task-dialog", "notes-dialog", "dialog", "debug-dialog"])
+  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "dialog", "debug-dialog"])
     if ($(id).open) $(id).close();
 }
 $("exit").onclick = () => {
@@ -1460,9 +1500,7 @@ function searchMessages() {
       () => {
         $("message-search").value = "";
         searchMessages();
-        const batch = index.membership.get(m.id);
-        navigate(m.id, batch ? "batch" : "message", batch?.id, true);
-        setPane("record");
+        openMessage(m.id);
       },
       "match",
     );
@@ -1479,8 +1517,21 @@ $("thread").onchange = () => {
   );
   if (group.length) navigate((previous || root || group[0]).id, "message");
 };
+$("close-message").onclick = () => $("message-dialog").close();
 $("close-task").onclick = () => $("task-dialog").close();
 $("close-notes").onclick = () => $("notes-dialog").close();
+for (const id of ["message-dialog", "task-dialog"]) {
+  $(id).addEventListener("close", () => {
+    if ($("workspace").hidden || document.activeElement !== document.body) return;
+    const openDialog = document.querySelector("dialog[open]");
+    if (openDialog) {
+      openDialog.querySelector('[role="tab"][aria-selected="true"]')?.focus();
+      return;
+    }
+    const selector = id === "message-dialog" ? '#messages [aria-current="true"]' : '#tree .tree-row.chosen .tree-title';
+    document.querySelector(selector)?.focus({ preventScroll: true });
+  });
+}
 $("saved").onclick = () => {
   const box = $("notes-content");
   box.replaceChildren();
@@ -1489,10 +1540,10 @@ $("saved").onclick = () => {
     card.append(el("p", n.body), el("small", date(n.created)));
     const goto = () => {
       if (n.kind === "task") openTask(n.target_id, null);
-      else if (n.kind === "message") navigate(n.target_id, "message");
+      else if (n.kind === "message") openMessage(n.target_id, "message");
       else if (n.kind === "batch") {
         const b = byId("batches", n.target_id);
-        if (b) navigate(b.anchor, "batch");
+        if (b) openMessage(b.anchor, "batch", "batch-runs");
       }
     };
     if (["task", "message", "batch"].includes(n.kind))

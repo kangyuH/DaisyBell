@@ -298,12 +298,8 @@ else:
         url = "http://127.0.0.1:" + str(http.server_port)
         with urlopen(url + "/", timeout=5) as response:
             document = response.read().decode()
-        # The three review panes must be present together and in reading order.
-        headings = re.findall(r"<h2\b[^>]*>\s*([^<]+?)\s*</h2>", document)
-        self.assertEqual(
-            [h for h in headings if h in ("任务树", "原始消息", "消息与处理")],
-            ["任务树", "原始消息", "消息与处理"],
-        )
+        panes = re.findall(r'<section class="pane" id="([^"]+)"', document)
+        self.assertEqual(panes, ["tree-pane", "chat-pane"])
         self.assertIsNone(asset("/ui/../secrets"))
         token = self.root / "token"
         token.write_text("intake")

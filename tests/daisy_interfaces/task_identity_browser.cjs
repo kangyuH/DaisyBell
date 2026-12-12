@@ -72,8 +72,17 @@ async function main() {
     await bubble("m0").getByText("测试成员一", { exact: true }).waitFor();
     assert.equal(await bubble("m1").textContent(), "测试机器人");
     assert.equal(await bubble("m2").textContent(), "unknown");
-    await page.locator("#detail details").first().locator("summary").click();
-    assert.match(await page.locator("#detail details").first().innerText(), /@测试机器人、@unmapped/);
+    await page.locator('#messages [data-message="m0"]').click();
+    const message = page.locator("#message-dialog");
+    await message.locator("summary").filter({ hasText: "原文与消息标识" }).click();
+    assert.match(await message.innerText(), /@测试机器人、@unmapped/);
+    for (const panel of ["batch-messages", "batch-runs"]) {
+      await message.locator('[aria-controls="' + panel + '"]').click();
+      const empty = message.locator("#" + panel);
+      assert.ok(await empty.isVisible());
+      assert.ok((await empty.innerText()).trim(), "unbatched message has an empty-state explanation");
+    }
+    await page.keyboard.press("Escape");
     await page.locator("#thread").selectOption({ index: 1 });
     assert.equal(await bubble("m3").textContent(), "测试成员二");
     await page.locator("#thread").selectOption({ index: 2 });
@@ -83,17 +92,23 @@ async function main() {
     const title = page.locator("#tree .tree-title");
     assert.equal(await title.locator("code").textContent(), taskId);
     await title.click();
-    assert.equal(await page.evaluate(() => window.copiedCommand), command);
+    const task = page.locator("#task-dialog");
+    await task.getByRole("heading", { name: "验收任务" }).waitFor();
+    assert.equal(await page.evaluate(() => window.copiedCommand), undefined, "opening a task preserves the clipboard");
     assert.equal(await title.getAttribute("aria-pressed"), "true");
-    await page.locator("#node-detail").getByRole("button", { name: "查看任务详情" }).click();
-    await page.locator("#task-dialog").getByRole("heading", { name: "验收任务" }).waitFor();
-    await page.keyboard.press("Escape");
+    await task.getByRole("tab", { name: "完整事件线" }).press("ArrowRight");
+    const sessions = task.getByRole("tabpanel", { name: "会话列表" });
+    assert.ok(await sessions.isVisible());
+    assert.match(await sessions.innerText(), /暂无关联会话/);
+    await task.locator("#copy-task").click();
+    assert.equal(await page.evaluate(() => window.copiedCommand), command);
     await page.evaluate(() => { window.denyClipboard = true; });
-    await title.click();
-    const manual = page.getByRole("textbox", { name: "手动复制拉取命令" });
+    await task.locator("#copy-task").click();
+    const manual = task.getByRole("textbox");
     await manual.waitFor();
     assert.equal(await manual.inputValue(), command);
     assert.equal(await manual.evaluate(n => n.selectionEnd - n.selectionStart), command.length);
+    await page.keyboard.press("Escape");
 
     await page.locator("#sync").click();
     await oldPending;
