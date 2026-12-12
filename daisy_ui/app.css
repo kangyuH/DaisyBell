@@ -304,7 +304,7 @@ small,
 }
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 27fr) minmax(0, 36fr) minmax(0, 37fr);
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   gap: 9px;
   height: calc(100dvh - 178px - var(--debug-height, 0px));
   min-height: 370px;
@@ -355,8 +355,7 @@ small,
   scrollbar-gutter: stable;
 }
 #tree,
-#messages,
-#detail {
+#messages {
   flex: 1;
 }
 #tree {
@@ -462,20 +461,6 @@ small,
   margin-left: auto;
   white-space: nowrap;
 }
-#node-detail {
-  max-height: 35%;
-  overflow: auto;
-  border-top: 1px solid var(--line);
-  background: var(--soft);
-  padding: 9px 12px;
-  overflow-wrap: anywhere;
-}
-#node-detail .link {
-  display: block;
-}
-#node-detail p {
-  font-size: 13px;
-}
 #messages {
   background: #fafbf8;
   padding: 10px 12px;
@@ -538,28 +523,69 @@ small,
   padding-left: 6px;
   margin-top: 4px;
 }
-#detail {
-  padding: 13px;
+.detail-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 94vw);
+  height: min(680px, 86dvh);
+  padding: 0;
+  overflow: hidden;
+}
+.detail-dialog > .bar {
+  padding: 14px 18px 10px;
+}
+.detail-dialog > .bar h2 {
+  flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
-#detail > h2 {
-  margin-top: 18px;
-  font-size: 15px;
+.detail-dialog > .bar button {
+  flex: none;
+  font-size: 12px;
 }
-#detail > h3 {
-  margin-top: 12px;
+#task-copy-status:not(:empty) {
+  margin: 0 18px 8px;
+  color: var(--accent);
 }
-#detail details,
-#detail section,
-#task-content section {
+.detail-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.detail-tabs button {
+  border: none;
+  border-bottom: 3px solid transparent;
+  border-radius: 4px 4px 0 0;
+  padding: 8px 10px;
+  color: var(--muted);
+}
+.detail-tabs [aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 650;
+}
+.detail-dialog [role="tabpanel"] {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 14px 18px 18px;
+}
+.detail-dialog [role="tabpanel"] > details,
+.detail-dialog [role="tabpanel"] > section:not(:first-child) {
   border-top: 1px solid var(--line);
   padding-top: 9px;
   margin-top: 12px;
 }
-#detail details:first-child {
-  margin: 0;
-  padding: 0;
-  border: 0;
+.batch-message [data-message] {
+  display: block;
+  white-space: pre-wrap;
+}
+.batch-message[data-current] {
+  border-left-color: var(--accent);
 }
 details summary {
   cursor: pointer;
@@ -590,7 +616,7 @@ details summary {
 .history .bar {
   margin-bottom: 5px;
 }
-#detail section h3 {
+.detail-dialog section h3 {
   margin-bottom: 7px;
 }
 select,
@@ -610,7 +636,6 @@ dialog {
 dialog::backdrop {
   background: #182f2066;
 }
-#task-content,
 #notes-content {
   margin-top: 11px;
   overflow-wrap: anywhere;
@@ -635,7 +660,7 @@ textarea {
   width: 1px;
   overflow: hidden;
 }
-@media (max-width: 1023px) {
+@media (max-width: 760px) {
   .mast {
     gap: 8px;
     flex-wrap: wrap;
@@ -680,12 +705,8 @@ textarea {
     min-height: 330px;
   }
   #workspace:not([data-pane="tree"]) #tree-pane,
-  #workspace:not([data-pane="chat"]) #chat-pane,
-  #workspace:not([data-pane="record"]) #record-pane {
+  #workspace:not([data-pane="chat"]) #chat-pane {
     display: none;
-  }
-  #node-detail {
-    max-height: 35%;
   }
 }
 @media (max-width: 480px) {

@@ -9,7 +9,7 @@ const { chromium } = require("playwright");
 
 function snapshot() {
   const data = {
-    permissions: [], messages: [], batches: [], members: [], runs: [], receipts: [],
+    permissions: ["reruns"], messages: [], batches: [], members: [], runs: [], receipts: [],
     tasks: [], task_history: [], events: [], sources: [],
   };
 
@@ -65,7 +65,13 @@ function snapshot() {
   }
   commit(["A1"], { A1: "A1 draft" });
   commit(["B1"]);
+  const early = message();
+  early.topic_id = "topic-A";
   commit(["A2", "A1"], { A1: "A1 renamed" }); // Opposite to their creation order.
+  const original = data.receipts.at(-1);
+  data.members.at(-1).position = 1;
+  data.members.push({ batch_id: original.batch_id, message_id: early.id, position: 0 });
+  original.dispositions.push({ message_id: early.id, noop: "First judgment" });
   commit([]);
   message();             // Ordinary message after the no-op batch.
   for (let i = 0; i < 5; i++) commit(["B1"]);
@@ -77,12 +83,13 @@ function snapshot() {
 
   // A later rejudgment reuses the original two events. It creates no task
   // versions; latest activity must still belong to B1 and the late child.
-  const original = data.receipts[2];
   const reuseRun = { id: "reuse", reason: "rerun", batch_id: original.batch_id,
     state: "completed", created: data.receipts.at(-1).created + 10 };
   data.runs.push(reuseRun);
   data.receipts.push({ ...original, run_id: reuseRun.id, created: reuseRun.created + 1,
-    actions: original.actions.map((action) => ({ ...action, kind: "reuse" })) });
+    actions: original.actions.map((action) => ({ ...action, kind: "reuse" })),
+    dispositions: original.dispositions.map(d => d.message_id === early.id
+      ? { message_id: early.id, noop: "Revised judgment" } : d) });
   return data;
 }
 
@@ -131,23 +138,27 @@ async function check(page) {
 
   // Both message actions and batch member dispositions link to the task as
   // it was when this receipt committed. This task is renamed two steps later.
-  const detail = page.locator("#detail");
-  const originalAction = detail.locator(".history").getByRole("button", { name: "A1 draft", exact: true });
-  const originalMember = detail.locator("section").filter({
-    has: page.getByRole("heading", { name: "批次成员与本次处置" }),
-  }).getByRole("button", { name: "A1 draft", exact: true });
-  assert.equal(await originalAction.count(), 1, "action link shows the title at receipt time");
-  assert.equal(await originalMember.count(), 1, "member link shows the same historical title");
-  assert.equal(await detail.getByRole("button", { name: "A1 renamed" }).count(), 0);
-  await originalMember.click();
-  await page.locator("#node-detail").getByRole("button", { name: "查看任务详情" }).click();
+  await page.locator('#messages [data-message="m1"]').click();
+  const message = page.locator("#message-dialog");
+  const action = message.locator("#message-task");
+  assert.equal(await action.getByRole("button", { name: "A1 draft", exact: true }).count(), 1);
+  await message.getByRole("tab", { name: "批次消息" }).click();
+  const members = message.locator("#batch-messages");
+  assert.equal(await members.getByRole("button", { name: "A1 renamed" }).count(), 0);
+  await members.getByRole("button", { name: "A1 draft", exact: true }).click();
   const dialog = page.locator("#task-dialog");
   await dialog.getByRole("heading", { name: "A1 draft", exact: true }).waitFor();
   assert.equal(await dialog.getByText("Update 1 on A1", { exact: true }).count(), 1);
-  assert.equal(await dialog.getByText("Update 3 on A1", { exact: true }).count(), 0);
+  assert.equal(await dialog.getByText("Update 4 on A1", { exact: true }).count(), 0);
   await dialog.getByRole("button", { name: "查看最新任务详情" }).click();
   await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
-  assert.equal(await dialog.getByText("Update 3 on A1", { exact: true }).count(), 1);
+  assert.equal(await dialog.getByText("Update 4 on A1", { exact: true }).count(), 1);
+  await page.keyboard.press("Escape");
+  assert.ok(await message.isVisible(), "task returns to the originating message");
+  await page.keyboard.press("Escape");
+  await one("A1").locator(".tree-title").click();
+  await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
+  assert.equal(await dialog.getByText("Update 4 on A1", { exact: true }).count(), 1, "tree opens full history while replaying");
   await page.keyboard.press("Escape");
   await click("next");
   assert.deepEqual(await order(), rightFirst);
@@ -177,7 +188,7 @@ async function check(page) {
   assert.equal(await label("A1"), "最近变更");
   await click("mode-message");
   await click("next");
-  assert.equal(await page.locator("#position").textContent(), "消息 #5");
+  assert.equal(await page.locator("#position").textContent(), "消息 #6");
   assert.deepEqual(await order(), leftFirst);
   await heat("A1", "current");
   await heat("B1", "recent");
@@ -215,6 +226,24 @@ async function check(page) {
   assert.deepEqual(await order(), rightFirst);
   await click("next");
   assert.deepEqual(await order(), leftFirst, "repeating the same step is deterministic");
+
+  await page.locator('#messages [data-message="m3"]').click();
+  await message.getByRole("tab", { name: "运行情况" }).click();
+  const runs = message.locator("#batch-runs");
+  assert.equal(await runs.getByRole("button", { name: "要求重新判断" }).count(), 0, "future batch cannot be rerun at the member cursor");
+  await runs.getByRole("button", { name: "跳到批次触发时点" }).click();
+  await message.getByRole("tab", { name: "批次消息" }).click();
+  assert.match(await members.innerText(), /First judgment/);
+  await members.locator('[data-message="m4"]').click();
+  await message.getByRole("tab", { name: "运行情况" }).click();
+  assert.ok(await runs.getByRole("button", { name: "要求重新判断" }).isVisible());
+  const choice = runs.getByRole("combobox", { name: "选择处理记录" });
+  await choice.selectOption("reuse");
+  await message.getByRole("tab", { name: "批次消息" }).click();
+  await members.locator('[data-message="m3"]').click();
+  assert.ok(await action.getByText("Revised judgment", { exact: true }).isVisible(), "opening a member preserves its selected rerun");
+  await message.getByRole("tab", { name: "运行情况" }).click();
+  assert.equal(await choice.inputValue(), "reuse");
 }
 
 async function main() {

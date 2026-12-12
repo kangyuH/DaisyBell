@@ -84,8 +84,7 @@
       </nav>
       <nav class="mobile-tabs" aria-label="选择面板">
         <button data-pane="tree">任务树</button
-        ><button data-pane="chat">原始消息</button
-        ><button data-pane="record">消息与处理</button>
+        ><button data-pane="chat">消息列表</button>
       </nav>
       <div class="layout">
         <section class="pane" id="tree-pane" aria-labelledby="tree-heading">
@@ -108,12 +107,11 @@
             </button>
           </div>
           <div id="tree" class="scroll" aria-label="任务层级"></div>
-          <section id="node-detail" aria-label="选中任务"></section>
         </section>
         <section class="pane" id="chat-pane" aria-labelledby="chat-heading">
           <div class="pane-heading">
             <div>
-              <h2 id="chat-heading">原始消息</h2>
+              <h2 id="chat-heading">消息列表</h2>
               <small id="chat-count"></small>
             </div>
           </div>
@@ -131,15 +129,6 @@
           </div>
           <div id="messages" class="scroll" aria-label="话题原文"></div>
         </section>
-        <section class="pane" id="record-pane" aria-labelledby="record-heading">
-          <div class="pane-heading">
-            <div>
-              <h2 id="record-heading">消息与处理</h2>
-              <small id="record-count"></small>
-            </div>
-          </div>
-          <article id="detail" class="scroll"></article>
-        </section>
       </div>
     </main>
     <dialog id="debug-dialog" aria-labelledby="debug-heading" aria-describedby="debug-warning">
@@ -150,12 +139,33 @@
         <button type="button" class="primary" id="debug-confirm">开启 Debug</button>
       </div>
     </dialog>
-    <dialog id="task-dialog">
+    <dialog class="detail-dialog" id="message-dialog" aria-labelledby="message-heading">
       <div class="bar">
-        <h2>任务详情</h2>
-        <button id="close-task">关闭</button>
+        <h2 id="message-heading">消息详情</h2>
+        <button id="close-message" type="button">关闭</button>
       </div>
-      <div id="task-content"></div>
+      <div class="detail-tabs" role="tablist" aria-label="消息详情">
+        <button type="button" role="tab" id="tab-message-task" aria-controls="message-task" aria-selected="true" autofocus>关联任务</button>
+        <button type="button" role="tab" id="tab-batch-messages" aria-controls="batch-messages" aria-selected="false" tabindex="-1">批次消息</button>
+        <button type="button" role="tab" id="tab-batch-runs" aria-controls="batch-runs" aria-selected="false" tabindex="-1">运行情况</button>
+      </div>
+      <section role="tabpanel" id="message-task" aria-labelledby="tab-message-task" tabindex="0"></section>
+      <section role="tabpanel" id="batch-messages" aria-labelledby="tab-batch-messages" tabindex="0" hidden></section>
+      <section role="tabpanel" id="batch-runs" aria-labelledby="tab-batch-runs" tabindex="0" hidden></section>
+    </dialog>
+    <dialog class="detail-dialog" id="task-dialog" aria-labelledby="task-heading">
+      <div class="bar">
+        <h2 id="task-heading">任务详情</h2>
+        <button id="copy-task" type="button">复制提示词</button>
+        <button id="close-task" type="button">关闭</button>
+      </div>
+      <div id="task-copy-status" role="status"></div>
+      <div class="detail-tabs" role="tablist" aria-label="任务详情">
+        <button type="button" role="tab" id="tab-task-content" aria-controls="task-content" aria-selected="true" autofocus>完整事件线</button>
+        <button type="button" role="tab" id="tab-task-sessions" aria-controls="task-sessions" aria-selected="false" tabindex="-1">会话列表</button>
+      </div>
+      <section role="tabpanel" id="task-content" aria-labelledby="tab-task-content" tabindex="0"></section>
+      <section role="tabpanel" id="task-sessions" aria-labelledby="tab-task-sessions" tabindex="0" hidden></section>
     </dialog>
     <dialog id="notes-dialog">
       <div class="bar">

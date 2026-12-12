@@ -19,18 +19,24 @@ async function run(base, tokenFile, expectedUpdate) {
     await page.locator("#tree-time").selectOption("latest");
     async function detail(title) {
       await page.locator("#tree").getByRole("button", { name: title, exact: true }).click();
-      await page.getByRole("button", { name: "查看任务详情", exact: true }).click();
       return page.locator("#task-dialog #task-content");
     }
     const parent = await detail("Monthly report");
     await parent.getByText("tests/month-boundary", { exact: true }).waitFor();
-    assert.match(await parent.innerText(), /办理来源[\s\S]*codex/i);
+    const dialog = page.locator("#task-dialog");
+    await dialog.getByRole("tab", { name: "会话列表" }).click();
+    assert.match(await dialog.locator("#task-sessions").innerText(), /codex/i);
     await page.keyboard.press("Escape");
     const child = await detail("Check month boundary");
     await child.getByText("Month boundary verified", { exact: false }).first().waitFor();
     const detailText = await child.innerText();
-    for (const term of ["Monthly report", "任务目标", "验收条件", "办理来源", "cursor", "workstation-b"])
+    for (const term of ["Monthly report", "任务目标", "验收条件"])
       assert.ok(detailText.toLowerCase().includes(term.toLowerCase()), "missing " + term);
+    await dialog.getByRole("tab", { name: "会话列表" }).click();
+    const sessions = await dialog.locator("#task-sessions").innerText();
+    assert.match(sessions, /cursor/i);
+    assert.match(sessions, /workstation-b/i);
+    await dialog.getByRole("tab", { name: "完整事件线" }).click();
     if (expectedUpdate) {
       assert.equal(await page.locator("#dispatcher-controls").isVisible(), false);
       assert.equal(await child.getByText(expectedUpdate, { exact: true }).count(), 0);
