@@ -20,7 +20,7 @@ class DeveloperProtocolTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.http = server({
             "db": str(Path(temp.name) / "service.db"), "port": 0,
-            "projects": {proj: {"identity": "bot", "chat_id": proj,
+            "projects": {proj: {"identity": "bot", "chat_id": proj, "mentions": ["bot"],
                                 "seed_tasks": [{"id": "T-42", "title": "Example task"}]}
                          for proj in ["permitted", "other"]},
             "tokens": {"developer": {"role": "developer", "projects": ["permitted"], "actor": "engineer"},
@@ -98,6 +98,77 @@ class DeveloperProtocolTests(unittest.TestCase):
         forbidden = self.result("tools/call", dict(args, arguments=dict(task, project="other")))
         self.assertTrue(forbidden["isError"])
         self.assertEqual(forbidden["structuredContent"]["error"]["code"], "forbidden")
+
+    def test_grouped_dispatch_event_private_and_public_projections(self):
+        project, tid = "permitted", "T-42"
+        target = dict(project=project, task_id=tid)
+        store = self.http.app.store
+        mids = ["first", "second"]
+        texts = ["Count the blue trays.", "Two trays are missing."]
+        for i, (mid, text) in enumerate(zip(mids, texts)):
+            trigger = store.ingest(dict(identity="bot", chat_id=project, topic_id="trays", message_id=mid,
+                                        sender=f"member-{i}", platform_ts=str(100 + i), text=text,
+                                        mentions=["bot"] if i == 1 else []), [project])
+        rid = trigger["run_id"]
+        claim = store.queue("queue_claim", dict(project=project, run_id=rid, owner="fixture"), "daemon")
+        def dispatch(name, **arguments):
+            result = self.result("tools/call", {"name": name, "arguments": dict(project=project, **arguments)},
+                                 token=claim["session_token"], version="2025-03-26")
+            self.assertFalse(result.get("isError"), result)
+            return json.loads(result["content"][0]["text"])
+
+        dispatch("batch_context", batch_id=trigger["batch_id"])
+        marker = "fixture-private-dispatch-rationale"
+        decision = dict(run_id=rid, key="assign", actions=[dict(
+            ref="trays", kind="follow", task_id=tid, version=1, sources=mids, body=marker)],
+            dispositions=[dict(message_id=mid, actions=["trays"]) for mid in mids])
+        committed = dispatch("apply_decision", **decision)["receipt"]
+        self.assertEqual(dispatch("apply_decision", **decision)["receipt"], committed)
+        saved, = committed["actions"]
+        eid = saved["event_id"]
+        self.assertEqual(saved, dict(event_id=eid, ref="trays", kind="follow", task_id=tid))
+        self.assertEqual(committed["dispositions"], decision["dispositions"])
+        private, = dispatch("task_detail", task_id=tid)["events"]
+        self.assertEqual((private["id"], private["kind"], private["body"], private["run_id"]),
+                         (eid, "follow", marker, rid))
+        self.assertCountEqual(private["sources"], mids)
+
+        def human(resource):
+            req = Request(f"http://127.0.0.1:{self.http.server_port}/api/projects/{project}/{resource}",
+                          headers={"Authorization": "Bearer human"})
+            with urlopen(req, timeout=5) as response:
+                return json.load(response)
+
+        snapshot = human("snapshot")
+        public, = snapshot["events"]
+        self.assertEqual((public["id"], public["task_id"], public["origin"], public["kind"]),
+                         (eid, tid, "dispatch", "follow"))
+        self.assertIsInstance(public["seq"], int)
+        self.assertNotIn("dispatch_actions", snapshot)
+        self.assertCountEqual([s["message_id"] for s in snapshot["sources"] if s["event_id"] == eid], mids)
+        self.assertEqual(snapshot["receipts"], [committed])
+        human_task = human(f"tasks/{tid}")
+        human_event = human(f"events/{eid}")
+        for event in (human_event, human_task["events"][0]):
+            self.assertEqual(event["sources"], mids)
+            self.assertEqual([m["text"] for m in event["messages"]], texts)
+        for index in (public, human_event, human_task["events"][0]):
+            self.assertNotIn("body", index)
+            self.assertNotIn("run_id", index)
+        detail_reply = self.result("tools/call", {"name": "task_detail", "arguments": target})
+        detail = detail_reply["structuredContent"]
+        grouped, = detail["events"]
+        self.assertEqual(grouped["id"], eid)
+        self.assertEqual(grouped["body"].splitlines(), texts)
+        self.assertEqual(grouped["sources"], mids)
+        self.assertEqual([(m["id"], m["sender"], m["text"]) for m in grouped["messages"]],
+                         [(mid, f"member-{i}", texts[i]) for i, mid in enumerate(mids)])
+        for m in grouped["messages"]:
+            self.assertTrue({"seq", "received", "platform_ts"} <= m.keys())
+        resource = self.result("resources/read", {"uri": detail["uri"]})
+        self.assertEqual(json.loads(resource["contents"][0]["text"]), detail)
+        for response in (snapshot, human("tasks"), human_task, human("events"), human_event, detail_reply, resource):
+            self.assertNotIn(marker, json.dumps(response))
 
     def test_developer_catalog_isolated_and_legacy_works(self):
         expected = {

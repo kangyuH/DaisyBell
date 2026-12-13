@@ -31,6 +31,24 @@ python3 -m daisy_v2.server --config "$HOME/daisy-state/example/config.json"
 
 Open the configured loopback address (default port 8090). Sign into the WebUI with the private `human.token` generated in the new instance. `GET /healthz` checks the listener. MCP uses `POST /mcp` with a bearer. Use SSH forwarding or an authenticated TLS reverse proxy for a second machine. Keep the database on local persistent storage. For an online backup use SQLite's backup operation, which includes committed WAL data.
 
+## Upgrade the task ledger to V3
+
+New instances start with SQLite schema version 3. For an existing unversioned ledger, finish active runs, pause writers and stop the old service. Make a consistent SQLite backup, verify it with `PRAGMA integrity_check` and archive it with its checksum and service revision. Keep the original database intact. Run the offline converter on the backup in a private directory.
+
+```bash
+python3 -m daisy_v2.migrate_events /private/backup.sqlite3 /private/new-ledger.sqlite3
+```
+
+The converter checks event attribution, receipt coverage, source links, task history and the reconstructed content before publishing a separate file. It refuses an existing destination, an active lease or a previously migrated source. After an interruption, preserve the backup and retry with an unused output path.
+
+Start the new service on the verified V3 file. Check reads and permissions before resuming writes. Keep old binaries away from the new ledger, including during recovery drills. Before resuming writes, recovery can use the old service with its own ledger. After writes resume, preserve the V3 ledger and recover with a compatible version.
+
+### Reading a task timeline
+
+`events` indexes each entry by stable sequence, task, origin, actor, registration time and correction link. Message text stays in `messages`. The workbench resolves `sources` for visible dispatch events, showing each original message at its platform time (or receipt time when unavailable). A work record uses its registration time and retains its original kind, session and evidence. References in work evidence do not create additional message rows.
+
+Decision text belongs to `dispatch_actions`. Only the dispatcher's existing session view reconstructs that context. Task and event details expose linked messages. Developer MCP keeps the original event groups and pagination, with a compatibility `body` assembled from the linked texts on read. Work content comes from `work_records`, an initial subtask goal from its task specification, and manual corrections from `event_corrections`.
+
 ## Connect a developer agent
 
 A developer credential identifies one operator and its allowed projects. To create a new instance with two operators, add `--developer workstation-a --developer workstation-b` to the instance builder command above. It writes separate private `developer-workstation-a.token` and `developer-workstation-b.token` files. For an existing instance, provision a new random bearer per operator in its private `tokens` map with `role: developer`, a stable `actor` and the intended `projects`. Activate configuration changes during the service rollout. Existing daemon, dispatcher, human and ingress credentials keep their original scopes.

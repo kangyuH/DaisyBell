@@ -93,9 +93,9 @@ def verify(directory):
     ui_child = next(row for row in snapshot["tasks"] if row["id"] == child["id"])
     assert ui_child["parent_id"] == PARENT and ui_child["version"] == child["version"]
     assert any(row["source_agent"].lower() == "cursor" for row in ui_child["agent_sources"])
-    assert any(ev["task_id"] == child["id"] and FINISHED in ev["body"] for ev in snapshot["events"])
-    assert any(item["ref"] == PROOF for ev in snapshot["events"] if ev["task_id"] == PARENT
-               for item in ev.get("evidence", []))
+    work = [ev for ev in snapshot["events"] if ev["origin"] == "work"]
+    assert any(ev["task_id"] == child["id"] and FINISHED in ev["body"] for ev in work)
+    assert any(item["ref"] == PROOF for ev in work if ev["task_id"] == PARENT for item in ev["evidence"])
     print(f"Verified parent {PARENT}, child {child['id']}, version {child['version']}, both actors and workbench evidence")
 
 

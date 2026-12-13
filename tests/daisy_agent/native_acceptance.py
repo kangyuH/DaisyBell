@@ -56,7 +56,10 @@ def verify(case, db, receipt, messages):
     evidence = []
     refs_by_message = {m:set() for m in member_ids}
     for a in actions:
-        event = db.execute("SELECT task_id,body FROM events WHERE id=?", (a["event_id"],)).fetchone()
+        event = db.execute(
+            """SELECT e.task_id,d.body FROM events e JOIN dispatch_actions d ON d.event_id=e.id
+               WHERE e.id=? AND d.run_id=? AND d.ref=?""", (a["event_id"], receipt["run_id"], a["ref"]),
+        ).fetchone()
         assert event and event["task_id"] == a["task_id"]
         if expected is not None:
             assert expected[a["task_id"]] in event["body"], (a["task_id"],event["body"])

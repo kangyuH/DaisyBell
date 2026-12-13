@@ -10,6 +10,8 @@ import time
 import uuid
 from contextlib import contextmanager
 
+from .events import DISPATCHER_EVENTS, EVENT_SCHEMA, snapshot_events
+
 
 class Problem(Exception):
     def __init__(self, code, message, status=400):
@@ -121,9 +123,7 @@ CREATE TABLE IF NOT EXISTS attempt_details(
 CREATE INDEX IF NOT EXISTS lease_run ON lease_history(run_id,id);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT NOT NULL,project TEXT NOT NULL,title TEXT NOT NULL,parent_id TEXT,
  version INTEGER NOT NULL,status TEXT NOT NULL,PRIMARY KEY(project,id),FOREIGN KEY(project,parent_id) REFERENCES tasks(project,id));
-CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,project TEXT NOT NULL,task_id TEXT NOT NULL,
- run_id TEXT,kind TEXT NOT NULL,body TEXT NOT NULL,actor TEXT NOT NULL,created REAL NOT NULL,supersedes TEXT,
- FOREIGN KEY(project,task_id) REFERENCES tasks(project,id));
+""" + EVENT_SCHEMA + """
 CREATE TABLE IF NOT EXISTS sources(event_id TEXT NOT NULL REFERENCES events(id),project TEXT NOT NULL,message_id TEXT NOT NULL,
  PRIMARY KEY(event_id,message_id),FOREIGN KEY(project,message_id) REFERENCES messages(project,id));
 CREATE TABLE IF NOT EXISTS task_history(project TEXT NOT NULL,task_id TEXT NOT NULL,version INTEGER NOT NULL,
@@ -142,16 +142,12 @@ CREATE TABLE IF NOT EXISTS task_agent_sources(
  project TEXT NOT NULL,task_id TEXT NOT NULL,source_id TEXT NOT NULL,created REAL NOT NULL,
  PRIMARY KEY(project,task_id,source_id), FOREIGN KEY(project,task_id) REFERENCES tasks(project,id),
  FOREIGN KEY(project,source_id) REFERENCES developer_sources(project,id));
-CREATE TABLE IF NOT EXISTS developer_event_details(
- event_id TEXT PRIMARY KEY REFERENCES events(id),source_id TEXT NOT NULL REFERENCES developer_sources(id),
- evidence TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS developer_requests(
  project TEXT NOT NULL,actor TEXT NOT NULL,tool TEXT NOT NULL,request_key TEXT NOT NULL,
  fingerprint TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(project,actor,tool,request_key));
-CREATE INDEX IF NOT EXISTS events_by_project_task ON events(project,task_id);
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
-""" + OUTBOX_SCHEMA
+""" + OUTBOX_SCHEMA + "\nPRAGMA user_version=3;\n"
 
 
 # The workbench polls this per-project counter. Update it in the same transaction
@@ -189,8 +185,17 @@ class Store:
         self.bindings = {(i, c): (p, b) for i, c, p, b in bindings}
         db = sqlite3.connect(self.path)
         try:
+            version, initialized = db.execute(
+                """SELECT user_version, EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')
+                   FROM pragma_user_version"""
+            ).fetchone()
+            if version != 3 and (version or initialized):
+                raise ValueError("V3 ledger required. Run python3 -m daisy_v2.migrate_events offline")
+            if version == 3:
+                # Never silently rebuild missing owners of historical data.
+                db.execute(DISPATCHER_EVENTS + " LIMIT 0", ("", ""))
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
         finally:
             db.close()
         with self.connection(True) as db:
@@ -994,7 +999,7 @@ class Store:
         )
         events = allrows(
             db,
-            "SELECT * FROM events WHERE project=? AND task_id=? ORDER BY rowid",
+            DISPATCHER_EVENTS,
             (project, tid),
         )
         for ev in events:
@@ -1102,7 +1107,9 @@ class Store:
                         fail("invalid_action", "reuse/correct requires a rerun")
                     prior = one(
                         db,
-                        """SELECT e.* FROM events e JOIN runs r ON r.id=e.run_id
+                        """SELECT e.* FROM events e
+                        JOIN dispatch_actions a ON a.event_id=e.id AND a.kind!='reuse'
+                        JOIN runs r ON r.id=a.run_id
                         WHERE e.id=? AND r.project=? AND r.batch_id=?""",
                         (need(action.get("event_id"), "event_id"), project, bid),
                         "prior batch event",
@@ -1121,6 +1128,10 @@ class Store:
                         }
                         if linked != set(action["sources"]):
                             fail("invalid_sources", "reused event sources differ")
+                        db.execute(
+                            "INSERT INTO dispatch_actions VALUES(?,?,?,?,?,NULL)",
+                            (project, rid, ref, kind, prior["id"]),
+                        )
                         task_refs[ref] = prior["task_id"]
                         resulting.append(
                             {
@@ -1177,12 +1188,14 @@ class Store:
                     db,
                     project,
                     tid,
-                    rid,
-                    kind,
-                    body,
+                    "dispatch",
                     "dispatcher",
                     now,
                     prior["id"] if kind == "correct" else None,
+                )
+                db.execute(
+                    "INSERT INTO dispatch_actions VALUES(?,?,?,?,?,?)",
+                    (project, rid, ref, kind, eid, body),
                 )
                 db.executemany(
                     "INSERT INTO sources VALUES(?,?,?)",
@@ -1211,11 +1224,12 @@ class Store:
             return {"receipt": receipt}
 
     @staticmethod
-    def log_event(db, project, tid, rid, kind, body, actor, now, supersedes=None):
+    def log_event(db, project, tid, origin, actor, now, supersedes=None):
         eid = ident("event")
         db.execute(
-            "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
-            (eid, project, tid, rid, kind, body, actor, now, supersedes),
+            """INSERT INTO events(id,project,task_id,origin,actor,created,supersedes)
+               VALUES(?,?,?,?,?,?,?)""",
+            (eid, project, tid, origin, actor, now, supersedes),
         )
         db.execute(
             """INSERT INTO task_history(project,task_id,version,title,parent_id,status,event_id,created)
@@ -1406,8 +1420,9 @@ class Store:
                 ).fetchone():
                     fail("conflict", "event already superseded", 409)
             eid = self.log_event(
-                db, project, tid, None, "correction", body, actor, now, supersedes
+                db, project, tid, "correction", actor, now, supersedes
             )
+            db.execute("INSERT INTO event_corrections VALUES(?,?)", (eid, body))
             for mid in a.get("sources", []):
                 one(
                     db,
@@ -1428,7 +1443,6 @@ class Store:
 
         tables = (
             "tasks",
-            "events",
             "sources",
             "batches",
             "members",
@@ -1465,6 +1479,7 @@ class Store:
             )
             data["receipts"] = [json.loads(r["payload"]) for r in data["receipts"]]
             data["runs"] = [self.public_run(r) for r in data["runs"]]
+            data["events"] = snapshot_events(db, project)
             enrich_snapshot(db, project, data)
             return dict(data, project=project)
 

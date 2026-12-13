@@ -103,9 +103,17 @@ def run_batch(base, daemon, record, task_ids, totals, expected_events, expected_
     require(result["dispositions"] == dispositions, "durable per-member dispositions differ")
     require(len(result["actions"]) == len(actions), "business receipt lost an event")
     expected_receipts[run_id] = (claim["batch_id"], members, dispositions)
+    private_events = {}
+    for tid in {saved["task_id"] for saved in result["actions"]}:
+        detail = call(base, role, "task_detail", task_id=tid)
+        private_events.update((event["id"], event) for event in detail["events"])
     for saved, sent in zip(result["actions"], actions, strict=True):
         require(saved["ref"] == sent["ref"], "action reference or order differs")
-        expected_events[saved["event_id"]] = (saved["task_id"], sent["kind"], sent["body"], set(sent["sources"]))
+        event = private_events[saved["event_id"]]
+        expected_events[event["id"]] = (saved["task_id"], sent["kind"], set(sent["sources"]))
+        require((event["run_id"], event["body"]) == (run_id, sent["body"]) and
+                (event["task_id"], event["kind"], set(event["sources"])) == expected_events[event["id"]],
+                "dispatcher task history differs from submitted action")
     mapped = {a["ref"]:a["task_id"] for a in result["actions"]}
     for old, ref in new_refs.items():
         task_ids[old] = mapped[ref]
@@ -184,7 +192,9 @@ def replay(private_dir, keep=None, listen_port=None):
             edges = defaultdict(set)
             for source in snapshot["sources"]:
                 edges[source["event_id"]].add(source["message_id"])
-            actual_events = {e["id"]:(e["task_id"],e["kind"],e["body"],edges[e["id"]]) for e in snapshot["events"]}
+            require(all(e["origin"] == "dispatch" and "body" not in e and "run_id" not in e
+                        for e in snapshot["events"]), "public event index contains private fields")
+            actual_events = {e["id"]:(e["task_id"],e["kind"],edges[e["id"]]) for e in snapshot["events"]}
             require(actual_events == expected_events, "persisted event, source or task mapping differs")
             require(len(snapshot["sources"]) == totals["edges"], "persisted source count differs")
             require(len(snapshot["receipts"]) == len(expected_receipts), "persisted receipt count differs")

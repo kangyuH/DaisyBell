@@ -461,17 +461,24 @@ class Application:
             oid = parts[3]
             for item in data[resource]:
                 if item["id"] == oid:
-                    if resource == "tasks":
-                        # Reuse this authorized snapshot, including its chronological
-                        # order, all events and developer metadata, for the human view.
-                        events = {
-                            event["id"]: dict(event, sources=[], evidence=event.get("evidence", []))
-                            for event in data["events"] if event["task_id"] == oid
-                        }
+                    if resource in {"tasks", "events"}:
+                        # Resolve only this detail against the same authorized snapshot.
+                        selected = [item] if resource == "events" else [
+                            event for event in data["events"] if event["task_id"] == oid
+                        ]
+                        events = {e["id"]: dict(e, sources=[], evidence=e.get("evidence", []))
+                                  for e in selected}
+                        messages = {m["id"]: m for m in data["messages"]}
                         for source in data["sources"]:
                             event = events.get(source["event_id"])
-                            if event is not None:
-                                event["sources"].append(source["message_id"])
+                            if event is None:
+                                continue
+                            mid = source["message_id"]
+                            event["sources"].append(mid)
+                            if event["origin"] == "dispatch":
+                                event.setdefault("messages", []).append(messages[mid])
+                        if resource == "events":
+                            return events[oid]
                         return dict(item, events=list(events.values()))
                     return item
         fail("not_found", "resource not found", 404)

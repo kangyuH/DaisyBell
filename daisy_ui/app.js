@@ -57,15 +57,16 @@ function label(row) {
 function can(action) {
   return state.data?.permissions?.includes(action) ?? true;
 }
-function date(value) {
-  if (!value) return "—";
+function timestamp(value) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const n = Number(value);
-  const d = Number.isFinite(n)
-    ? new Date(n < 1e11 ? n * 1000 : n)
-    : new Date(value);
-  return Number.isNaN(d.getTime())
-    ? "—"
-    : d.toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
+  const ms = Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(value);
+  const d = new Date(ms);
+  return ms > 0 && Number.isFinite(d.getTime()) ? d : null;
+}
+function date(value) {
+  const d = value instanceof Date ? value : timestamp(value);
+  return d ? d.toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) : "—";
 }
 function notice(message, error = false) {
   $("notice").textContent = message;
@@ -312,6 +313,18 @@ function rebuildIndex() {
   index.events = new Map(all("events").map((e) => [e.id, e]));
   const batches = new Map(all("batches").map((b) => [b.id, b]));
   const receipts = new Map(all("receipts").map((r) => [r.run_id, r]));
+  index.eventRuns = new Map();
+  for (const receipt of receipts.values()) {
+    for (const action of receipt.actions || []) {
+      if (action.kind !== "reuse" && action.event_id)
+        index.eventRuns.set(action.event_id, receipt.run_id);
+    }
+  }
+  index.eventSources = new Map();
+  for (const { event_id, message_id } of all("sources")) {
+    if (!index.eventSources.has(event_id)) index.eventSources.set(event_id, []);
+    index.eventSources.get(event_id).push(message_id);
+  }
   const firstReceipts = new Map();
   index.runAnchors = new Map();
   for (const run of all("runs")) {
@@ -413,13 +426,7 @@ function changeMode(mode) {
   } else navigate(state.focus, mode);
 }
 function clockValue(m) {
-  const raw = m?.platform_ts || m?.received;
-  const n = Number(raw);
-  if (raw == null) return null;
-  const d = Number.isFinite(n)
-    ? new Date(n < 1e11 ? n * 1000 : n)
-    : new Date(raw);
-  return Number.isNaN(d.getTime()) ? null : d;
+  return timestamp(m?.platform_ts) || timestamp(m?.received);
 }
 const formatDay = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Shanghai",
@@ -442,9 +449,10 @@ function historyCutoff() {
 function eventVisible(event, scope) {
   if (scope == null) return true;
   if (scope.initial || event.created > scope.time) return false;
-  if (scope.beforeRun) return event.run_id !== scope.beforeRun;
+  const run = index.eventRuns.get(event.id);
+  if (scope.beforeRun) return run !== scope.beforeRun;
   // Work in another topic can finish ahead of this cursor's own batch.
-  return scope.seq == null || (index.runAnchors.get(event.run_id) ?? -Infinity) <= scope.seq;
+  return scope.seq == null || (index.runAnchors.get(run) ?? -Infinity) <= scope.seq;
 }
 function scopeTasks(at) {
   if (at == null) return all("tasks");
@@ -493,10 +501,11 @@ function treeActivity(scope) {
   let lastRun = null;
   for (const event of events) {
     // All events in a dispatcher commit share a run; a manual edit is one commit.
-    const key = event.run_id || event.id;
+    const run = index.eventRuns.get(event.id);
+    const key = run || event.id;
     if (!steps.has(key)) {
       steps.set(key, steps.size + 1);
-      lastRun = event.run_id;
+      lastRun = run;
     }
     if (!replaced.has(event.id)) own.set(event.task_id, steps.get(key));
   }
@@ -829,7 +838,7 @@ function renderMessages(reveal) {
     const head = el("div", null, "bubble-head");
     head.append(
       personLabel("b", m, m.sender),
-      el("small", date(m.platform_ts || m.received)),
+      el("small", date(clockValue(m))),
     );
     node.append(head);
     const reply = sourceMessage(m.reply_to);
@@ -944,7 +953,7 @@ function originalMessage(msg) {
   fold.append(
     el("summary", "原文与消息标识"),
     el("p", msg.text, "original"),
-    el("p", msg.id + " · " + date(msg.platform_ts || msg.received), "meta"),
+    el("p", msg.id + " · " + date(clockValue(msg)), "meta"),
   );
   const sender = el("p", "发送者 ", "meta");
   sender.append(personLabel("span", msg, msg.sender));
@@ -967,9 +976,9 @@ function inspectMessage(parent, msg, batch, receipt) {
   }
   for (const edge of all("sources").filter((s) => s.message_id === msg.id)) {
     const event = index.events.get(edge.event_id);
-    if (!event || event.run_id || !eventVisible(event, state.time)) continue;
+    if (!event || event.origin === "dispatch" || !eventVisible(event, state.time)) continue;
     const item = el("div", null, "history");
-    item.append(el("small", "事件来源 · " + date(event.created)),
+    item.append(el("small", (event.origin === "work" ? "工作记录依据" : "关联事件") + " · " + date(event.created)),
       linkTask(event.task_id, { time: event.created }), el("p", event.body));
     parent.append(item);
   }
@@ -1007,10 +1016,8 @@ function inspectMessage(parent, msg, batch, receipt) {
       el("small", kindName(act.kind)),
       linkTask(act.task_id, receiptScope(receipt)),
     );
-    const event = byId("events", act.event_id);
-    if (event) card.append(el("p", event.body));
-    for (const s of all("sources").filter((s) => s.event_id === act.event_id))
-      card.append(linkMessage(s.message_id));
+    for (const id of index.eventSources.get(act.event_id) || [])
+      card.append(linkMessage(id));
     parent.append(card);
   }
 }
@@ -1037,11 +1044,57 @@ function notes(parent, kind, id) {
     );
 }
 function appendEvidence(card, event) {
+  const linked = new Set();
   for (const item of event.evidence || []) {
     const evidence = el("p", "依据 · " + (item.label || item.kind) + " ", "meta");
-    evidence.append(el("code", item.ref));
+    if (item.kind === "message" && sourceMessage(item.ref)) {
+      evidence.append(linkMessage(item.ref));
+      linked.add(item.ref);
+    } else evidence.append(el("code", item.ref));
     card.append(evidence);
   }
+  for (const id of index.eventSources.get(event.id) || []) {
+    if (linked.has(id)) continue;
+    const reference = el("p", "引用原文 · ", "meta");
+    reference.append(linkMessage(id));
+    card.append(reference);
+  }
+}
+function timelineRows(taskId, scope) {
+  const rows = [];
+  for (const event of all("events")) {
+    if (event.task_id !== taskId || !eventVisible(event, scope)) continue;
+    const sources = index.eventSources.get(event.id) || [];
+    if (event.origin === "dispatch" && sources.length) {
+      for (const id of sources) {
+        const message = sourceMessage(id);
+        rows.push({ event, id, message, time: clockValue(message) });
+      }
+    } else rows.push({ event, time: timestamp(event.created) });
+  }
+  return rows.sort((a, b) => (b.time?.getTime() ?? -Infinity) - (a.time?.getTime() ?? -Infinity)
+    || b.event.seq - a.event.seq || (b.message?.seq ?? 0) - (a.message?.seq ?? 0));
+}
+function timelineCard(row, sessions) {
+  const { event, message, time } = row;
+  const card = el("div", null, "history timeline-entry");
+  card.dataset.event = event.id;
+  const header = el("div", null, "bubble-head");
+  if (event.origin === "dispatch") {
+    if (message) {
+      header.append(personLabel("b", message, message.sender), el("small", date(time)));
+      card.append(header, linkMessage(message.id, true));
+    } else card.append(el("p", row.id ? "无法读取原文 · " + row.id : "没有关联原文", "muted"));
+  } else {
+    header.append(el("b", event.actor || "未知记录者"), el("small", "登记于 " + date(time)));
+    const label = { work: "工作记录", subtask: "创建子任务", correction: "人工更正" }[event.origin];
+    card.append(header, el("small", [label, event.kind].filter(Boolean).join(" · "), "meta"), el("p", event.body));
+    const session = event.daisy_session_id && sessions?.find(s => s.daisy_session_id === event.daisy_session_id);
+    if (session) card.append(el("small", session.source_agent + " · " + session.session_id, "meta"));
+    appendEvidence(card, event);
+  }
+  if (event.supersedes) card.append(el("small", "更正自 " + event.supersedes));
+  return card;
 }
 function taskDetail(parent, row, asOf = null) {
   parent.append(
@@ -1056,23 +1109,13 @@ function taskDetail(parent, row, asOf = null) {
   if (row.goal) section(parent, "任务目标").append(el("p", row.goal));
   if (row.acceptance) section(parent, "验收条件").append(el("p", row.acceptance));
   const events = section(parent, "事件与原话");
-  const relevant = all("events").filter(
-    (e) => e.task_id === row.id && eventVisible(e, asOf),
-  );
-  for (const ev of [...relevant].reverse()) {
-    const card = el("div", null, "history");
-    card.append(
-      el(
-        "small",
-        date(ev.created) + " · " + (ev.actor || "") + " · " + ev.kind,
-      ),
-      el("p", ev.body || ""),
-    );
-    for (const s of all("sources").filter((s) => s.event_id === ev.id))
-      card.append(linkMessage(s.message_id));
-    appendEvidence(card, ev);
-    if (ev.supersedes) card.append(el("small", "更正自 " + ev.supersedes));
-    if (asOf === null && can("corrections"))
+  const entries = timelineRows(row.id, asOf);
+  const shownActions = new Set();
+  for (const entry of entries) {
+    const ev = entry.event;
+    const card = timelineCard(entry, row.agent_sources);
+    if (asOf === null && can("corrections") && !shownActions.has(ev.id)) {
+      shownActions.add(ev.id);
       card.append(
         button(
           "更正事件归属",
@@ -1095,9 +1138,7 @@ function taskDetail(parent, row, asOf = null) {
                     ...data,
                     version: byId("tasks", data.task_id).version,
                     event_id: ev.id,
-                    sources: all("sources")
-                      .filter((s) => s.event_id === ev.id)
-                      .map((s) => s.message_id),
+                    sources: index.eventSources.get(ev.id) || [],
                   },
                   true,
                 ),
@@ -1105,9 +1146,10 @@ function taskDetail(parent, row, asOf = null) {
           "link",
         ),
       );
+    }
     events.append(card);
   }
-  if (!relevant.length) events.append(el("p", "该时点没有已登记事件", "muted"));
+  if (!entries.length) events.append(el("p", "该时点没有已登记事件", "muted"));
   if (asOf === null) {
     if (can("corrections"))
       parent.append(
@@ -1218,7 +1260,7 @@ function batchMessages(parent, batch, receipt) {
     const item = el("div", null, "msg batch-message");
     if (msg) {
       const head = el("div", null, "bubble-head");
-      head.append(personLabel("b", msg, msg.sender), el("small", date(msg.platform_ts || msg.received)));
+      head.append(personLabel("b", msg, msg.sender), el("small", date(clockValue(msg))));
       item.append(head);
     }
     if (member.message_id === state.focus) {
