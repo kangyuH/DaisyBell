@@ -46,8 +46,8 @@ function snapshot() {
       const existing = data.tasks.find((row) => row.id === id);
       const t = existing || task(id, "family-B", created);
       if (titles[id]) t.title = titles[id];
-      const e = { id: "e" + m.seq + "-" + i, task_id: id, run_id: r.id,
-        kind: existing ? "follow" : "create", created, body: "Update " + m.seq + " on " + id };
+      const e = { id: "e" + m.seq + "-" + i, task_id: id, origin: "dispatch", seq: data.events.length + 1,
+        kind: existing ? "follow" : "create", created };
       data.events.push(e);
       if (existing) {
         t.version++;
@@ -148,17 +148,17 @@ async function check(page) {
   await members.getByRole("button", { name: "A1 draft", exact: true }).click();
   const dialog = page.locator("#task-dialog");
   await dialog.getByRole("heading", { name: "A1 draft", exact: true }).waitFor();
-  assert.equal(await dialog.getByText("Update 1 on A1", { exact: true }).count(), 1);
-  assert.equal(await dialog.getByText("Update 4 on A1", { exact: true }).count(), 0);
+  assert.equal(await dialog.getByText("Message 1", { exact: true }).count(), 1);
+  assert.equal(await dialog.getByText("Message 4", { exact: true }).count(), 0);
   await dialog.getByRole("button", { name: "查看最新任务详情" }).click();
   await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
-  assert.equal(await dialog.getByText("Update 4 on A1", { exact: true }).count(), 1);
+  assert.equal(await dialog.getByText("Message 4", { exact: true }).count(), 1);
   await page.keyboard.press("Escape");
   assert.ok(await message.isVisible(), "task returns to the originating message");
   await page.keyboard.press("Escape");
   await one("A1").locator(".tree-title").click();
   await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
-  assert.equal(await dialog.getByText("Update 4 on A1", { exact: true }).count(), 1, "tree opens full history while replaying");
+  assert.equal(await dialog.getByText("Message 4", { exact: true }).count(), 1, "tree opens full history while replaying");
   await page.keyboard.press("Escape");
   await click("next");
   assert.deepEqual(await order(), rightFirst);
@@ -246,13 +246,80 @@ async function check(page) {
   assert.equal(await choice.inputValue(), "reuse");
 }
 
+function contentFixture() {
+  const data = snapshot();
+  const a1 = data.events.find(e => e.id === "e4-1");
+  data.sources.push({ event_id: a1.id, message_id: "m3" });
+  const early = data.messages.find(m => m.id === "m3");
+  early.sender = "sender-a";
+  early.platform_ts = "invalid";
+  const later = data.messages.find(m => m.id === "m4");
+  later.sender = "sender-b";
+  later.platform_ts = new Date(1200 * 1000).toISOString();
+  later.text = "Original message\n" + "Long text ".repeat(40) + "End";
+  data.display_names = [
+    { identity: "reader", chat_id: "fixture", id: "sender-a", name: "Casey" },
+    { identity: "reader", chat_id: "fixture", id: "sender-b", name: "Robin" },
+  ];
+  const records = [
+    { id: "work", origin: "work", kind: "follow", created: 1050, body: "Observation recorded",
+      evidence: [{kind:"message", ref:"m5", label:"Example reply"}] },
+    { id: "custom", origin: "work", kind: "sample-investigation", created: 1050, body: "Verification recorded" },
+    { id: "manual", origin: "correction", kind: "correct", created: 1900, supersedes: "work", body: "Corrected the reference" },
+  ];
+  for (const r of records) data.events.push({ ...r, task_id:"A1", actor:"recorder", seq:data.events.length + 1 });
+  data.sources.push({ event_id:"work", message_id:"m5" }, { event_id:"manual", message_id:"m6" });
+  data.permissions.push("corrections");
+  return data;
+}
+
+async function checkContent(page, fixture) {
+  await page.locator("#token").fill("synthetic");
+  await page.locator("#signin button").click();
+  await page.locator("#start").click();
+  await page.locator("#next").click();
+  await page.locator('#messages [data-message="m1"]').click();
+  const message = page.locator("#message-dialog");
+  await message.locator("#message-task").getByRole("button", {name:"A1 draft", exact:true}).click();
+  const dialog = page.locator("#task-dialog");
+  const rows = dialog.locator(".timeline-entry");
+  const eventIds = () => rows.evaluateAll(list => list.map(e => e.dataset.event));
+  // The work existed at the first receipt. The early m3 and m4 texts did
+  // not belong to A1 until its second dispatch event was committed.
+  assert.deepEqual(await eventIds(), ["custom", "work", "e1-0"]);
+  await dialog.getByRole("button", {name:"查看最新任务详情"}).click();
+  assert.deepEqual(await eventIds(), ["manual", "e4-1", "custom", "work", "e1-0", "e4-1"]);
+  const early = rows.last(), later = rows.nth(1), work = rows.nth(3);
+  assert.equal(await early.locator("b").textContent(), "Casey");
+  assert.equal(await later.locator("b").textContent(), "Robin");
+  const localDate = async secs => page.evaluate(s => new Date(s * 1000).toLocaleString("zh-CN", {
+    hour12:false, timeZone:"Asia/Shanghai",
+  }), secs);
+  assert.equal(await early.locator(".bubble-head small").textContent(), await localDate(300));
+  assert.equal(await later.locator(".bubble-head small").textContent(), await localDate(1200));
+  assert.equal(await later.locator("[data-message]").textContent(), fixture.messages.find(m => m.id === "m4").text);
+  assert.match(await work.innerText(), /登记于/);
+  assert.match(await work.innerText(), /工作记录 · follow/);
+  assert.match(await rows.nth(2).innerText(), /sample-investigation/);
+  assert.equal(await work.locator('[data-message="m5"]').count(), 1);
+  assert.match(await rows.first().innerText(), /人工更正/);
+  assert.match(await rows.first().innerText(), /Corrected the reference/);
+  assert.match(await rows.first().innerText(), /更正自 work/);
+  assert.equal(await rows.first().locator('[data-message="m6"]').count(), 1);
+  const dispatch = dialog.locator('.timeline-entry[data-event="e4-1"]');
+  assert.equal(await dispatch.getByRole("button", {name:"更正事件归属"}).count(), 1);
+  await later.locator("[data-message]").click();
+  assert.equal(await message.getAttribute("data-message"), "m4");
+  await page.keyboard.press("Escape");
+}
+
 async function main() {
   const browser = await chromium.launch({ channel: process.env.DAISY_BROWSER_CHANNEL });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(4000);
     const assets = path.resolve(__dirname, "../../daisy_ui");
-    const fixture = snapshot();
+    let fixture = snapshot();
     const requests = [], errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/*", async (route) => {
@@ -272,6 +339,9 @@ async function main() {
     await page.goto("http://daisy.test/");
     await check(page);
     assert.deepEqual(requests, ["/api/projects", "/api/projects/fixture/snapshot"]);
+    fixture = contentFixture();
+    await page.reload();
+    await checkContent(page, fixture);
     assert.deepEqual(errors, []);
     console.log("Tree activity browser regression passed on Chromium " + browser.version());
   } finally {

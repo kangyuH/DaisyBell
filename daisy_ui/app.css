@@ -613,6 +613,10 @@ details summary {
 .meta {
   margin: 4px 0;
 }
+.timeline-entry > .link {
+  display: block;
+  white-space: pre-wrap;
+}
 .history .bar {
   margin-bottom: 5px;
 }

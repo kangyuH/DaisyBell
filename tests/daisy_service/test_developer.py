@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from daisy_v2 import developer
-from daisy_v2.store import Problem, Store
+from daisy_v2.store import SCHEMA, Problem, Store
 
 
 class DeveloperTest(unittest.TestCase):
@@ -38,7 +38,15 @@ class DeveloperTest(unittest.TestCase):
         self.assertEqual(code, context.exception.code)
         return context.exception
 
-    def test_upgrade_keeps_preexisting_task_ids_history_and_dispatcher_sources(self):
+    def test_interrupted_schema_creation_does_not_leave_a_legacy_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.sqlite"
+            with patch("daisy_v2.store.SCHEMA", SCHEMA + "INVALID DDL;"):
+                with self.assertRaises(sqlite3.OperationalError):
+                    Store(path, self.projects)
+            Store(path, self.projects)
+
+    def test_opening_pre_v3_database_requires_offline_migration(self):
         old = self.path.parent / "before-developer.sqlite3"
         with sqlite3.connect(old) as db:
             db.executescript("""
@@ -52,15 +60,32 @@ class DeveloperTest(unittest.TestCase):
                 INSERT INTO events VALUES('event-old','one','old',NULL,'follow','Prior follow-up','dispatcher',1,NULL);
                 INSERT INTO task_history VALUES('one','old',2,'Existing task',NULL,'open','event-old',1);
             """)
-        self.store = Store(old, self.projects)
-        old_view = self.call("task_detail", dict(task_id="old"))
-        self.assertEqual(old_view["events"][0]["id"], "event-old")
-        self.assertEqual(old_view["version"], 2)
-        self.assertEqual(old_view["events"][0]["evidence"], [])
-        self.call("append_task_event", dict(self.append, task_id="old"))
+        original = old.read_bytes()
+        with self.assertRaisesRegex(ValueError, "migrat"):
+            Store(old, self.projects)
+        self.assertEqual(old.read_bytes(), original)
+
+    def test_work_records_preserve_kind_body_session_and_message_evidence(self):
+        self.store.ingest(dict(chat_id="room-one", identity="bot-one", message_id="m1", text="Count the trays"), ["one"])
+        source = self.call("attach_task_source", self.attach)
+        evidence = [dict(kind="message", ref="m1"), dict(kind="test", ref="tray-count")]
+        expected = {}
+        for kind in ("follow", "research", "sample-review"):
+            body = f"Work entry of type {kind}."
+            request = dict(self.append, kind=kind, body=body, evidence=evidence, request_key=kind)
+            result = self.call("append_task_event", request)
+            self.assertEqual(result, self.call("append_task_event", request))
+            expected[result["event_id"]] = (kind, body)
+        self.store = Store(self.path, self.projects)
+        detail = self.call("task_detail", dict(task_id="root"))
         snapshot = self.store.snapshot("one")
-        rows = [row for row in snapshot["task_history"] if row["task_id"] == "old"]
-        self.assertEqual([row["version"] for row in rows], [2, 3])
+        for events in (detail["events"], snapshot["events"]):
+            self.assertEqual({e["id"]: (e["kind"], e["body"]) for e in events}, expected)
+            for e in events:
+                self.assertEqual((e["origin"], e["actor"], e["daisy_session_id"], e["evidence"]),
+                                 ("work", "alice", source["daisy_session_id"], evidence))
+        self.assertEqual({(s["event_id"], s["message_id"]) for s in snapshot["sources"]},
+                         {(eid, "m1") for eid in expected})
 
     def test_seed_reads_and_pagination_never_attach(self):
         first = self.call("search_tasks", dict(query="milestone", limit=1))

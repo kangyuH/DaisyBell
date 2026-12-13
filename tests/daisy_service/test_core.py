@@ -286,10 +286,14 @@ class DomainTest(unittest.TestCase):
         self.assertEqual([], self.s.snapshot("example")["tasks"])
 
     def test_rerun_and_human_correction(self):
+        self.msg("m1")
         r = self.msg("m2", True)
         c = self.claim(r["run_id"])
         self.read(c)
-        rec = self.s.apply_decision(self.decision(c), c["session_token"])["receipt"]
+        decision = self.decision(c)
+        decision["actions"][0]["sources"] = ["m1", "m2"]
+        decision["dispositions"] = [dict(message_id=mid, actions=["a"]) for mid in ("m1", "m2")]
+        rec = self.s.apply_decision(decision, c["session_token"])["receipt"]
         tid = rec["actions"][0]["task_id"]
         event = rec["actions"][0]["event_id"]
         rr = {
@@ -302,15 +306,30 @@ class DomainTest(unittest.TestCase):
         self.assertNotEqual(c["run_id"], r2["run_id"])
         c2 = self.claim(r2["run_id"])
         self.read(c2)
-        dec = self.decision(c2)
-        dec["actions"] = [
-            {"ref": "a", "kind": "reuse", "event_id": event, "sources": ["m2"]}
-        ]
-        self.s.apply_decision(dec, c2["session_token"])
+        partial = self.decision(c2, extra="m1")
+        partial["actions"] = [dict(ref="a", kind="reuse", event_id=event, sources=["m2"])]
+        with self.assertRaisesRegex(Problem, "reused event sources differ"):
+            self.s.apply_decision(partial, c2["session_token"])
+        reused = dict(partial, dispositions=decision["dispositions"], actions=[
+            dict(ref="a", kind="reuse", event_id=event, sources=["m1", "m2"])])
+        reuse = self.s.apply_decision(reused, c2["session_token"])["receipt"]
+        self.assertEqual(reuse["actions"], [dict(ref="a", kind="reuse", event_id=event, task_id=tid)])
         self.assertEqual(1, len(self.s.snapshot("example")["events"]))
+        r3 = self.s.rerun("example", dict(rr, key="revise", instruction="Update the earlier judgment"), "reviewer")
+        c3 = self.claim(r3["run_id"])
+        self.read(c3)
+        correction = dict(reused, run_id=r3["run_id"], actions=[dict(
+            ref="a", kind="correct", event_id=event, task_id=tid, version=1, sources=["m1", "m2"],
+            body="Private revised judgment")])
+        corrected = self.s.apply_decision(correction, c3["session_token"])["receipt"]["actions"][0]["event_id"]
+        private = self.s.read_session("task_detail", dict(project="example", task_id=tid), c3["session_token"])
+        self.assertEqual([(e["id"], e["kind"], e["run_id"], e["body"]) for e in private["events"]],
+                         [(event, "create", c["run_id"], decision["actions"][0]["body"]),
+                          (corrected, "correct", r3["run_id"], "Private revised judgment")])
         correct = {
             "task_id": tid,
-            "version": 1,
+            "event_id": corrected,
+            "version": 2,
             "key": "fix",
             "body": "Correct title",
             "title": "Updated",
@@ -319,12 +338,19 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(
             one, self.s.human_write("corrections", "example", correct, "reviewer")
         )
-        self.assertEqual(2, one["version"])
+        self.assertEqual(3, one["version"])
         with self.assertRaises(Problem):
             self.s.human_write(
                 "corrections", "example", dict(correct, key="other"), "reviewer"
             )
-        self.assertEqual(2, len(self.s.snapshot("example")["task_history"]))
+        snapshot = self.s.snapshot("example")
+        self.assertEqual([(e["origin"], e["supersedes"]) for e in snapshot["events"]],
+                         [("dispatch", None), ("dispatch", event), ("correction", corrected)])
+        self.assertEqual(snapshot["events"][-1]["body"], "Correct title")
+        self.assertEqual([(h["version"], h["event_id"]) for h in snapshot["task_history"]],
+                         [(1, event), (2, corrected), (3, one["event_id"])])
+        self.assertEqual(self.q("dispatch_result", run_id=c["run_id"])["receipt"], rec)
+        self.assertNotIn("Private revised judgment", json.dumps(snapshot))
 
     def test_distinct_ingress_identity_and_history_scope(self):
         projects = {

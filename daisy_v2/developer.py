@@ -3,6 +3,7 @@
 import json
 from urllib.parse import quote
 
+from .events import PUBLIC_EVENTS
 from .store import Problem, allrows, digest, fail, ident, need, one, packed
 
 
@@ -44,14 +45,6 @@ def enrich_snapshot(db, project, data):
                     acceptance=spec["acceptance"] if spec else None, agent_sources=[])
     for source in _source_rows(db, project):
         tasks[source.pop("task_id")]["agent_sources"].append(source)
-    events = {ev["id"]: ev for ev in data["events"]}
-    for row in db.execute(
-        """SELECT d.event_id,d.evidence,d.source_id FROM developer_event_details d
-           JOIN events e ON e.id=d.event_id WHERE e.project=?""", (project,)
-    ):
-        events[row["event_id"]].update(
-            evidence=json.loads(row["evidence"]), daisy_session_id=row["source_id"]
-        )
 
 
 def _page(a, scope):
@@ -140,21 +133,25 @@ def _detail(db, a):
     for source in task["agent_sources"]:
         del source["task_id"]
     limit, before, prefix = _page(a, ["events", project, tid])
-    sql = """SELECT e.rowid AS position,e.*,d.evidence,d.source_id AS daisy_session_id
-             FROM events e LEFT JOIN developer_event_details d ON d.event_id=e.id
-             WHERE e.project=? AND e.task_id=?"""
+    sql = "SELECT e.seq AS position,e.* FROM (" + PUBLIC_EVENTS + ") e WHERE e.project=? AND e.task_id=?"
     params = [project, tid]
     if before is not None:
-        sql += " AND e.rowid<?"
+        sql += " AND e.seq<?"
         params.append(before)
-    rows = allrows(db, sql + " ORDER BY e.rowid DESC LIMIT ?", (*params, limit + 1))
+    rows = allrows(db, sql + " ORDER BY e.seq DESC LIMIT ?", (*params, limit + 1))
     events, cursor = _window(rows, limit, prefix)
     for event in events:
         event["evidence"] = json.loads(event["evidence"]) if event["evidence"] else []
-        event["sources"] = [row[0] for row in db.execute(
-            "SELECT message_id FROM sources WHERE project=? AND event_id=? ORDER BY rowid",
+        messages = allrows(
+            db, """SELECT m.id,m.seq,m.sender,m.platform_ts,m.received,m.text
+                   FROM sources s JOIN messages m ON m.project=s.project AND m.id=s.message_id
+                   WHERE s.project=? AND s.event_id=? ORDER BY s.rowid""",
             (project, event["id"]),
-        )]
+        )
+        event["sources"] = [message["id"] for message in messages]
+        if event["origin"] == "dispatch":
+            event["messages"] = messages
+            event["body"] = "\n".join(message["text"] for message in messages)
     outbound_messages = allrows(
         db,
         """SELECT outbox.message_id,outbox.chat_id,outbox.reply_to,outbox.actor,outbox.created_at
@@ -239,8 +236,10 @@ def _write(store, db, name, a, actor):
         db.execute("INSERT INTO tasks VALUES(?,?,?,?,1,'open')", (tid, project, title, parent["id"]))
         db.execute("INSERT INTO developer_task_specs VALUES(?,?,?,?)", (project, tid, goal, acceptance))
         _attach(db, project, tid, source["id"], now)
-        eid = store.log_event(db, project, tid, None, "create", goal, actor, now)
-        db.execute("INSERT INTO developer_event_details VALUES(?,?,?)", (eid, source["id"], "[]"))
+        eid = store.log_event(db, project, tid, "subtask", actor, now)
+        db.execute(
+            "INSERT INTO work_records VALUES(?,?,'create',NULL,'[]')", (eid, source["id"])
+        )
         return dict(task_id=tid, uri=task_uri(project, tid), parent_id=parent["id"], event_id=eid, version=1)
 
     task = _task(db, project, a.get("task_id"))
@@ -261,8 +260,10 @@ def _write(store, db, name, a, actor):
     messages = _check_evidence(db, project, evidence)
     changes = {"status": a["status"]} if "status" in a else {}
     store.update_task(db, project, task, changes)
-    eid = store.log_event(db, project, tid, None, kind, body, actor, now)
-    db.execute("INSERT INTO developer_event_details VALUES(?,?,?)", (eid, source["id"], packed(evidence)))
+    eid = store.log_event(db, project, tid, "work", actor, now)
+    db.execute(
+        "INSERT INTO work_records VALUES(?,?,?,?,?)", (eid, source["id"], kind, body, packed(evidence))
+    )
     db.executemany("INSERT INTO sources VALUES(?,?,?)", ((eid, project, mid) for mid in sorted(messages)))
     return dict(task_id=tid, event_id=eid, version=task["version"] + 1)
 
