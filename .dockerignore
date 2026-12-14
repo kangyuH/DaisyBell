@@ -18,3 +18,10 @@
 !daisy_agent/skills/
 !daisy_agent/skills/daisy-developer/
 !daisy_agent/skills/daisy-developer/SKILL.md
+!tools/
+tools/*
+!tools/bot-upload/
+tools/bot-upload/*
+!tools/bot-upload/go.mod
+!tools/bot-upload/go.sum
+!tools/bot-upload/*.go
