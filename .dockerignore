@@ -13,6 +13,7 @@
 !daisy_lark/gateway.py
 !daisy_lark/outbound.py
 !daisy_lark/diagnostics.py
+!daisy_lark/stream_upload.py
 !daisy_agent/
 !daisy_agent/skills/
 !daisy_agent/skills/daisy-developer/

@@ -5,12 +5,15 @@ import hmac
 import json
 import logging
 import os
+import re
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import developer_protocol as protocol
+from .deliveries import Deliveries, issue
+from .delivery_tools import delivery_tools
 from .sender_names import SenderNames
 from .store import Problem, Store, digest, fail, need, packed
 
@@ -293,6 +296,8 @@ for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
         "openWorldHint": tool_name == "send_message",
     }
 
+DEVELOPER_TOOLS.update(delivery_tools(spec))
+
 
 def tools_for(role):
     return DEVELOPER_TOOLS if role == "developer" else TOOLS
@@ -326,6 +331,7 @@ class Application:
         else:
             routes = member_routes()
         self.sender_names = SenderNames(self.store, routes)
+        self.deliveries = Deliveries(self)
         self.tokens = config["tokens"]
         if any(
             not t
@@ -427,6 +433,8 @@ class Application:
         verify_args(tool[1]["inputSchema"], args)
         project = args["project"]
         self.project(auth, project)
+        if name in ("prepare_delivery", "commit_delivery"):
+            return self.deliveries.call(auth["actor"], token, name, args)
         if name == "send_message":
             return self.send(project, auth["actor"], args)
         if auth["role"] == "developer":
@@ -531,6 +539,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate", "Bearer")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
+        if self.command == "PUT":
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
@@ -589,7 +599,9 @@ class Handler(BaseHTTPRequestHandler):
                 out = self.server.app.call(
                     auth, token, params.get("name"), params.get("arguments", {})
                 )
-                error = params.get("name") == "send_message" and "error" in out
+                error = params.get("name") in (
+                    "send_message", "prepare_delivery", "commit_delivery",
+                ) and "error" in out
             except Problem as ex:
                 detail = {"code": ex.code, "message": str(ex)}
                 if getattr(ex, "details", None):
@@ -613,6 +625,48 @@ class Handler(BaseHTTPRequestHandler):
             error["data"] = data
         return self.reply(status, {"jsonrpc": "2.0", "id": req.get("id"), "error": error})
 
+    def handle_expect_100(self):
+        if self.command == "PUT":
+            # Defer the interim response until the ticket is claimed.
+            return True
+        return super().handle_expect_100()
+
+    def put_attachment(self):
+        uploads = self.server.app.deliveries
+        uploads.check_enabled()
+        from daisy_lark.stream_upload import MAX_FILE_SIZE
+
+        auth = self.headers.get_all("Authorization", [])
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", auth[0]) if len(auth) == 1 else None
+        if not match:
+            raise issue("authorization", "invalid_ticket", "Provide an upload ticket.", 401)
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers
+                or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,18}", lengths[0])):
+            raise issue("upload", "invalid_length", "Provide one known-length regular file.", 400)
+        size = int(lengths[0])
+        if not 0 < size <= MAX_FILE_SIZE:
+            raise issue("upload", "invalid_size", f"File size must be 1 to {MAX_FILE_SIZE} bytes.", 413)
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or types[0].lower() != "application/octet-stream":
+            raise issue("upload", "invalid_type", "Send application/octet-stream.", 415)
+        if self.headers.get("Expect", "").lower() not in ("", "100-continue"):
+            raise issue("upload", "invalid_expect", "Unsupported expectation.", 417)
+
+        def acknowledge():
+            if self.headers.get("Expect", "").lower() == "100-continue":
+                self.send_response_only(100)
+                self.end_headers()
+
+        if not uploads.capacity.acquire(blocking=False):
+            raise issue("upload", "busy", "Wait and retry this upload.", 429, retryable=True)
+        try:
+            self.connection.settimeout(30)
+            response = uploads.upload(match[1], self.rfile, size, acknowledge)
+        finally:
+            uploads.capacity.release()
+        return self.reply(200, response)
+
     def serve(self):
         app = self.server.app
         path = unquote(urlsplit(self.path).path)
@@ -627,6 +681,12 @@ class Handler(BaseHTTPRequestHandler):
             )
             if origin not in allowed and not loopback:
                 fail("forbidden", "untrusted origin", 403)
+        if self.command == "PUT":
+            # A rejected body must never be treated as a subsequent request.
+            self.close_connection = True
+            if self.path != "/delivery/upload":
+                fail("not_found", "resource not found", 404)
+            return self.put_attachment()
         if self.command == "GET" and path == "/healthz":
             return self.reply(200, {"status": "ok"})
         if path != "/mcp" and not path.startswith("/api/"):
@@ -670,7 +730,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.serve()
         except Problem as ex:
-            self.reply(ex.status, {"error": {"code": ex.code, "message": str(ex)}})
+            error = dict(code=ex.code, message=str(ex))
+            if getattr(ex, "details", None):
+                error["details"] = ex.details
+            self.reply(ex.status, {"error": error})
         except (TypeError, ValueError, OverflowError, sqlite3.IntegrityError):
             self.reply(
                 400,
@@ -695,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
 
-    do_GET = do_POST = do_DELETE = handle_method
+    do_GET = do_POST = do_DELETE = do_PUT = handle_method
 
 
 class HTTPServer(ThreadingHTTPServer):

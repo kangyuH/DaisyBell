@@ -281,7 +281,7 @@ def send(
     db_path, *, project_id, identity, chat_id, actor, key, text=None, reply_to=None,
     task_id=None, markdown=False, mention_open_ids=None, msg_type=None, content=None,
     media=None, video_cover=None, attachment_keys=None, reply_in_thread=False,
-    dry_run=False, verify_reply=False, source=None, notify=None,
+    dry_run=False, verify_reply=False, source=None, notify=None, delivery_guard=None,
 ):
     executable, binding, identity_type = settings(identity, chat_id, "send")
     if not all(
@@ -336,6 +336,8 @@ def send(
                 return previous
         people = reply_mentions(binding, chat_id, source, notify) if text is not None else {}
         mentions = list(people)
+        if delivery_guard is not None:
+            delivery_guard(executable, binding, mentions)
     outbound = message_content(
         text=text, markdown=markdown, mentions=mentions, msg_type=msg_type, content=content,
         media=media, video_cover=video_cover, attachment_keys=attachment_keys,

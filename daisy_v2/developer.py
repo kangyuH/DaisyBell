@@ -116,7 +116,9 @@ def _search(db, a, actor):
     return dict(tasks=tasks, next_cursor=cursor)
 
 
-def _detail(db, a):
+def _detail(db, a, actor, now):
+    from .deliveries import history
+
     project = a["project"]
     task = _task(db, project, a.get("task_id"))
     tid = task["id"]
@@ -162,7 +164,8 @@ def _detail(db, a):
            ORDER BY outbox.rowid DESC""",
         (project, tid),
     )
-    return dict(task, events=events, outbound_messages=outbound_messages, next_cursor=cursor)
+    return dict(task, events=events, outbound_messages=outbound_messages, next_cursor=cursor,
+                deliveries=history(db, project, tid, actor, now))
 
 
 def reply_target(store, project, task_id, seq):
@@ -309,7 +312,7 @@ def call(store, name, args, actor):
         fail("forbidden", "project is outside authorization", 403)
     if name in ("search_tasks", "task_detail"):
         with store.connection() as db:
-            return _search(db, args, actor) if name == "search_tasks" else _detail(db, args)
+            return _search(db, args, actor) if name == "search_tasks" else _detail(db, args, actor, store.clock())
     if name not in ("attach_task_source", "append_task_event", "create_subtask"):
         fail("invalid_input", "unknown developer tool")
     key = need(args.get("request_key"), "request_key")

@@ -93,6 +93,7 @@ else:
         self.addCleanup(http.server_close)
         self.addCleanup(thread.join)
         self.addCleanup(http.shutdown)
+        self.http = http
         self.store = http.app.store
         url = f"http://127.0.0.1:{http.server_port}/mcp"
         self.developer = Client(url, "developer")

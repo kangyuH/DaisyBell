@@ -4,11 +4,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+
+import relay_image
 
 
 def docker(*args):
@@ -43,8 +46,11 @@ def exercise(image, root):
     data.mkdir()
     config = root / "config"
     config.mkdir()
+    shutil.copyfile(Path(__file__).with_name("relay_platform.py"), config / "sitecustomize.py")
+    (config / "token").write_text("example-token")
     project = "example"
     service = {
+        "delivery": {"enabled": True},
         "db": "/var/lib/daisy/ledger.sqlite3", "host": "0.0.0.0", "port": 8090,
         "projects": {project: {"identity": "example-bot", "chat_id": "room",
                                "mentions": ["example-bot"],
@@ -59,6 +65,8 @@ def exercise(image, root):
     (config / "platform.json").write_text(json.dumps({
         "executable": "/run/daisy/platform",
         "identities": {"example-bot": {"as": "bot", "chats": ["room"], "send": True,
+                                      "upload": {"app_id": "example", "tenant_id": "test",
+                                                 "token_file": "/run/daisy/token"},
                                       "profile": "example", "members_executable": "/run/daisy/members"}},
     }))
     members = config / "members"
@@ -77,9 +85,14 @@ def exercise(image, root):
         "import json, sys\n"
         "assert '+messages-reply' in sys.argv and '--reply-in-thread' in sys.argv\n"
         "assert sys.argv[sys.argv.index('--message-id')+1] == 'example-parent'\n"
-        "assert json.load(sys.stdin)['zh_cn']['content'][0] == [{'tag':'at','user_id':'ou_writer'}]\n"
-        "with open('/var/lib/daisy/calls', 'a') as calls: print('reply', file=calls)\n"
-        "print(json.dumps({'ok': True, 'data': {'message_id': 'example-reply'}}))\n"
+        "post = json.load(sys.stdin)\n"
+        "assert post['zh_cn']['content'][0] == [{'tag':'at','user_id':'ou_writer'}]\n"
+        "if 'files' in post:\n"
+        "    log, row, mid = 'attachment-calls', json.dumps(post['files']), 'example-attachments'\n"
+        "else:\n"
+        "    log, row, mid = 'calls', 'reply', 'example-reply'\n"
+        "with open('/var/lib/daisy/' + log, 'a') as calls: print(row, file=calls)\n"
+        "print(json.dumps({'ok': True, 'data': {'message_id': mid}}))\n"
     )
     transport.chmod(0o755)
     container = docker(
@@ -88,10 +101,29 @@ def exercise(image, root):
         "--tmpfs", "/tmp", "--publish", "127.0.0.1::8090",
         "--mount", f"type=bind,src={config},dst=/run/daisy,readonly",
         "--mount", f"type=bind,src={data},dst=/var/lib/daisy",
+        "--add-host", "open.feishu.cn:127.0.0.1", "--add-host", "accounts.feishu.cn:127.0.0.1",
+        "--env", "PYTHONPATH=/opt/daisy:/run/daisy",
         "--env", "DAISY_LARK_CONFIG=/run/daisy/platform.json", image,
     )
     try:
         url = ready(container)
+
+        def restart():
+            nonlocal url
+            docker("restart", container)
+            url = ready(container)
+            return url
+
+        def check_storage():
+            docker("exec", container, "python3", "-B", "-c", "import os; assert not os.listdir('/tmp')")
+            logs = subprocess.check_output(["docker", "logs", container], stderr=subprocess.STDOUT)
+            payloads = [logs] + [f.read_bytes() for f in data.iterdir() if f.is_file()]
+            for marker in (b"example\0binary" * 4, bytes(range(256)), b"example-token"):
+                assert all(marker not in payload for payload in payloads)
+
+        def peak_kib():
+            status = docker("exec", container, "cat", "/proc/1/status")
+            return int(next(row for row in status.splitlines() if row.startswith("VmHWM:")).split()[1])
 
         def mcp(method, params):
             return request(url, "/mcp", "developer", {
@@ -130,12 +162,12 @@ def exercise(image, root):
         assert not (data / "calls").exists()
         result = mcp("tools/call", send)
         assert not result.get("isError") and "example-reply" in result["content"][0]["text"]
-        docker("restart", container)
-        url = ready(container)
+        restart()
         assert request(url, "/api/events", "ingress", event)["run_id"] == run_id
         assert mcp("tools/call", send) == result
         assert request(url, directory, "operator")["entries"] == expected
         assert (data / "member-calls").read_text().splitlines() == ["lookup"]
+        relay_image.exercise(root, task, seq, mcp, url, restart, peak_kib, check_storage)
         assert (data / "calls").read_text().splitlines() == ["reply"]
     finally:
         docker("rm", "--force", container)
@@ -146,4 +178,4 @@ if __name__ == "__main__":
     parser.add_argument("image")
     with tempfile.TemporaryDirectory() as working:
         exercise(parser.parse_args().image, Path(working))
-    print("Packaged core passed HTTP, MCP, simulated reply and restart checks.")
+    print("Packaged core passed HTTP, MCP, streaming attachment, simulated reply and restart checks.")
