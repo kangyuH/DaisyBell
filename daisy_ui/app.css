@@ -526,8 +526,9 @@ small,
 .detail-dialog[open] {
   display: flex;
   flex-direction: column;
-  width: min(720px, 94vw);
-  height: min(680px, 86dvh);
+  width: min(980px, 94vw);
+  height: 900px;
+  max-height: 92dvh;
   padding: 0;
   overflow: hidden;
 }
@@ -613,9 +614,37 @@ details summary {
 .meta {
   margin: 4px 0;
 }
-.timeline-entry > .link {
-  display: block;
-  white-space: pre-wrap;
+.timeline-message {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 6px;
+  margin-right: -10px;
+}
+.timeline-text {
+  margin-top: 3px;
+  line-height: 1.6;
+}
+.message-jump {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #768a7f;
+}
+.message-jump::after {
+  content: "";
+  border-block: 5px solid transparent;
+  border-left: 7px solid currentColor;
+}
+.message-jump:hover,
+.message-jump:focus-visible {
+  background: var(--tint);
+  color: var(--accent);
+  outline-offset: -3px;
 }
 .history .bar {
   margin-bottom: 5px;

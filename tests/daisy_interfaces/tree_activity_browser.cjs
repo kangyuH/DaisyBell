@@ -127,6 +127,10 @@ async function check(page) {
   await page.locator("#token").fill("synthetic");
   await page.locator("#signin button").click();
   await page.locator("#workspace").waitFor();
+  assert.equal(await page.locator("#tree-time").inputValue(), "latest");
+  assert.equal(await page.locator("#next").isDisabled(), true);
+  assert.equal(await page.locator('#messages [aria-current="true"]').getAttribute("data-message"), "m12");
+  await page.locator("#tree-time").selectOption("history");
   await click("start");
   assert.deepEqual(await order(), rightFirst);
   assert.equal(await rows.locator("xpath=self::*[@data-heat or @data-descendant-heat]").count(), 0);
@@ -153,9 +157,10 @@ async function check(page) {
   await dialog.getByRole("button", { name: "查看最新任务详情" }).click();
   await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
   assert.equal(await dialog.getByText("Message 4", { exact: true }).count(), 1);
-  await page.keyboard.press("Escape");
-  assert.ok(await message.isVisible(), "task returns to the originating message");
-  await page.keyboard.press("Escape");
+  await page.mouse.click(4, 4);
+  assert.ok(!await dialog.isVisible() && await message.isVisible(), "outside click closes only the top dialog");
+  await page.mouse.click(4, 4);
+  assert.ok(!await message.isVisible(), "outside click also closes the message dialog");
   await one("A1").locator(".tree-title").click();
   await dialog.getByRole("heading", { name: "A1 renamed", exact: true }).waitFor();
   assert.equal(await dialog.getByText("Message 4", { exact: true }).count(), 1, "tree opens full history while replaying");
@@ -297,7 +302,20 @@ async function checkContent(page, fixture) {
   }), secs);
   assert.equal(await early.locator(".bubble-head small").textContent(), await localDate(300));
   assert.equal(await later.locator(".bubble-head small").textContent(), await localDate(1200));
-  assert.equal(await later.locator("[data-message]").textContent(), fixture.messages.find(m => m.id === "m4").text);
+  const text = later.locator(".timeline-text");
+  const jump = later.getByRole("button", {name: "查看消息 #4 详情"});
+  assert.equal(await text.textContent(), fixture.messages.find(m => m.id === "m4").text);
+  assert.ok(await text.evaluate(p => !p.closest("a, button") && getComputedStyle(p).textDecorationLine === "none"));
+  assert.equal(await jump.getAttribute("data-message"), "m4");
+  const box = await jump.boundingBox(), body = await text.boundingBox();
+  assert.ok(box.x >= body.x + body.width && box.width >= 40 && box.height >= 40);
+  await text.click();
+  assert.ok(await dialog.isVisible(), "reading the original does not navigate");
+  await page.mouse.move(body.x + 12, body.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(4, 4, {steps: 6});
+  await page.mouse.up();
+  assert.ok(await dialog.isVisible(), "dragging from the text onto the backdrop preserves the dialog");
   assert.match(await work.innerText(), /登记于/);
   assert.match(await work.innerText(), /工作记录 · follow/);
   assert.match(await rows.nth(2).innerText(), /sample-investigation/);
@@ -308,7 +326,7 @@ async function checkContent(page, fixture) {
   assert.equal(await rows.first().locator('[data-message="m6"]').count(), 1);
   const dispatch = dialog.locator('.timeline-entry[data-event="e4-1"]');
   assert.equal(await dispatch.getByRole("button", {name:"更正事件归属"}).count(), 1);
-  await later.locator("[data-message]").click();
+  await jump.click();
   assert.equal(await message.getAttribute("data-message"), "m4");
   await page.keyboard.press("Escape");
 }
