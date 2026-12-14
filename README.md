@@ -113,7 +113,20 @@ The authenticated project snapshot and `GET /api/projects/{project}/display-name
 
 ### Send or reply from a task
 
-The developer MCP tool `send_message` requires `project`, `task_id` and `key`. Select a configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings. The `sender` role uses the same tool with an optional `task_id`.
+For a developer replying to a message in a task, read `task_detail` and select the integer `seq` of the intended entry in `events[].messages[]`. Keep the project and task context. For example, to preview a reply to message 42:
+
+```json
+{"project":"sample","task_id":"T-1","reply_to":42,"text":"The report is ready.","dry_run":true}
+```
+
+- Daisy checks that the source still belongs to the task and resolves its original bot, chat and platform message. A thread reply quotes the selected message inside its thread. A regular quote stays a regular quote. Leave out binding overrides, `reply_in_thread`, `mention_open_ids` and native `content` for numeric replies.
+- Text automatically mentions the original user sender when identifiable. Only add `notify` for explicitly requested extra people, using exact display names. For example, `"notify":["Taylor"]` adds Taylor once. This requires a complete live member list via the source bot's `members_executable`. Both preview and send reject missing or ambiguous names. Separate media replies use the same sequence without mentions.
+- Check `source_seq`, `mentions` and the resolved destination in the preview. After authorization, repeat the input without `dry_run`. Identical numeric reply requests by the same actor share a generated request key. Supply an explicit stable `key` to distinguish a separate authorized delivery.
+- Tool errors expose a safe stage, reason, suggested action and available Feishu error code or log ID in `error.details`. A send with uncertain delivery retains an `unknown` receipt. Verify delivery before taking any further action. Never change identities automatically.
+
+### New messages and legacy requests
+
+New messages and legacy string-ID replies from developers require `project`, `task_id` and `key`. Select a configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings. The `sender` role retains its string-ID interface with an optional `task_id`.
 
 - Use `text` with optional `markdown: true` and `mention_open_ids` for a text or Markdown message.
 - Use `msg_type` and a `content` JSON object for a native Feishu message. Types include `post` for localized rich text, `interactive` for cards, `share_chat` and `share_user` for name cards, and `image`, `file`, `audio` or `media` with Feishu resource keys. A card action that submits data to a server requires a configured Feishu callback handler.

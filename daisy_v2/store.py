@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS lark_outbox (
  project TEXT,request_key TEXT,fingerprint TEXT NOT NULL,actor TEXT NOT NULL,
  identity TEXT NOT NULL,chat_id TEXT NOT NULL,reply_to TEXT,status TEXT NOT NULL,
  message_id TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(project,request_key));
+CREATE TABLE IF NOT EXISTS lark_outbox_errors (
+ project TEXT NOT NULL,request_key TEXT NOT NULL,diagnostic TEXT NOT NULL,
+ PRIMARY KEY(project,request_key),
+ FOREIGN KEY(project,request_key) REFERENCES lark_outbox(project,request_key));
 CREATE TABLE IF NOT EXISTS lark_outbox_tasks (
  project TEXT NOT NULL,request_key TEXT NOT NULL,task_id TEXT NOT NULL,
  PRIMARY KEY(project,request_key),

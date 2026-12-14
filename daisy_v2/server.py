@@ -95,6 +95,19 @@ def spec(roles, description, required, **props):
 
 def send_spec(role, description, required):
     roles, tool = spec(role, description, required, **SEND_FIELDS)
+    if role == "developer":
+        schema = tool["inputSchema"]
+        schema["properties"].update(
+            reply_to={"type": ["integer", "string"], "description":
+                      "Use the integer events[].messages[].seq from task_detail. Daisy selects the "
+                      "source bot, chat, reply mode and sender mention. String IDs are legacy."},
+            notify={**STRINGS, "description": "Extra people explicitly requested, by exact chat display name."},
+            key={**STRING, "description": "Optional for integer replies. Reuse for retries."},
+        )
+        schema["anyOf"] = [
+            {"required": ["key"]},
+            {"required": ["reply_to"], "properties": {"reply_to": {"type": "integer", "minimum": 1}}},
+        ]
     tool["inputSchema"]["oneOf"] = [
         {"required": ["text"]},
         {"required": ["msg_type", "content"]},
@@ -245,7 +258,7 @@ DEVELOPER_TOOLS = {
         query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
     ),
     "task_detail": spec(
-        "developer", "Read the current task, hierarchy, evidence, events, sources and outbound messages.",
+        "developer", "Read the task and evidence. Use events[].messages[].seq to reply to that message.",
         "task_id", task_id=STRING, **PAGE,
     ),
     "attach_task_source": spec(
@@ -267,9 +280,10 @@ DEVELOPER_TOOLS = {
     ),
     "send_message": send_spec(
         "developer",
-        "Send, reply or preview a Feishu message on behalf of a project task. "
-        "Uses a send-enabled project binding and registers delivery to task_id. Reuse key on retry.",
-        "task_id key",
+        "Reply to a task source with its numeric reply_to and text. Do not supply routing or open IDs. "
+        "Only add notify for explicitly requested extra people. Use dry_run to preview. "
+        "New messages and legacy sends require key.",
+        "task_id",
     ),
 }
 for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
@@ -294,7 +308,8 @@ def verify_args(schema, args):
     types = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}
     for name, value in args.items():
         kind = schema["properties"][name]["type"]
-        if type(value) is not types[kind]:
+        choices = kind if isinstance(kind, list) else [kind]
+        if not any(type(value) is types[option] for option in choices):
             fail("invalid_input", f"{name}: expected {kind}")
 
 
@@ -360,17 +375,30 @@ class Application:
         try:
             return getattr(gateway, name)(**args)
         except gateway.LarkError as exc:
-            fail("platform_error", str(exc), getattr(exc, "status", 502))
+            error = Problem("platform_error", str(exc), exc.status)
+            error.details = exc.details
+            raise error from exc
 
     def send(self, project, actor, a):
         task_id = need(a["task_id"], "task_id") if "task_id" in a else None
-        target = self.store.send_args(
-            project,
-            a.get("binding_chat_id"),
-            a.get("reply_to"),
-            a.get("binding_identity"),
-            task_id=task_id,
-        )
+        if type(a.get("reply_to")) is int:
+            from .developer import reply_target
+
+            if a.keys() & {"binding_chat_id", "binding_identity", "reply_in_thread", "mention_open_ids", "content"}:
+                fail("invalid_input", "Use text or media with a message seq. Daisy selects routing and mentions")
+            target = reply_target(self.store, project, task_id, a["reply_to"])
+            target["notify"] = a.get("notify", [])
+            if "key" not in a:
+                intent = {k: v for k, v in a.items() if k != "dry_run"}
+                a = dict(a, key="reply-" + digest(packed([actor, intent])))
+        else:
+            if "notify" in a:
+                fail("invalid_input", "notify requires a numeric reply_to from task_detail")
+            target = self.store.send_args(
+                project, a.get("binding_chat_id"), a.get("reply_to"),
+                a.get("binding_identity"), task_id=task_id,
+            )
+            target["reply_in_thread"] = a.get("reply_in_thread", False)
         return self.gateway_call(
             "send",
             dict(
@@ -387,7 +415,6 @@ class Application:
                 media=a.get("media"),
                 video_cover=a.get("video_cover"),
                 attachment_keys=a.get("attachment_keys"),
-                reply_in_thread=a.get("reply_in_thread", False),
                 dry_run=a.get("dry_run", False),
                 **target,
             ),
@@ -562,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = self.server.app.call(
                     auth, token, params.get("name"), params.get("arguments", {})
                 )
-                error = False
+                error = params.get("name") == "send_message" and "error" in out
             except Problem as ex:
                 detail = {"code": ex.code, "message": str(ex)}
                 if getattr(ex, "details", None):
