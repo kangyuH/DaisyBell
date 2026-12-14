@@ -24,9 +24,10 @@ MEDIA_FIELDS = {
 
 
 class LarkError(ValueError):
-    def __init__(self, status, message):
+    def __init__(self, status, message, details=None):
         super().__init__(message)
         self.status = status
+        self.details = details
 
 
 @dataclass

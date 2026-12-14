@@ -149,8 +149,9 @@ def _detail(db, a):
             (project, event["id"]),
         )
         event["sources"] = [message["id"] for message in messages]
-        if event["origin"] == "dispatch":
+        if messages or event["origin"] == "dispatch":
             event["messages"] = messages
+        if event["origin"] == "dispatch":
             event["body"] = "\n".join(message["text"] for message in messages)
     outbound_messages = allrows(
         db,
@@ -162,6 +163,38 @@ def _detail(db, a):
         (project, tid),
     )
     return dict(task, events=events, outbound_messages=outbound_messages, next_cursor=cursor)
+
+
+def reply_target(store, project, task_id, seq):
+    """Resolve only a current source of this task, under its original binding."""
+    if not 0 < seq < 2**63:
+        fail("invalid_input", "reply_to must be a positive message seq from task_detail")
+    with store.connection() as db:
+        row = one(db, """
+            SELECT m.identity,m.chat_id,m.topic_id,m.sender,p.platform_id,d.root_id,n.name
+            FROM messages m
+            JOIN platform_messages p ON p.project=m.project AND p.identity=m.identity
+                                    AND p.canonical_id=m.id
+            LEFT JOIN message_details d ON d.project=m.project AND d.id=m.id
+            LEFT JOIN sender_names n ON n.project=m.project AND n.identity=m.identity
+                                    AND n.chat_id=m.chat_id AND n.id=m.sender
+            WHERE m.project=? AND m.seq=? AND EXISTS (
+                SELECT 1 FROM sources s JOIN events e ON e.project=s.project AND e.id=s.event_id
+                WHERE s.project=m.project AND s.message_id=m.id AND e.task_id=?
+                AND NOT EXISTS (SELECT 1 FROM events newer WHERE newer.supersedes=e.id)
+            )""", (project, seq, task_id), "Active source message seq for this task (refresh task_detail)")
+    identity, chat = row["identity"], row["chat_id"]
+    match = store.bindings.get((identity, chat))
+    if not match or match[0] != project:
+        fail("invalid_binding", "Source chat and bot are no longer bound to this project")
+    # Ingress also groups ordinary quoted replies under root_id when there is no thread_id.
+    topic = row["topic_id"]
+    threaded = bool(topic and topic != row["root_id"] and not topic.startswith("om_"))
+    sender = row["sender"]
+    if sender in match[1].get("mentions", []) or sender == identity:
+        sender = None
+    return dict(identity=identity, chat_id=chat, reply_to=row["platform_id"],
+                reply_in_thread=threaded, source=dict(seq=seq, sender=sender, name=row["name"]))
 
 
 def _source(db, project, actor, a):

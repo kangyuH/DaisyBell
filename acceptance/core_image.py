@@ -68,14 +68,16 @@ def exercise(image, root):
         "assert '+chat-members-list' in sys.argv and sys.argv[sys.argv.index('--profile') + 1] == 'example'\n"
         "with open('/var/lib/daisy/member-calls', 'a') as log: print('lookup', file=log)\n"
         "print(json.dumps({'ok': True, 'data': {'chat_id': 'room', 'bots': [], "
-        "'users': [{'member_id': 'person', 'name': 'Example sender'}]}}))\n"
+        "'users': [{'member_id': 'ou_writer', 'name': 'Example sender'}]}}))\n"
     )
     members.chmod(0o755)
     transport = config / "platform"
     transport.write_text(
         "#!/usr/bin/python3 -B\n"
         "import json, sys\n"
-        "assert '+messages-reply' in sys.argv and sys.stdin.read()\n"
+        "assert '+messages-reply' in sys.argv and '--reply-in-thread' in sys.argv\n"
+        "assert sys.argv[sys.argv.index('--message-id')+1] == 'example-parent'\n"
+        "assert json.load(sys.stdin)['zh_cn']['content'][0] == [{'tag':'at','user_id':'ou_writer'}]\n"
         "with open('/var/lib/daisy/calls', 'a') as calls: print('reply', file=calls)\n"
         "print(json.dumps({'ok': True, 'data': {'message_id': 'example-reply'}}))\n"
     )
@@ -102,21 +104,30 @@ def exercise(image, root):
         resource = mcp("resources/read", {"uri": "skill://daisy-developer/SKILL.md"})
         assert "name: daisy-developer" in resource["contents"][0]["text"]
         event = {"identity": "example-bot", "chat_id": "room", "topic_id": "topic",
-                 "sender": "person", "message_id": "example-parent", "text": "Example", "mentions": ["example-bot"]}
+                 "sender": "ou_writer", "message_id": "example-parent", "text": "Example", "mentions": ["example-bot"]}
         run_id = request(url, "/api/events", "ingress", event)["run_id"]
         assert run_id
         directory = "/api/projects/example/display-names"
-        expected = [{"identity": "example-bot", "chat_id": "room", "id": "person", "name": "Example sender"}]
+        expected = [{"identity": "example-bot", "chat_id": "room", "id": "ou_writer", "name": "Example sender"}]
         for _ in range(60):
             if request(url, directory, "operator")["entries"] == expected:
                 break
             time.sleep(0.1)
         else:
             raise RuntimeError("Packaged member lookup did not persist the sender name")
-        send = {"name": "send_message", "arguments": {
-            "project": project, "task_id": "T-1", "binding_chat_id": "room",
-            "reply_to": "example-parent", "key": "example-key", "text": "Example reply",
-        }}
+        task = {"project": project, "task_id": "T-1"}
+        linked = mcp("tools/call", {"name": "append_task_event", "arguments": {
+            **task, "kind": "progress", "body": "Review example", "request_key": "link",
+            "source_agent": "test", "session_id": "sample",
+            "evidence": [{"kind": "message", "ref": event["message_id"]}],
+        }})
+        assert not linked["isError"]
+        detail = mcp("tools/call", {"name": "task_detail", "arguments": task})["structuredContent"]
+        seq = detail["events"][0]["messages"][0]["seq"]
+        send = {"name": "send_message", "arguments": dict(task, reply_to=seq, text="Example reply")}
+        preview = mcp("tools/call", dict(send, arguments=dict(send["arguments"], dry_run=True)))
+        assert preview["structuredContent"]["mentions"] == ["Example sender"]
+        assert not (data / "calls").exists()
         result = mcp("tools/call", send)
         assert not result.get("isError") and "example-reply" in result["content"][0]["text"]
         docker("restart", container)

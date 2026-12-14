@@ -7,9 +7,10 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 
 class MCPError(Exception):
-    def __init__(self, code, message=""):
+    def __init__(self, code, message="", details=None):
         super().__init__(message or str(code))
         self.code = str(code)
+        self.details = details
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -77,5 +78,5 @@ class Client:
                 raise MCPError("protocol") from exc
         if result.get("isError"):
             error = payload.get("error", {})
-            raise MCPError(error.get("code", "domain"), error.get("message", ""))
+            raise MCPError(error.get("code", "domain"), error.get("message", ""), error.get("details"))
         return payload

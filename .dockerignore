@@ -11,6 +11,8 @@
 !daisy_lark/
 !daisy_lark/__init__.py
 !daisy_lark/gateway.py
+!daisy_lark/outbound.py
+!daisy_lark/diagnostics.py
 !daisy_agent/
 !daisy_agent/skills/
 !daisy_agent/skills/daisy-developer/

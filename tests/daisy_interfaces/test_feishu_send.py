@@ -4,11 +4,13 @@ import base64
 import json
 import os
 import socket
+import subprocess
 import sqlite3
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -40,7 +42,18 @@ for flag in ("--image", "--file", "--audio", "--video", "--video-cover"):
             media[flag] = base64.b64encode(Path(value).read_bytes()).decode()
 with open(os.environ["FAKE_SEND_LOG"], "a") as log:
     print(json.dumps({"args": args, "stdin": stdin, "media": media}), file=log)
-if args[:2] == ["api", "GET"]:
+if os.environ.get("FAKE_FEISHU_ERROR"):
+    code = int(os.environ["FAKE_FEISHU_ERROR"])
+    print(json.dumps({"ok": False, "error": {"code": code, "message": "sensitive",
+                      "log_id": "sensitive", "token": "sensitive"}}),
+          file=sys.stderr if code == 230002 else sys.stdout)
+    raise SystemExit(0 if code == 403 else 1)
+if args[:2] == ["im", "+chat-members-list"]:
+    people = [("writer", "Writer"), ("taylor", "Taylor"), ("first", "Duplicate"), ("second", "Duplicate")]
+    print(json.dumps({"ok": True, "data": {"chat_id": "room", "has_more": bool(os.getenv("PARTIAL_ROSTER")),
+        "users": [{"member_id": "ou_" + uid, "name": name} for uid, name in people],
+        "bots": [{"member_id": "ou_robot", "name": "Robot"}]}}))
+elif args[:2] == ["api", "GET"]:
     message_id = args[2].rsplit("/", 1)[-1]
     if message_id == "om_unavailable":
         raise SystemExit(1)
@@ -101,7 +114,7 @@ else:
         return [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
 
     def outbox_count(self):
-        with sqlite3.connect(self.db_path) as db:
+        with closing(sqlite3.connect(self.db_path)) as db:
             return db.execute("SELECT COUNT(*) FROM lark_outbox").fetchone()[0]
 
     def test_preview_then_send_native_post_with_attachments(self):
@@ -251,6 +264,178 @@ else:
         with self.assertRaisesRegex(MCPError, "lookup is disabled"):
             self.send(key="disabled", text="Sample", reply_to="om_unrecorded")
         self.assertEqual(self.records(), records)
+
+    def source(self, mid="om_note", *, sender="ou_writer", **fields):
+        self.store.ingest(dict(identity="robot", chat_id="room", message_id=mid,
+                               sender=sender, text="Question", **fields), ["sample"])
+        self.developer.call("append_task_event", project="sample", task_id="T-1",
+                            kind="progress", body="Source", source_agent="test", session_id="session",
+                            request_key=mid, evidence=[{"kind": "message", "ref": mid}])
+        detail = self.developer.call("task_detail", project="sample", task_id="T-1")
+        return detail["events"][0]["messages"][0]["seq"]
+
+    def test_reply_by_seq_selects_source_binding_and_exact_thread_message(self):
+        seq = self.source(topic_id="omt_discussion", root_id="om_root", mentions=["ou_another"])
+        self.store.bindings["other", "second"] = ("sample", {"identity": "other", "chat_id": "second"})
+        self.store.save_sender_names("sample", "robot", "room", {"ou_writer": "Writer"})
+        args = dict(reply_to=seq, text="Here is the report", attachment_keys=["file_report"])
+        preview = self.send(**args, dry_run=True)
+        self.assertEqual(preview["source_seq"], seq)
+        self.assertEqual(preview["mentions"], ["Writer"])
+        self.assertTrue(preview["reply_verified"])
+        self.assertTrue(preview["reply_in_thread"])
+        self.assertEqual((preview["binding_identity"], preview["chat_id"]), ("robot", "room"))
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.outbox_count(), 0)
+
+        sent = self.send(**args)
+        self.assertEqual(sent["status"], "sent")
+        self.assertEqual(sent["request_id"], preview["request_id"])
+        self.assertEqual(self.send(**args), sent)
+        record, = self.records()
+        self.assertEqual(record["args"][:5], ["im", "+messages-reply", "--message-id", "om_note",
+                                              "--reply-in-thread"])
+        self.assertEqual(record["args"][-4:], ["--as", "bot", "--profile", "sample"])
+        post = json.loads(record["stdin"])
+        self.assertEqual(post["zh_cn"]["content"][0], [{"tag": "at", "user_id": "ou_writer"}])
+        self.assertEqual(post["files"], [{"key": "file_report"}])
+        detail = self.developer.call("task_detail", project="sample", task_id="T-1")
+        self.assertEqual(detail["outbound_messages"][0]["reply_to"], "om_note")
+
+    def test_same_platform_id_in_two_bindings_uses_only_selected_source(self):
+        first = self.source()
+        self.store.bindings["second", "another"] = ("sample", {"identity": "second", "chat_id": "another"})
+        self.store.ingest(dict(identity="second", chat_id="another", message_id="om_note",
+                               sender="ou_second", text="Other"), ["sample"])
+        with self.store.connection() as db:
+            mid, seq = db.execute("SELECT id,seq FROM messages WHERE identity='second'").fetchone()
+        self.assertNotEqual(mid, "om_note")
+        with self.assertRaises(MCPError):
+            self.send(reply_to=seq, text="Before linking")
+        self.developer.call("append_task_event", project="sample", task_id="T-1", kind="progress",
+                            source_agent="test", session_id="session", request_key="other",
+                            body="Other", evidence=[{"kind": "message", "ref": mid}])
+        cfg = json.loads(self.config.read_text())
+        cfg["identities"]["second"] = dict(cfg["identities"]["robot"], profile="second", chats=["another"])
+        self.config.write_text(json.dumps(cfg))
+        for selected, profile, sender in [(first, "sample", "ou_writer"), (seq, "second", "ou_second")]:
+            self.send(reply_to=selected, text="Reply")
+            record = self.records()[-1]
+            self.assertEqual(record["args"][-1], profile)
+            self.assertEqual(record["args"][3], "om_note")
+            self.assertEqual(json.loads(record["stdin"])["zh_cn"]["content"][0][0]["user_id"], sender)
+        self.assertEqual(self.outbox_count(), 2)
+
+    def test_plain_reply_quote_fallback_and_bot_messages(self):
+        for i, extra in enumerate([{}, {"topic_id": "om_root", "root_id": "om_root"}]):
+            seq = self.source(f"om_{i}", sender="cli_app", **extra)
+            preview = self.send(reply_to=seq, text="Reply", dry_run=True)
+            self.assertEqual(preview["mentions"], [])
+            self.assertFalse(preview["reply_in_thread"])
+            self.assertEqual(preview["msg_type"], "text")
+        self.store.bindings["robot", "room"][1]["mentions"] = ["ou_self"]
+        seq = self.source("om_self", sender="ou_self", topic_id="omt_room")
+        self.assertEqual(self.send(reply_to=seq, text="Reply", dry_run=True)["mentions"], [])
+        self.send(reply_to=seq, msg_type="file", media={"key": "file_report"})
+        self.assertIn("--reply-in-thread", self.records()[0]["args"])
+
+    def test_notify_uses_exact_names_in_bot_roster_and_deduplicates(self):
+        self.set_binding(members_executable=str(self.platform))
+        seq = self.source()
+        args = dict(reply_to=seq, text="Report", notify=["Taylor", "Writer", "Taylor"])
+        preview = self.send(**args, dry_run=True)
+        self.assertEqual(preview["mentions"], ["Writer", "Taylor"])
+        self.assertEqual(self.outbox_count(), 0)
+        sent = self.send(**args)
+        with patch.dict(os.environ, {"PARTIAL_ROSTER": "1"}):
+            self.assertEqual(self.send(**args), sent)
+        lookup, confirm, reply = self.records()
+        self.assertEqual(lookup["args"][:4], ["im", "+chat-members-list", "--chat-id", "room"])
+        self.assertEqual(lookup["args"][-4:], ["--as", "bot", "--profile", "sample"])
+        self.assertEqual(lookup["args"], confirm["args"])
+        self.assertEqual(json.loads(reply["stdin"])["zh_cn"]["content"][0], [
+            {"tag": "at", "user_id": "ou_writer"}, {"tag": "at", "user_id": "ou_taylor"},
+        ])
+
+    def test_notify_stops_for_missing_ambiguous_bot_or_incomplete_roster(self):
+        seq = self.source()
+        with self.assertRaisesRegex(MCPError, "lookup is disabled"):
+            self.send(reply_to=seq, text="Report", notify=["Taylor"])
+        self.set_binding(members_executable=str(self.platform))
+        for name, reason in [("Duplicate", "ambiguous"), ("Other", "not found"),
+                             ("Robot", "not found"), ("", "nonempty"), (34, "nonempty")]:
+            with self.subTest(name=name), self.assertRaisesRegex(MCPError, reason):
+                self.send(reply_to=seq, text="Report", notify=[name])
+        with patch.dict(os.environ, {"PARTIAL_ROSTER": "1"}), self.assertRaises(MCPError) as caught:
+            self.send(reply_to=seq, text="Report", notify=["Taylor"])
+        self.assertEqual(caught.exception.details["stage"], "members")
+        self.assertEqual(self.outbox_count(), 0)
+        self.assertTrue(all(r["args"][1] == "+chat-members-list" for r in self.records()))
+
+    def test_seq_rejects_unrelated_sources_overrides_and_personal_fallback(self):
+        self.store.ingest(dict(identity="robot", chat_id="room", message_id="om_unlinked",
+                               text="Unrelated"), ["sample"])
+        seq = self.source()
+        for extra in ({"reply_to": seq - 1}, {"reply_to": seq + 1}, {"reply_to": 2**63},
+                      {"reply_to": True}, {"reply_to": "om_note"}, {"binding_chat_id": "room"},
+                      {"binding_identity": "robot"}, {"reply_in_thread": True},
+                      {"mention_open_ids": ["ou_other"]}, {"content": {"text": "override"}}):
+            with self.subTest(extra=extra), self.assertRaises(MCPError):
+                self.send(**dict({"reply_to": seq, "text": "Report"}, **extra))
+        with self.assertRaises(MCPError):
+            self.sender.call("send_message", project="sample", reply_to=seq, text="Report", key="old")
+        self.set_binding(**{"as": "user"})
+        with self.assertRaisesRegex(MCPError, "source bot"):
+            self.send(reply_to=seq, text="Report")
+        self.set_binding()
+        with self.store.connection(True) as db:
+            db.execute("""INSERT INTO events(id,project,task_id,origin,actor,created,supersedes)
+                          SELECT 'correction',project,task_id,'correction','tester',1,id FROM events""")
+        with self.assertRaisesRegex(MCPError, "refresh task_detail"):
+            self.send(reply_to=seq, text="Report")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.outbox_count(), 0)
+
+    def test_cli_error_reaches_agent_without_raw_platform_data(self):
+        with patch.dict(os.environ, {"FAKE_FEISHU_ERROR": "99992354"}):
+            result = self.developer.rpc("tools/call", {"name": "send_message", "arguments": dict(
+                project="sample", task_id="T-1", reply_to="om_bad", text="Sample", key="verify")})
+        self.assertTrue(result["isError"])
+        self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
+        error = result["structuredContent"]["error"]
+        self.assertEqual(error["code"], "platform_error")
+        self.assertIn("99992354", error["message"])
+        self.assertIn("task_detail", error["message"])
+        self.assertEqual(error["details"]["stage"], "verify_reply")
+        self.assertEqual(error["details"]["reason"], "invalid_message_id")
+        self.assertEqual(error["details"]["platform_code"], 99992354)
+        self.assertNotIn("sensitive", json.dumps(result))
+        self.assertEqual(self.outbox_count(), 0)
+
+    def test_send_rejection_and_timeout_are_replay_safe(self):
+        seq = self.source()
+        for code, reason in [(230002, "not_in_chat"), (403, "permission_denied")]:
+            args = dict(reply_to=seq, text="Question", key=str(code))
+            with patch.dict(os.environ, {"FAKE_FEISHU_ERROR": str(code)}), self.assertRaises(MCPError) as caught:
+                self.send(**args)
+            self.assertNotIn("sensitive", str(caught.exception))
+            detail = caught.exception.details
+            self.assertEqual((detail["stage"], detail["status"], detail["platform_code"], detail["reason"]),
+                             ("send", "failed", code, reason))
+            with self.assertRaises(MCPError) as replay:
+                self.send(**args)
+            self.assertEqual(replay.exception.details, detail)
+        self.assertEqual(len(self.records()), 2)
+        args = dict(reply_to=seq, text="Uncertain")
+        with patch("daisy_lark.diagnostics.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired("sensitive", 1)) as transport:
+            for _ in range(2):
+                with self.assertRaises(MCPError) as timeout:
+                    self.send(**args)
+                detail = timeout.exception.details
+                self.assertEqual((detail["status"], detail["reason"]), ("unknown", "timeout"))
+                self.assertIn("Verify delivery", detail["action"])
+            transport.assert_called_once()
 
     def test_invalid_inputs_are_rejected_before_transport(self):
         cases = [

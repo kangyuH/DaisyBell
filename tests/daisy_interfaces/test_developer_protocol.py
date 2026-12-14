@@ -184,7 +184,10 @@ class DeveloperProtocolTests(unittest.TestCase):
                 self.assertEqual(hints["openWorldHint"], tool["name"] == "send_message")
             send_tool = next(tool for tool in tools if tool["name"] == "send_message")
             schema = send_tool["inputSchema"]
-            self.assertEqual(set(schema["required"]), {"project", "task_id", "key"})
+            self.assertEqual(set(schema["required"]), {"project", "task_id"})
+            self.assertIn("notify", schema["properties"])
+            self.assertIn("integer", schema["properties"]["reply_to"]["type"])
+            self.assertEqual(schema["anyOf"][0]["required"], ["key"])
             self.assertEqual(schema["oneOf"], [
                 {"required": ["text"]},
                 {"required": ["msg_type", "content"]},
