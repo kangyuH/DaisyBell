@@ -1,9 +1,25 @@
 // A deterministic OpenAI-compatible stream for the native Pi SDK acceptance test.
 // Only the model endpoint is replaced. Every MCP request goes to the real HTTP server.
 const realFetch = globalThis.fetch;
+let sessionHeader;
 globalThis.fetch = async (input, init) => {
   const url = typeof input === "string" ? input : input.url ?? String(input);
-  if (url !== "https://api.deepseek.com/chat/completions") return realFetch(input,init);
+  if (url.startsWith("http://127.0.0.1:") && url.endsWith("/mcp")) return realFetch(input,init);
+  const gateway = process.env.DAISY_PI_BASE_URL;
+  const expected = gateway ? "https://models.example.org/v1" : "https://api.deepseek.com";
+  if (url !== expected + "/chat/completions") throw Error("unexpected provider URL");
+  const headers = new Headers(init.headers);
+  const headerID = headers.get("x-opencode-session");
+  if (gateway) {
+    if (headers.get("authorization") !== "Bearer synthetic-gateway-key" ||
+        headers.get("user-agent") !== "DaisyBell-Pi/1.0" ||
+        !/^[0-9a-f-]{36}$/.test(headerID ?? "") || (sessionHeader && headerID !== sessionHeader)) {
+      throw Error("incorrect gateway credentials or headers");
+    }
+    sessionHeader = headerID;
+  } else if (headerID || headers.get("authorization") !== "Bearer synthetic-test-value") {
+    throw Error("incorrect direct credentials or headers");
+  }
   const request = JSON.parse(init.body);
   const user = request.messages.filter(m=>m.role === "user").map(m=>JSON.stringify(m)).join(" ");
   if (!user.includes("dispatcher") || !user.includes("synthetic")) throw Error("role or synthetic context missing");

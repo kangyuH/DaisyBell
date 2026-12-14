@@ -119,8 +119,12 @@ def run(runtime, controlled=False, timeout=160, case="create"):
                     argv,env,cwd,data=original_prepare(*args)
                     argv=[argv[0],"--import",str(Path(__file__).with_name("pi_provider_fixture.mjs").resolve()),*argv[1:]]
                     return argv,env,cwd,data
+                fixture_env = {"DEEPSEEK_API_KEY":"synthetic-test-value"}
+                if controlled and ("DAISY_PI_BASE_URL" in os.environ or "DAISY_PI_API_KEY" in os.environ):
+                    fixture_env.update(DAISY_PI_BASE_URL="https://models.example.org/v1",
+                                       DAISY_PI_API_KEY="synthetic-gateway-key")
                 with (patch.object(products,"prepare",controlled_prepare) if controlled else nullcontext()), (
-                        patch.dict(os.environ,{"DEEPSEEK_API_KEY":"synthetic-test-value"}) if controlled else nullcontext()):
+                        patch.dict(os.environ, fixture_env) if controlled else nullcontext()):
                     outcome=Runner(cfg,mcp,threading.Event()).once()
                 run_id=identifiers["run_id"]
                 final=mcp.call("dispatch_result",project=PROJECT,run_id=run_id)

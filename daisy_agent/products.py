@@ -7,6 +7,7 @@ import sys
 import signal
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 PACKAGE = Path(__file__).resolve().parent
 SKILL = PACKAGE / "skills" / "dispatcher" / "SKILL.md"
@@ -32,6 +33,31 @@ def product_environment():
     return {k: os.environ[k] for k in names if k in os.environ}
 
 
+def pi_environment():
+    # Never forward a direct provider key to a configured gateway.
+    if "DAISY_PI_BASE_URL" not in os.environ and "DAISY_PI_API_KEY" not in os.environ:
+        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not key:
+            raise ValueError("missing_model_key")
+        return {"DEEPSEEK_API_KEY": key}
+
+    base_url = os.environ.get("DAISY_PI_BASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("DAISY_PI_API_KEY", "").strip()
+    if not key:
+        raise ValueError("missing_model_key")
+    try:
+        parsed = urlsplit(base_url)
+        local = parsed.hostname in ("127.0.0.1", "::1", "localhost")
+        if (not parsed.hostname or parsed.username is not None or parsed.port == 0
+                or "?" in base_url or "#" in base_url or "\\" in base_url
+                or any(ch.isspace() or not ch.isprintable() for ch in base_url)
+                or not (parsed.scheme == "https" or (parsed.scheme == "http" and local))):
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid_model_endpoint") from None
+    return {"DAISY_PI_BASE_URL": base_url, "DAISY_PI_API_KEY": key}
+
+
 def prepare(work, runtime, config, url, claim):
     prompt = prompt_for(claim)
     env = product_environment()
@@ -40,9 +66,7 @@ def prepare(work, runtime, config, url, claim):
     cwd = work / "workspace"
     cwd.mkdir(mode=0o700)
     if runtime == "pi":
-        if not os.environ.get("DEEPSEEK_API_KEY"):
-            raise ValueError("missing_model_key")
-        env["DEEPSEEK_API_KEY"] = os.environ["DEEPSEEK_API_KEY"]
+        env.update(pi_environment())
         request = {"url":url, "token":claim["session_token"], "prefix":str(Path(config.pi_prefix).expanduser().resolve()),
                    "skillFile":str(SKILL), "model":config.pi_model, "prompt":prompt}
         return [config.node, str(PACKAGE / "pi" / "session.mjs")], env, cwd, json.dumps(request).encode()

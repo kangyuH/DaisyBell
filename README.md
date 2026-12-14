@@ -72,7 +72,8 @@ For Cursor, use `--client cursor` and that operator's own bearer. On Windows, se
 
 Provision a daemon token restricted to its project. For a remote service use HTTPS or a loopback SSH tunnel. Configure `DAISY_MCP_URL`, `DAISY_DAEMON_TOKEN_FILE` and `DAISY_DISPATCHER_RUNTIME` in this daemon's private environment file. Runtime options are `pi` and `cursor-cli`. Configure the following only on the agent machine.
 
-- Pi requires Node 20.6+ and the pinned Pi package. Create a private dependency prefix, copy `daisy_agent/pi/package.json` and its lockfile there and run `npm ci --ignore-scripts --no-audit --no-fund`. Set `DAISY_NODE`, `DAISY_PI_PREFIX` and `DEEPSEEK_API_KEY`.
+- Pi requires Node 20.6+ and the pinned Pi package. Create a private dependency prefix, copy `daisy_agent/pi/package.json` and its lockfile there and run `npm ci --ignore-scripts --no-audit --no-fund`. Set `DAISY_NODE` and `DAISY_PI_PREFIX`. For direct DeepSeek access set `DEEPSEEK_API_KEY`.
+- To use an OpenAI-compatible Chat Completions gateway, set `DAISY_PI_BASE_URL` (for example `https://models.example.org/v1`), `DAISY_PI_API_KEY` and `DAISY_PI_MODEL` in the private provider environment. Check for an overriding `--pi-model` argument. The URL and gateway key are required together. HTTP is allowed only on loopback. The gateway gets a client identifier and a random `x-opencode-session` ID shared across model turns. Keep credentials out of the URL. Gateway errors follow the normal failure path without switching to a direct key.
 - Cursor CLI requires an authenticated native installation. Set `DAISY_CURSOR` to the executable and optionally `DAISY_CURSOR_MODEL`. The adapter creates a scoped workspace and makes the run's MCP tools available to the product.
 
 ```bash
