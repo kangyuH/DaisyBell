@@ -1,4 +1,5 @@
 // The SDK owns the model and tool loop. This adapter only supplies scoped remote tools.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,7 +29,10 @@ async function rpc(method, params, notification = false) {
 }
 
 try {
-  if (!process.env.DEEPSEEK_API_KEY) throw Error("missing_model_key");
+  const gateway = process.env.DAISY_PI_BASE_URL;
+  const provider = gateway ? "pi-gateway" : "deepseek";
+  const apiKey = gateway ? "DAISY_PI_API_KEY" : "DEEPSEEK_API_KEY";
+  if (!process.env[apiKey]) throw Error("missing_model_key");
   const entry = path.join(prefix, "node_modules", "@mariozechner", "pi-coding-agent");
   if (JSON.parse(fs.readFileSync(path.join(entry, "package.json"))).version !== "0.60.0") {
     throw Error("unexpected_pi_version");
@@ -64,12 +68,14 @@ try {
   };
   const auth = sdk.AuthStorage.inMemory();
   const models = new sdk.ModelRegistry(auth,path.join(home,"models.json"));
-  models.registerProvider("deepseek",{apiKey:"DEEPSEEK_API_KEY",api:"openai-completions",baseUrl:"https://api.deepseek.com",
+  // One opaque ID per session, independent of the MCP session and task identifiers.
+  const headers = gateway ? {"User-Agent":"DaisyBell-Pi/1.0","x-opencode-session":randomUUID()} : undefined;
+  models.registerProvider(provider,{apiKey,api:"openai-completions",baseUrl:gateway ?? "https://api.deepseek.com",headers,
     models:[{id:model,name:model,reasoning:false,input:["text"],contextWindow:65536,maxTokens:8192,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
       compat:{supportsDeveloperRole:false,supportsStore:false,maxTokensField:"max_tokens"}}]});
   session = (await sdk.createAgentSession({cwd:home,agentDir:home,authStorage:auth,
-    modelRegistry:models,model:models.find("deepseek",model),thinkingLevel:"off",tools:[],
+    modelRegistry:models,model:models.find(provider,model),thinkingLevel:"off",tools:[],
     customTools:nativeTools,resourceLoader:resources,sessionManager:sdk.SessionManager.inMemory(),
     settingsManager:sdk.SettingsManager.inMemory({retry:{enabled:false},compaction:{enabled:false}})})).session;
   stage = "model_session";

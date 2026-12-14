@@ -110,6 +110,43 @@ class DispatcherTest(unittest.TestCase):
                     self.assertNotIn("scoped",(cwd/".cursor/mcp.json").read_text())
                     self.assertNotIn("secret-daemon"," ".join(argv))
 
+    def test_gateway_key_is_scoped_to_pi(self):
+        settings = {"DAISY_PI_BASE_URL": "https://models.example.org/v1/",
+                    "DAISY_PI_API_KEY": "test-gateway", "DEEPSEEK_API_KEY": "test-direct"}
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, settings, clear=True):
+            os.environ["HOME"] = d
+            for runtime in ("pi", "cursor-cli"):
+                work = Path(d) / runtime
+                work.mkdir()
+                argv, env, _, payload = prepare(work, runtime, self.cfg, "http://localhost/mcp", Queue().claim)
+                self.assertNotIn("DEEPSEEK_API_KEY", env)
+                self.assertNotIn("test-gateway", " ".join(argv) + payload.decode())
+                if runtime == "pi":
+                    self.assertEqual(env["DAISY_PI_API_KEY"], "test-gateway")
+                    self.assertEqual(env["DAISY_PI_BASE_URL"], "https://models.example.org/v1")
+                else:
+                    self.assertNotIn("DAISY_PI_API_KEY", env)
+                    self.assertNotIn("DAISY_PI_BASE_URL", env)
+
+    def test_direct_key_and_gateway_config_are_not_interchangeable(self):
+        from daisy_agent.products import pi_environment
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY":"test-direct"}, clear=True):
+            self.assertEqual(pi_environment(), {"DEEPSEEK_API_KEY":"test-direct"})
+            os.environ["DAISY_PI_BASE_URL"] = "http://127.0.0.1:8000/v1"
+            with self.assertRaisesRegex(ValueError, "missing_model_key"):
+                pi_environment()
+            os.environ["DAISY_PI_API_KEY"] = "test-gateway"
+            self.assertEqual(pi_environment()["DAISY_PI_API_KEY"], "test-gateway")
+            for invalid in ("", "http://models.example.org", "https://user@models.example.org",
+                            "https://models.example.org/v1?key=demo", "https://models.example.org:bad",
+                            "http://[::1", "https://example.org/#abc"):
+                os.environ["DAISY_PI_BASE_URL"] = invalid
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid_model_endpoint"):
+                    pi_environment()
+            del os.environ["DAISY_PI_BASE_URL"]
+            with self.assertRaisesRegex(ValueError, "invalid_model_endpoint"):
+                pi_environment()
+
     def test_hook_accepts_only_dispatcher_inputs(self):
         w=Path("/tmp/example")
         self.assertTrue(decision({"hook_event_name":"beforeMCPExecution","mcp_server_name":"daisy"},w))
