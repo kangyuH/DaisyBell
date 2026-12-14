@@ -93,6 +93,9 @@ async function main() {
     assert.ok(snap.messages.length >= 2 && snap.sources.length && snap.batches.length, "fixture lacks a completed sourced batch");
     stage = "desktop two columns";
     const widths = await desktopLayout(page);
+    assert.equal(await page.locator("#tree-time").inputValue(), "latest");
+    assert.equal(await checkedMessage(page), snap.batches.at(-1).anchor, "start at the last batch");
+    assert.ok(await page.locator("#next").isDisabled());
 
     stage = "message and batch navigation";
     await page.locator("#mode-message").click();
@@ -122,6 +125,8 @@ async function main() {
     const selectedBubble = page.locator('#messages [aria-current="true"]');
     assert.equal(await message.isVisible(), false, "replay navigation keeps the workspace in view");
     await selectedBubble.click();
+    const messageSize = await message.boundingBox();
+    assert.ok(messageSize.width > 720 && messageSize.height > 680, "larger message dialog");
     assert.deepEqual(await message.getByRole("tab").allTextContents(), ["关联任务", "批次消息", "运行情况"]);
     const taskPanel = message.locator("#message-task");
     await taskPanel.getByRole("heading", {name:"截至本步尚待判断"}).waitFor();
@@ -165,6 +170,8 @@ async function main() {
     await tasks.first().locator(".tree-title").click();
     const dialog = page.locator("#task-dialog");
     await dialog.waitFor();
+    const taskSize = await dialog.boundingBox();
+    assert.ok(taskSize.width > 720 && taskSize.height > 680, "larger task dialog");
     assert.equal(await dialog.getAttribute("data-task"), taskId, "tree opens selected task");
     assert.deepEqual(await dialog.getByRole("tab").allTextContents(), ["完整事件线", "会话列表"]);
     assert.ok(await dialog.locator("#task-content").isVisible());
@@ -175,7 +182,7 @@ async function main() {
     await tasks.first().locator(".tree-title").click();
 
     stage = "task source to message";
-    const source = dialog.locator("#task-content button[data-message]").first();
+    const source = dialog.locator("#task-content .message-jump").first();
     const target = await source.getAttribute("data-message");
     await source.click();
     await message.waitFor();

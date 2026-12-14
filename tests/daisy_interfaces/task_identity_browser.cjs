@@ -69,6 +69,11 @@ async function main() {
     await page.locator("#token").fill("fixture");
     await page.locator("#signin button").click();
     const bubble = id => page.locator('#messages [data-message="' + id + '"] b');
+    const current = page.locator('#messages [aria-current="true"]');
+    await current.waitFor();
+    assert.equal(await current.getAttribute("data-message"), "m4", "no batch defaults to the last message");
+    assert.equal(await page.locator("#tree-time").inputValue(), "latest");
+    await page.locator("#thread").selectOption({ index: 0 });
     await bubble("m0").getByText("测试成员一", { exact: true }).waitFor();
     assert.equal(await bubble("m1").textContent(), "测试机器人");
     assert.equal(await bubble("m2").textContent(), "unknown");
@@ -110,9 +115,17 @@ async function main() {
     assert.equal(await manual.evaluate(n => n.selectionEnd - n.selectionStart), command.length);
     await page.keyboard.press("Escape");
 
+    await page.locator("#tree-time").selectOption("history");
+    await page.locator("#prev").click();
     await page.locator("#sync").click();
     await oldPending;
+    assert.equal(await current.getAttribute("data-message"), "m3", "refresh keeps the replay cursor");
+    assert.equal(await page.locator("#tree-time").inputValue(), "history");
     await page.locator("#project").selectOption("two");
+    await current.waitFor();
+    assert.equal(await current.getAttribute("data-message"), "m4");
+    assert.equal(await page.locator("#tree-time").inputValue(), "latest");
+    await page.locator("#thread").selectOption({ index: 0 });
     await bubble("m0").getByText("ou_test", { exact: true }).waitFor();
     const oldResponse = page.waitForResponse(r => r.url().endsWith("/one/display-names"));
     releaseOldRequest();

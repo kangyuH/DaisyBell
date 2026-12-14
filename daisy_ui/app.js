@@ -144,6 +144,7 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
   if (stamp !== state.clock) return;
   if (!dispatcher && data.permissions?.includes("read")) dispatcher = await api(url("/dispatcher"));
   if (stamp !== state.clock) return;
+  const enteringProject = !state.data;
   const oldSteps = steps();
   const atLatestEnd = followLatest && !document.querySelector("dialog[open]") && $("tree-time").value === "latest" &&
     (!oldSteps.length || (!state.initial && state.cursor === oldSteps.at(-1)));
@@ -153,8 +154,11 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
   state.snapshotRevision = revision;
   renderDispatcher();
   rebuildIndex();
-  if (atLatestEnd) jump(steps().length);
-  else render();
+  if (enteringProject) $("tree-time").value = "latest";
+  if (enteringProject || atLatestEnd) {
+    if (!all("batches").length && all("messages").length) state.mode = "message";
+    jump(steps().length);
+  } else render();
   if (!Array.isArray(data.display_names) && loadNames && data.messages?.some(m => m.sender || m.mentions?.length))
     void loadDisplayNames();
 }
@@ -770,6 +774,21 @@ function selectDetailTab(dialog, panelId, focus = false) {
 }
 
 for (const dialog of document.querySelectorAll(".detail-dialog")) {
+  // A selection or scrollbar drag starting inside the panel must not dismiss it.
+  function onBackdrop(event) {
+    if (event.target !== dialog) return false;
+    const { left, top, right, bottom } = dialog.getBoundingClientRect();
+    return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+  }
+  let pressedOutside = false;
+  dialog.addEventListener("pointerdown", event => {
+    pressedOutside = event.button === 0 && onBackdrop(event);
+  });
+  dialog.addEventListener("click", event => {
+    if (pressedOutside && onBackdrop(event)) dialog.close();
+    pressedOutside = false;
+  });
+
   const tabs = [...dialog.querySelectorAll('[role="tab"]')];
   for (const [i, tab] of tabs.entries()) {
     tab.onclick = () => selectDetailTab(dialog, tab.getAttribute("aria-controls"));
@@ -802,13 +821,15 @@ function openMessage(id, mode = "batch", panelId = "message-task") {
   $(panelId).scrollTop = 0;
 }
 
-function linkMessage(id, fullText = false) {
-  const msg = sourceMessage(id);
-  const text = msg?.text || id;
-  const node = button(fullText ? text : text.slice(0, 110), () => openMessage(id), "link");
+function messageButton(id, label, cls) {
+  const node = button(label, () => openMessage(id), cls);
   node.dataset.message = id;
   node.setAttribute("aria-haspopup", "dialog");
   return node;
+}
+function linkMessage(id, fullText = false) {
+  const text = sourceMessage(id)?.text || id;
+  return messageButton(id, fullText ? text : text.slice(0, 110), "link");
 }
 function renderMessages(reveal) {
   const message = sourceMessage(state.focus),
@@ -1043,21 +1064,35 @@ function notes(parent, kind, id) {
       ),
     );
 }
+function timelineMessage(message, content) {
+  const row = el("div", null, "timeline-message");
+  const jump = messageButton(message.id, "", "message-jump");
+  jump.title = "查看消息详情";
+  jump.setAttribute("aria-label", "查看消息 #" + message.seq + " 详情");
+  row.append(content, jump);
+  return row;
+}
+function messageEvidence(id, label) {
+  const message = sourceMessage(id);
+  const text = el("p", label + (message?.text || id).slice(0, 110), "meta");
+  return message ? timelineMessage(message, text) : text;
+}
 function appendEvidence(card, event) {
   const linked = new Set();
   for (const item of event.evidence || []) {
-    const evidence = el("p", "依据 · " + (item.label || item.kind) + " ", "meta");
-    if (item.kind === "message" && sourceMessage(item.ref)) {
-      evidence.append(linkMessage(item.ref));
+    const label = "依据 · " + (item.label || item.kind) + " ";
+    if (item.kind === "message") {
+      card.append(messageEvidence(item.ref, label));
       linked.add(item.ref);
-    } else evidence.append(el("code", item.ref));
-    card.append(evidence);
+    } else {
+      const evidence = el("p", label, "meta");
+      evidence.append(el("code", item.ref));
+      card.append(evidence);
+    }
   }
   for (const id of index.eventSources.get(event.id) || []) {
     if (linked.has(id)) continue;
-    const reference = el("p", "引用原文 · ", "meta");
-    reference.append(linkMessage(id));
-    card.append(reference);
+    card.append(messageEvidence(id, "引用原文 · "));
   }
 }
 function timelineRows(taskId, scope) {
@@ -1083,7 +1118,9 @@ function timelineCard(row, sessions) {
   if (event.origin === "dispatch") {
     if (message) {
       header.append(personLabel("b", message, message.sender), el("small", date(time)));
-      card.append(header, linkMessage(message.id, true));
+      const content = el("div");
+      content.append(header, el("p", message.text || "（无文本）", "timeline-text"));
+      card.append(timelineMessage(message, content));
     } else card.append(el("p", row.id ? "无法读取原文 · " + row.id : "没有关联原文", "muted"));
   } else {
     header.append(el("b", event.actor || "未知记录者"), el("small", "登记于 " + date(time)));
@@ -1478,7 +1515,6 @@ function resetView() {
   $("message-search").value = "";
   searchMessages();
   $("filter").value = "";
-  $("tree-time").value = "history";
   setPane("chat");
   for (const id of [
     "tree",
