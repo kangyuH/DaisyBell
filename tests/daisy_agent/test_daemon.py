@@ -114,6 +114,7 @@ class DispatcherTest(unittest.TestCase):
         settings = {"DAISY_PI_BASE_URL": "https://models.example.org/v1/",
                     "DAISY_PI_API_KEY": "test-gateway", "DEEPSEEK_API_KEY": "test-direct"}
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, settings, clear=True):
+            os.environ["HOME"] = d
             for runtime in ("pi", "cursor-cli"):
                 work = Path(d) / runtime
                 work.mkdir()
