@@ -27,15 +27,13 @@ globalThis.fetch = async (input, init) => {
   const batch = user.match(/batch_[a-f0-9]{32}/)?.[0];
   if (!run || !batch) throw Error("missing frozen identifiers");
   const project = "synthetic";
-  const msg = "synthetic-source";
+  const decision = JSON.parse(process.env.SYNTHETIC_DECISION);
   const sequence = [
     ["run_context",{project,run_id:run}],
     ["project_context",{project}],
     ["task_tree",{project}],
     ["batch_context",{project,batch_id:batch}],
-    ["apply_decision",{project,run_id:run,key:run,actions:[
-      {ref:"check",kind:"create",title:"清点样品盒",body:"需要完成样品盒清点。",sources:[msg]}],
-      dispositions:[{message_id:msg,actions:["check"]}]}]
+    ["apply_decision",{project,run_id:run,key:run,...decision}]
   ];
   const count = request.messages.filter(m=>m.role === "tool").length;
   const tool = sequence[count];

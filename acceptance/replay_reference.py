@@ -52,6 +52,13 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
+def source_ids(action):
+    # One message may provide multiple fragments to the same event.
+    return list(dict.fromkeys(
+        source if isinstance(source, str) else source["message_id"] for source in action["sources"]
+    ))
+
+
 def run_batch(base, daemon, record, task_ids, totals, expected_events, expected_receipts):
     queue = call(base, daemon, "queue_list", queue="messages")["items"]
     require(len(queue) == 1, "unexpected candidate count")
@@ -85,8 +92,13 @@ def run_batch(base, daemon, record, task_ids, totals, expected_events, expected_
             target = task_ids[task["id"]]
             action.update(task_id=target, version=versions[target])
         actions.append(action)
-        for source in event["sources"]:
+        for source in source_ids(action):
             sources[source].append(ref)
+    whole = [s if isinstance(s, str) else s["message_id"]
+             for action in actions for s in action["sources"]
+             if isinstance(s, str) or s.get("mode") == "original"]
+    require(all(len(sources[mid]) == 1 for mid in whole),
+            "overlapping whole-message claims require reviewed source fragments")
     dispositions = []
     for mid in members:
         old = record["dispositions"][mid]
@@ -110,7 +122,7 @@ def run_batch(base, daemon, record, task_ids, totals, expected_events, expected_
     for saved, sent in zip(result["actions"], actions, strict=True):
         require(saved["ref"] == sent["ref"], "action reference or order differs")
         event = private_events[saved["event_id"]]
-        expected_events[event["id"]] = (saved["task_id"], sent["kind"], set(sent["sources"]))
+        expected_events[event["id"]] = (saved["task_id"], sent["kind"], set(source_ids(sent)))
         require((event["run_id"], event["body"]) == (run_id, sent["body"]) and
                 (event["task_id"], event["kind"], set(event["sources"])) == expected_events[event["id"]],
                 "dispatcher task history differs from submitted action")
@@ -120,7 +132,7 @@ def run_batch(base, daemon, record, task_ids, totals, expected_events, expected_
     for action, change in zip(actions, record["changes"], strict=True):
         require(mapped[action["ref"]] == task_ids[change["id"]], "action resolved to wrong task")
     totals["events"] += len(actions)
-    totals["edges"] += sum(len(a["sources"]) for a in actions)
+    totals["edges"] += sum(len(source_ids(a)) for a in actions)
     totals["members"] += len(members)
     totals["batches"] += 1
     call(base, daemon, "queue_finish", run_id=run_id, lease_token=claim["lease_token"])

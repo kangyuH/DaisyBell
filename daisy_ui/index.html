@@ -66,6 +66,7 @@
             ><button id="next" aria-label="下一步">→</button>
           </div>
           <div class="ends">
+            <button id="rewrites" aria-haspopup="dialog">拆分改写</button>
             <button id="saved">已存备注</button
             ><button id="start">初始树</button><button id="end">末步树</button
             ><label>定位日期 <input type="date" id="day" /></label>
@@ -166,6 +167,17 @@
       </div>
       <section role="tabpanel" id="task-content" aria-labelledby="tab-task-content" tabindex="0"></section>
       <section role="tabpanel" id="task-sessions" aria-labelledby="tab-task-sessions" tabindex="0" hidden></section>
+    </dialog>
+    <dialog class="detail-dialog" id="rewrite-dialog" aria-labelledby="rewrite-heading">
+      <div class="bar">
+        <h2 id="rewrite-heading">拆分改写</h2>
+        <button id="close-rewrites" type="button">关闭</button>
+      </div>
+      <div class="filter-row">
+        <input type="search" id="rewrite-search" aria-label="查找原文、改写或任务" placeholder="查找原文、改写或任务" />
+        <output id="rewrite-count" class="meta"></output>
+      </div>
+      <div id="rewrite-content" class="scroll" tabindex="0"></div>
     </dialog>
     <dialog id="notes-dialog">
       <div class="bar">

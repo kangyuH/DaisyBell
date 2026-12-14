@@ -41,6 +41,34 @@ def ready(container):
     raise RuntimeError("Core did not become healthy")
 
 
+def dispatch_deadline(url, run_id, message):
+    def call(token, name, **fields):
+        result = request(url, "/mcp", token, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": {"project": "example", **fields}},
+        })["result"]
+        assert not result.get("isError"), name
+        return result["structuredContent"]
+
+    claim = call("worker", "queue_claim", run_id=run_id, owner="image-check")
+    session = claim["session_token"]
+    call(session, "batch_context", batch_id=claim["batch_id"])
+    mid = message["message_id"]
+    actions = [
+        dict(ref=label, kind="follow", task_id=f"T-{i}", version=1, body="Private update",
+             sources=[dict(message_id=mid, mode="rewrite", original=message["text"],
+                           group="due", text=f"{label} is due Friday")])
+        for i, label in enumerate(("A", "B"), 1)
+    ]
+    call(session, "apply_decision", run_id=run_id, key="deadline", actions=actions,
+         dispositions=[dict(message_id=mid, actions=["A", "B"])])
+    call("worker", "queue_finish", run_id=run_id, lease_token=claim["lease_token"])
+    snapshot = request(url, "/api/projects/example/snapshot", "operator")
+    assert len(snapshot["fragments"]) == 2
+    assert len({part["group_id"] for part in snapshot["fragments"]}) == 1
+    assert "Private update" not in json.dumps(snapshot)
+
+
 def exercise(image, root):
     data = root / "data"
     data.mkdir()
@@ -54,8 +82,9 @@ def exercise(image, root):
         "db": "/var/lib/daisy/ledger.sqlite3", "host": "0.0.0.0", "port": 8090,
         "projects": {project: {"identity": "example-bot", "chat_id": "room",
                                "mentions": ["example-bot"],
-                               "seed_tasks": [{"id": "T-1", "title": "Example task"}]}},
+                               "seed_tasks": [{"id": "T-1", "title": "A"}, {"id": "T-2", "title": "B"}]}},
         "tokens": {
+            "worker": {"role": "daemon", "projects": [project]},
             "operator": {"role": "human", "projects": [project]},
             "ingress": {"role": "ingress", "projects": [project]},
             "developer": {"role": "developer", "actor": "tester", "projects": [project]},
@@ -136,7 +165,7 @@ def exercise(image, root):
         resource = mcp("resources/read", {"uri": "skill://daisy-developer/SKILL.md"})
         assert "name: daisy-developer" in resource["contents"][0]["text"]
         event = {"identity": "example-bot", "chat_id": "room", "topic_id": "topic",
-                 "sender": "ou_writer", "message_id": "example-parent", "text": "Example", "mentions": ["example-bot"]}
+                 "sender": "ou_writer", "message_id": "example-parent", "text": "A and B are due Friday", "mentions": ["example-bot"]}
         run_id = request(url, "/api/events", "ingress", event)["run_id"]
         assert run_id
         directory = "/api/projects/example/display-names"
@@ -148,6 +177,11 @@ def exercise(image, root):
         else:
             raise RuntimeError("Packaged member lookup did not persist the sender name")
         task = {"project": project, "task_id": "T-1"}
+        dispatch_deadline(url, run_id, event)
+        first = mcp("tools/call", {"name": "task_detail", "arguments": task})["structuredContent"]
+        message, = first["events"][0]["messages"]
+        assert message["text"] == "A is due Friday" and message["source_type"] == "rewrite"
+        assert "original_text" not in message
         linked = mcp("tools/call", {"name": "append_task_event", "arguments": {
             **task, "kind": "progress", "body": "Review example", "request_key": "link",
             "source_agent": "test", "session_id": "sample",
@@ -156,6 +190,7 @@ def exercise(image, root):
         assert not linked["isError"]
         detail = mcp("tools/call", {"name": "task_detail", "arguments": task})["structuredContent"]
         seq = detail["events"][0]["messages"][0]["seq"]
+        assert message["seq"] == seq
         send = {"name": "send_message", "arguments": dict(task, reply_to=seq, text="Example reply")}
         preview = mcp("tools/call", dict(send, arguments=dict(send["arguments"], dry_run=True)))
         assert preview["structuredContent"]["mentions"] == ["Example sender"]
@@ -164,6 +199,11 @@ def exercise(image, root):
         assert not result.get("isError") and "example-reply" in result["content"][0]["text"]
         restart()
         assert request(url, "/api/events", "ingress", event)["run_id"] == run_id
+        second = mcp("tools/call", {"name": "task_detail", "arguments":
+                     dict(task, task_id="T-2", include_original=True)})["structuredContent"]
+        other, = second["events"][0]["messages"]
+        assert other["text"] == "B is due Friday" and other["original_text"] == event["text"]
+        assert other["seq"] == seq
         assert mcp("tools/call", send) == result
         assert request(url, directory, "operator")["entries"] == expected
         assert (data / "member-calls").read_text().splitlines() == ["lookup"]

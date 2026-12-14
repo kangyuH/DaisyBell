@@ -21,13 +21,39 @@ STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 BOOLEAN = {"type": "boolean"}
 STRINGS = {"type": "array", "items": STRING}
+SOURCE_START = {
+    **INTEGER, "minimum": 0,
+    "description": "Zero-based Unicode code point offset of text (extract) or original (rewrite) if ambiguous.",
+}
+DISPATCH_SOURCE = {
+    "oneOf": [
+        {**STRING, "description": "A whole member ID, or an existing source ID for reuse."},
+        {
+            "type": "object", "additionalProperties": False,
+            "properties": {"message_id": STRING, "mode": {"enum": ["original"]}},
+            "required": ["message_id", "mode"],
+        },
+        {
+            "type": "object", "additionalProperties": False,
+            "properties": {"message_id": STRING, "mode": {"enum": ["extract"]},
+                           "text": STRING, "start": SOURCE_START},
+            "required": ["message_id", "mode", "text"],
+        },
+        {
+            "type": "object", "additionalProperties": False,
+            "properties": {"message_id": STRING, "mode": {"enum": ["rewrite"]},
+                           "text": STRING, "original": STRING, "group": STRING, "start": SOURCE_START},
+            "required": ["message_id", "mode", "text", "original", "group"],
+        },
+    ],
+}
 ACTION = {
     "type": "object",
     "properties": {
         "ref": STRING,
         "kind": {"enum": ["create", "follow", "reuse", "correct"]},
         "body": STRING,
-        "sources": STRINGS,
+        "sources": {"type": "array", "minItems": 1, "items": DISPATCH_SOURCE},
         "title": STRING,
         "task_id": STRING,
         "version": INTEGER,
@@ -224,6 +250,8 @@ TOOLS = {
     "apply_decision": spec(
         "dispatcher",
         "Atomically commit a complete batch decision. Each action uses local ref, kind, body, sources. "
+        "Use original for a whole message, extract for exact non-overlapping text, or rewrite only to split "
+        "a shared instruction. Give each output the same local group and exact original plus its own text. "
         "For create supply title and optional parent_id/parent_ref. For follow supply task_id and version. "
         "On rerun, reuse an existing event with event_id or correct it using target task_id/version and original event_id. "
         "Each member must declare its linked refs or a nonempty noop reason.",
@@ -261,8 +289,12 @@ DEVELOPER_TOOLS = {
         query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
     ),
     "task_detail": spec(
-        "developer", "Read the task and evidence. Use events[].messages[].seq to reply to that message.",
-        "task_id", task_id=STRING, **PAGE,
+        "developer", "Read current task events. Dispatch messages show task-specific text. "
+        "Check source_type before quoting and use events[].messages[].seq to reply to the original message.",
+        "task_id", task_id=STRING,
+        include_original={**BOOLEAN, "description": "Include full dispatch sources as messages[].original_text."},
+        include_history={**BOOLEAN, "description": "Also show replaced events, marked with superseded_by."},
+        **PAGE,
     ),
     "attach_task_source": spec(
         "developer", "Attach a native source_agent and session_id or reuse their "
@@ -497,23 +529,28 @@ class Application:
             for item in data[resource]:
                 if item["id"] == oid:
                     if resource in {"tasks", "events"}:
-                        # Resolve only this detail against the same authorized snapshot.
+                        from .developer import fragment_index, source_message
+
+                        # A replacement can belong to a different task.
+                        replaced = {e["supersedes"]: e["id"] for e in data["events"] if e["supersedes"]}
                         selected = [item] if resource == "events" else [
-                            event for event in data["events"] if event["task_id"] == oid
+                            e for e in data["events"] if e["task_id"] == oid and e["id"] not in replaced
                         ]
                         events = {e["id"]: dict(e, sources=[], evidence=e.get("evidence", []))
                                   for e in selected}
                         messages = {m["id"]: m for m in data["messages"]}
+                        fragments = fragment_index(p for p in data["fragments"] if p["event_id"] in events)
                         for source in data["sources"]:
                             event = events.get(source["event_id"])
                             if event is None:
                                 continue
                             mid = source["message_id"]
                             event["sources"].append(mid)
-                            if event["origin"] == "dispatch":
-                                event.setdefault("messages", []).append(messages[mid])
+                            parts = fragments.get((event["id"], mid))
+                            if event["origin"] == "dispatch" or parts:
+                                event.setdefault("messages", []).append(source_message(messages[mid], parts))
                         if resource == "events":
-                            return events[oid]
+                            return dict(events[oid], superseded_by=replaced.get(oid))
                         return dict(item, events=list(events.values()))
                     return item
         fail("not_found", "resource not found", 404)

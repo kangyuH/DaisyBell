@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from daisy_v2 import developer_protocol as protocol
+from daisy_v2.developer import reply_target
 from daisy_v2.server import server
 
 
@@ -104,6 +105,12 @@ class DeveloperProtocolTests(unittest.TestCase):
         self.assertTrue(forbidden["isError"])
         self.assertEqual(forbidden["structuredContent"]["error"]["code"], "forbidden")
 
+    def human(self, resource):
+        req = Request(f"http://127.0.0.1:{self.http.server_port}/api/projects/permitted/{resource}",
+                      headers={"Authorization": "Bearer human"})
+        with urlopen(req, timeout=5) as response:
+            return json.load(response)
+
     def test_grouped_dispatch_event_private_and_public_projections(self):
         project, tid = "permitted", "T-42"
         target = dict(project=project, task_id=tid)
@@ -138,13 +145,7 @@ class DeveloperProtocolTests(unittest.TestCase):
                          (eid, "follow", marker, rid))
         self.assertCountEqual(private["sources"], mids)
 
-        def human(resource):
-            req = Request(f"http://127.0.0.1:{self.http.server_port}/api/projects/{project}/{resource}",
-                          headers={"Authorization": "Bearer human"})
-            with urlopen(req, timeout=5) as response:
-                return json.load(response)
-
-        snapshot = human("snapshot")
+        snapshot = self.human("snapshot")
         public, = snapshot["events"]
         self.assertEqual((public["id"], public["task_id"], public["origin"], public["kind"]),
                          (eid, tid, "dispatch", "follow"))
@@ -152,8 +153,8 @@ class DeveloperProtocolTests(unittest.TestCase):
         self.assertNotIn("dispatch_actions", snapshot)
         self.assertCountEqual([s["message_id"] for s in snapshot["sources"] if s["event_id"] == eid], mids)
         self.assertEqual(snapshot["receipts"], [committed])
-        human_task = human(f"tasks/{tid}")
-        human_event = human(f"events/{eid}")
+        human_task = self.human(f"tasks/{tid}")
+        human_event = self.human(f"events/{eid}")
         for event in (human_event, human_task["events"][0]):
             self.assertEqual(event["sources"], mids)
             self.assertEqual([m["text"] for m in event["messages"]], texts)
@@ -170,10 +171,91 @@ class DeveloperProtocolTests(unittest.TestCase):
                          [(mid, f"member-{i}", texts[i]) for i, mid in enumerate(mids)])
         for m in grouped["messages"]:
             self.assertTrue({"seq", "received", "platform_ts"} <= m.keys())
+            self.assertEqual(m["source_type"], "original")
         resource = self.result("resources/read", {"uri": detail["uri"]})
         self.assertEqual(json.loads(resource["contents"][0]["text"]), detail)
-        for response in (snapshot, human("tasks"), human_task, human("events"), human_event, detail_reply, resource):
+        for response in (snapshot, self.human("tasks"), human_task, self.human("events"),
+                         human_event, detail_reply, resource):
             self.assertNotIn(marker, json.dumps(response))
+
+    def split(self, text, left, right):
+        store = self.http.app.store
+        batch = store.ingest(dict(identity="bot", chat_id="permitted", message_id="shared",
+                                  mentions=["bot"], text=text), ["permitted"])
+        rid = batch["run_id"]
+        claim = store.queue("queue_claim", dict(project="permitted", run_id=rid, owner="test"), "daemon")
+        token = claim["session_token"]
+
+        def dispatch(name, **kwargs):
+            result = self.result("tools/call", {"name": name, "arguments": dict(project="permitted", **kwargs)},
+                                 token=token)
+            self.assertFalse(result["isError"], result)
+            return result["structuredContent"]
+
+        dispatch("batch_context", batch_id=batch["batch_id"])
+        actions = [dict(kind="create", title=ref, ref=ref, body="private decision",
+                        sources=[dict(message_id="shared", **part) for part in parts])
+                   for ref, parts in [("A", left), ("B", right)]]
+        receipt = dispatch("apply_decision", run_id=rid, key="assign", actions=actions,
+                           dispositions=[dict(message_id="shared", actions=["A", "B"])])["receipt"]
+        return receipt["actions"]
+
+    def detail(self, tid, **options):
+        args = dict(project="permitted", task_id=tid, **options)
+        result = self.result("tools/call", {"name": "task_detail", "arguments": args})
+        self.assertFalse(result["isError"], result)
+        return result["structuredContent"]
+
+    def test_split_outputs_keep_one_reply_target_and_only_show_selected_text(self):
+        raw = "A 今天提交，B 明天复核，A 交两份"
+        a, b = self.split(raw, [dict(mode="extract", text="A 交两份"), dict(mode="extract", text="A 今天提交")],
+                          [dict(mode="extract", text="B 明天复核")])
+        for act, expected in [(a, "A 今天提交\nA 交两份"), (b, "B 明天复核")]:
+            tid = act["task_id"]
+            detail = self.detail(tid)
+            event, = detail["events"]
+            msg, = event["messages"]
+            self.assertEqual((event["body"], msg["text"], msg["source_type"]), (expected, expected, "extract"))
+            self.assertEqual(event["sources"], ["shared"])
+            self.assertNotIn("original_text", msg)
+            self.assertEqual(reply_target(self.http.app.store, "permitted", tid, msg["seq"])["reply_to"], "shared")
+            content, = self.result("resources/read", {"uri": detail["uri"]})["contents"]
+            self.assertEqual(json.loads(content["text"]), detail)
+            for read in (self.human(f"tasks/{tid}")["events"][0], self.human("events/" + event["id"])):
+                self.assertEqual(read["messages"][0]["text"], expected)
+                self.assertNotIn("body", read)
+                self.assertNotIn(raw, str(read))
+            self.assertNotIn("private decision", str(detail))
+            expanded, = self.detail(tid, include_original=True)["events"]
+            self.assertEqual(expanded["body"], expected)
+            self.assertEqual(expanded["messages"][0]["original_text"], raw)
+        self.assertEqual(self.human("messages/shared")["text"], raw)
+
+    def test_rewritten_message_is_labelled_and_corrections_keep_the_output(self):
+        raw = "A 和 B 都延期到下周五"
+        common = dict(mode="rewrite", original=raw, group="dates")
+        a, b = self.split(raw, [dict(common, text="A延期到下周五")], [dict(common, text="B延期到下周五")])
+        for act in (a, b):
+            event, = self.detail(act["task_id"])["events"]
+            self.assertEqual(event["body"], act["ref"] + "延期到下周五")
+            self.assertEqual(event["messages"][0]["source_type"], "rewrite")
+            self.assertNotIn(raw, str(event))
+        # The correction belongs to another task. Even the old task's URI must hide the replaced source.
+        changed = self.http.app.store.human_write("corrections", "permitted", dict(
+            key="reassign", task_id="T-42", version=1, event_id=a["event_id"],
+            sources=["shared"], body="Moved A"), "reviewer")
+        old = self.detail(a["task_id"])
+        self.assertEqual(old["events"], [])
+        content, = self.result("resources/read", {"uri": old["uri"]})["contents"]
+        self.assertEqual(json.loads(content["text"])["events"], [])
+        self.assertEqual(self.human("tasks/" + a["task_id"])["events"], [])
+        prior, = self.detail(a["task_id"], include_history=True)["events"]
+        self.assertEqual(prior["superseded_by"], changed["event_id"])
+        self.assertEqual(self.human("events/" + a["event_id"])["superseded_by"], changed["event_id"])
+        for moved in (self.detail("T-42"), self.human("tasks/T-42")):
+            msg, = moved["events"][0]["messages"]
+            self.assertEqual((msg["text"], msg["source_type"]), ("A延期到下周五", "rewrite"))
+            self.assertNotIn(raw, str(moved))
 
     def test_developer_catalog_isolated_and_legacy_works(self):
         expected = {
@@ -189,6 +271,8 @@ class DeveloperProtocolTests(unittest.TestCase):
                 self.assertEqual(hints["idempotentHint"], tool["name"] != "prepare_delivery")
                 self.assertEqual(hints["openWorldHint"],
                                  tool["name"] in {"send_message", "prepare_delivery", "commit_delivery"})
+            detail = next(tool for tool in tools if tool["name"] == "task_detail")
+            self.assertTrue({"include_original", "include_history"} <= detail["inputSchema"]["properties"].keys())
             send_tool = next(tool for tool in tools if tool["name"] == "send_message")
             schema = send_tool["inputSchema"]
             self.assertEqual(set(schema["required"]), {"project", "task_id"})

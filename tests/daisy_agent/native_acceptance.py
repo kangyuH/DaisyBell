@@ -1,7 +1,7 @@
 """Run a native product against a new synthetic project and its real HTTP MCP/SQLite service.
 
 PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime cursor-cli --case split
-Use --controlled-model only with Pi's single-create case. The controlled test
+Use --controlled-model with Pi for deterministic tool calls. The controlled test
 replaces only the provider's response stream. The Pi SDK and MCP stay live.
 """
 import argparse
@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
 import threading
@@ -25,7 +26,7 @@ PROJECT = "synthetic"
 
 
 def scenario(case):
-    if case == "split":
+    if case != "create":
         tasks = [
             {"id":"periods","title":"各期盘点交付"},
             {"id":"p6","title":"第六期样品盘点","parent_id":"periods"},
@@ -38,56 +39,147 @@ def scenario(case):
             ("sample-note", "第六期的蓝色托盘需要逐盘复点。另外以后每期盘点表都要记录复核人姓名。"),
             ("sample-request", "@助手 请登记上面两件事：蓝色托盘复点明天下午交数，模板里的复核人栏下期也要保留。"),
         ]
+        if case == "rewrite":
+            messages = [("shared", "第六期样品盘点和盘点表模板维护可能都要延期到下周五。")]
+        elif case == "negative":
+            messages = [
+                ("reference", "第六期样品盘点按盘点表模板维护上次的方案处理。"),
+                ("uncertain", "另有一件事可能和这两项都有关，具体还不清楚。"),
+            ]
+        elif case == "confirm":
+            messages = [
+                ("checked", "第六期样品盘点已重新核对过了。"),
+                ("result", "结果没问题。"),
+                ("close", "那就按这个收口。"),
+            ]
         return tasks, knowledge, messages
     return [], "这是独立虚构项目。交付物独立建项，正文和标题使用简体中文。", [
         ("synthetic-source", "@助手 请新增一项独立任务“清点样品盒”，记录需要完成样品盒清点。")]
 
 
-def verify(case, db, receipt, messages):
+def expected_sources(case, messages):
+    if case == "split":
+        return {
+            "p6": {"sample-note": "第六期的蓝色托盘需要逐盘复点", "sample-request": "蓝色托盘复点明天下午交数"},
+            "form": {"sample-note": "以后每期盘点表都要记录复核人姓名", "sample-request": "模板里的复核人栏下期也要保留"},
+        }
+    if case == "rewrite":
+        return {
+            "p6": {"shared": "第六期样品盘点可能要延期到下周五"},
+            "form": {"shared": "盘点表模板维护可能要延期到下周五"},
+        }
+    if case == "negative":
+        return {"p6": {"reference": dict(messages)["reference"]}}
+    if case == "confirm":
+        return {"p6": dict(messages)}
+    return {}
+
+
+def controlled_decision(case, messages):
+    if case == "create":
+        return dict(actions=[dict(ref="check", kind="create", title="清点样品盒", body="需要完成样品盒清点。",
+                                  sources=["synthetic-source"])],
+                    dispositions=[dict(message_id="synthetic-source", actions=["check"])])
+    actions = []
+    refs = {mid: [] for mid, _ in messages}
+    for tid, excerpts in expected_sources(case, messages).items():
+        sources = []
+        for mid, text in excerpts.items():
+            source = dict(message_id=mid, mode="original")
+            if case == "split":
+                source.update(mode="extract", text=text)
+            elif case == "rewrite":
+                source.update(mode="rewrite", text=text, group="deadline", original=dict(messages)[mid])
+            sources.append(source)
+            refs[mid].append(tid)
+        actions.append(dict(ref=tid, kind="follow", task_id=tid, version=1, sources=sources,
+                            body="".join(excerpts.values())))
+    dispositions = [dict(message_id=mid, actions=links) if links else
+                    dict(message_id=mid, noop="未说明新的变化及归属。") for mid, links in refs.items()]
+    return dict(actions=actions, dispositions=dispositions)
+
+
+def verify(case, db, snapshot, receipt, messages, developer):
     actions = receipt["actions"]
-    member_ids = {m for m,_ in messages}
-    expected = {"p6":"托盘","form":"复核人"} if case == "split" else None
-    if expected is not None:
-        assert len(actions) == 2 and {a["task_id"] for a in actions} == set(expected), actions
+    expected = expected_sources(case, messages)
+    versions = {task["id"]: task["version"] for task in snapshot["tasks"]}
+    if expected:
+        assert len(actions) == len(expected) and {a["task_id"] for a in actions} == set(expected), actions
         assert all(a["kind"] == "follow" for a in actions), actions
-        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 4
+        assert versions == {tid: 1 + (tid in expected) for tid in ("periods", "standards", "p6", "form")}, versions
     else:
         assert len(actions) == 1 and actions[0]["kind"] == "create", actions
+        assert "样品盒" in snapshot["tasks"][0]["title"]
     evidence = []
-    refs_by_message = {m:set() for m in member_ids}
-    for a in actions:
-        event = db.execute(
-            """SELECT e.task_id,d.body FROM events e JOIN dispatch_actions d ON d.event_id=e.id
-               WHERE e.id=? AND d.run_id=? AND d.ref=?""", (a["event_id"], receipt["run_id"], a["ref"]),
+    refs_by_message = {mid: set() for mid, _ in messages}
+    groups = set()
+    originals = dict(messages)
+    for action in actions:
+        tid, eid = action["task_id"], action["event_id"]
+        owner = db.execute(
+            """SELECT e.task_id, d.body FROM events e JOIN dispatch_actions d ON d.event_id=e.id
+               WHERE e.id=? AND d.run_id=? AND d.ref=?""", (eid, receipt["run_id"], action["ref"]),
         ).fetchone()
-        assert event and event["task_id"] == a["task_id"]
-        if expected is not None:
-            assert expected[a["task_id"]] in event["body"], (a["task_id"],event["body"])
-        else:
-            task = db.execute("SELECT title FROM tasks WHERE id=?", (a["task_id"],)).fetchone()
-            assert "样品盒" in task[0], task[0]
-        source_ids = {row[0] for row in db.execute("SELECT message_id FROM sources WHERE event_id=?", (a["event_id"],))}
-        assert source_ids == member_ids, (a["task_id"],source_ids)
-        evidence.append({"task_id":a["task_id"],"kind":a["kind"],"sources":sorted(source_ids)})
-        for mid in source_ids:
-            refs_by_message[mid].add(a["ref"])
-    declared = {row["message_id"]:set(row.get("actions",[])) for row in receipt["dispositions"]}
-    assert declared == refs_by_message, (declared,refs_by_message)
+        assert owner and owner["task_id"] == tid and owner["body"]
+        if case == "split":
+            assert {"p6": "托盘", "form": "复核人"}[tid] in owner["body"], owner["body"]
+        detail = developer.call("task_detail", project=PROJECT, task_id=tid)
+        event, = detail["events"]
+        assert event["id"] == eid
+        shown = {msg["id"]: msg["text"] for msg in event["messages"]}
+        assert event["body"] == "\n".join(shown.values())
+        assert all("original_text" not in msg for msg in event["messages"])
+        assert set(event["sources"]) == set(shown) == set(expected.get(tid, originals)), event
+        assert {link["message_id"] for link in snapshot["sources"] if link["event_id"] == eid} == set(shown)
+        if expected and case != "rewrite":
+            for mid, text in expected[tid].items():
+                # A model may include edge punctuation or the introductory request.
+                assert text.rstrip("。") in shown[mid], (tid, mid, shown[mid])
+        if case in ("split", "rewrite"):
+            mode = "extract" if case == "split" else "rewrite"
+            assert all(m["source_type"] == mode for m in event["messages"]), (tid, mode, shown)
+            parts = [f for f in snapshot["fragments"] if f["event_id"] == eid]
+            assert len(parts) == len(shown)
+            for f in parts:
+                mid, text = f["message_id"], f["text"]
+                assert text == shown[mid]
+                original = originals[mid][f["start"]:f["end"]]
+                if case == "split":
+                    assert f["mode"] == "extract" and text == original
+                    assert ("复核人" if tid == "p6" else "托盘") not in text
+                else:
+                    assert f["mode"] == "rewrite" and original.rstrip("。") == originals[mid].rstrip("。")
+                    # Keep the subject, uncertainty and deadline, allowing equivalent phrasing.
+                    title = {"p6": "第六期样品盘点", "form": "盘点表模板维护"}[tid]
+                    assert re.fullmatch(title + r"也?可能也?(?:要|需要|会)?延期[到至]下周五[。.]?", text), (tid, text)
+                    groups.add(f["group_id"])
+            full = developer.call("task_detail", project=PROJECT, task_id=tid, include_original=True)
+            assert {m["id"]: m["original_text"] for m in full["events"][0]["messages"]} == originals
+        for mid in shown:
+            refs_by_message[mid].add(action["ref"])
+        evidence.append(dict(task_id=tid, kind=action["kind"], sources=sorted(shown)))
+    if case == "rewrite":
+        assert len(groups) == 1 and None not in groups
+    declared = {row["message_id"]: set(row.get("actions", [])) for row in receipt["dispositions"]}
+    assert declared == refs_by_message, (declared, refs_by_message)
+    if case == "negative":
+        assert any(row["message_id"] == "uncertain" and row.get("noop") for row in receipt["dispositions"])
     return evidence
 
 
 def run(runtime, controlled=False, timeout=160, case="create"):
-    if controlled and (runtime != "pi" or case != "create"):
-        raise ValueError("controlled provider is available for the Pi create case only")
+    if controlled and runtime != "pi":
+        raise ValueError("controlled provider is available for Pi only")
     tasks, knowledge, messages = scenario(case)
     initial = {"seed_tasks":tasks,"knowledge":knowledge,"messages":messages}
     digest = hashlib.sha256(json.dumps(initial,sort_keys=True).encode()).hexdigest()
-    ingress,token = secrets.token_urlsafe(24),secrets.token_urlsafe(24)
+    ingress,token,reader = (secrets.token_urlsafe(24) for _ in range(3))
     with tempfile.TemporaryDirectory(prefix="daisy-native-test-") as work:
         config={"db":str(Path(work)/"db.sqlite3"),"host":"127.0.0.1","port":0,
             "lease_seconds":24,"projects":{PROJECT:{"identity":"fixture","chat_id":"test-chat",
             "mentions":["test-bot"],"knowledge":knowledge,"seed_tasks":tasks}},
             "tokens":{ingress:{"role":"ingress","projects":[PROJECT]},
+                      reader:{"role":"developer","actor":"tester","projects":[PROJECT]},
                       token:{"role":"daemon","projects":[PROJECT]}}}
         with server(config) as http:
             thread=threading.Thread(target=http.serve_forever,daemon=True)
@@ -118,6 +210,7 @@ def run(runtime, controlled=False, timeout=160, case="create"):
                 def controlled_prepare(*args):
                     argv,env,cwd,data=original_prepare(*args)
                     argv=[argv[0],"--import",str(Path(__file__).with_name("pi_provider_fixture.mjs").resolve()),*argv[1:]]
+                    env["SYNTHETIC_DECISION"] = json.dumps(controlled_decision(case, messages))
                     return argv,env,cwd,data
                 fixture_env = {"DEEPSEEK_API_KEY":"synthetic-test-value"}
                 if controlled and ("DAISY_PI_BASE_URL" in os.environ or "DAISY_PI_API_KEY" in os.environ):
@@ -130,9 +223,12 @@ def run(runtime, controlled=False, timeout=160, case="create"):
                 final=mcp.call("dispatch_result",project=PROJECT,run_id=run_id)
                 assert outcome=="completed" and final["state"]=="done", (outcome,tools)
                 receipt=final["receipt"]
+                developer = Client(url, reader)
+                developer.connect()
+                snapshot = http.app.store.snapshot(PROJECT)
                 with http.app.store.connection() as db:
-                    evidence=verify(case,db,receipt,messages)
-                attempts=[a for a in http.app.store.snapshot(PROJECT)["attempts"] if a["run_id"]==run_id]
+                    evidence = verify(case, db, snapshot, receipt, messages, developer)
+                attempts=[a for a in snapshot["attempts"] if a["run_id"]==run_id]
                 assert len(attempts)==1
                 attempt=attempts[0]
                 assert attempt["product"]==runtime and attempt["outcome"]=="completed",attempt
@@ -152,7 +248,7 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--runtime",choices=["pi","cursor-cli"],required=True)
     p.add_argument("--controlled-model",action="store_true")
-    p.add_argument("--case",choices=["create","split"],default="create")
+    p.add_argument("--case",choices=["create","split","rewrite","negative","confirm"],default="create")
     p.add_argument("--timeout",type=float,default=160)
     args=p.parse_args()
     run(args.runtime,args.controlled_model,args.timeout,args.case)

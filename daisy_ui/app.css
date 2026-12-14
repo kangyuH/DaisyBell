@@ -625,6 +625,59 @@ details summary {
   margin-top: 3px;
   line-height: 1.6;
 }
+.fragment-source {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.fragment-source summary {
+  font-weight: 400;
+  width: fit-content;
+}
+.fragment-source p {
+  margin-top: 4px;
+  border-left: 2px solid var(--line);
+  padding-left: 8px;
+}
+.fragment-source mark,
+.rewrite-input mark {
+  background: #fae5a4;
+  color: var(--ink);
+}
+.rewrite-label {
+  background: #ffefc0;
+  color: #704503;
+}
+#rewrite-content {
+  padding: 0 18px 18px;
+  overflow-wrap: anywhere;
+}
+#rewrite-count {
+  white-space: nowrap;
+}
+.rewrite-group {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rewrite-group .row {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.rewrite-input {
+  margin: 5px 0 10px;
+}
+.rewrite-group .history {
+  display: grid;
+  gap: 4px;
+}
+.rewrite-group .history .row .link {
+  padding: 0;
+}
+.rewrite-group .replaced {
+  background: #f6f6f6;
+  border-color: var(--line);
+  color: var(--muted);
+}
 .message-jump {
   display: grid;
   place-items: center;

@@ -43,11 +43,12 @@ PUBLIC_EVENTS = """
         w.evidence,w.source_id AS daisy_session_id
 """ + _EVENT_JOINS
 
-# Only the leased dispatcher's task_detail may read decision text. Preserve
-# its original field set and ordering even for a decision reused in other runs.
+# Only the leased dispatcher's task_detail may read decision text. Expose
+# replacement IDs even when the new owner belongs to a different task.
 DISPATCHER_EVENTS = """
  SELECT e.id,e.project,e.task_id,a.run_id,coalesce(a.kind,w.kind,e.origin) AS kind,
-        coalesce(a.body,w.body,t.goal,c.body) AS body,e.actor,e.created,e.supersedes
+        coalesce(a.body,w.body,t.goal,c.body) AS body,e.actor,e.created,e.supersedes,
+        (SELECT id FROM events newer WHERE newer.supersedes=e.id) AS superseded_by
 """ + _EVENT_JOINS + " WHERE e.project=? AND e.task_id=? ORDER BY e.seq"
 
 
