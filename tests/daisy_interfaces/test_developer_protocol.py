@@ -80,6 +80,11 @@ class DeveloperProtocolTests(unittest.TestCase):
         self.assertIn(f'  version: "{release}"', content["text"])
         self.assertIn("description: " + skill["frontmatter"]["description"], content["text"])
         self.assertEqual(content["mimeType"], "text/markdown")
+        legacy, = self.result("resources/read", {"uri": file["uri"]}, version="2025-03-26")["contents"]
+        self.assertEqual(legacy, content)
+        for term in ("prepare_delivery", "retry_slots", "commit_delivery", "task_detail.deliveries",
+                     "--upload-file", "--header @-", "/delivery/upload", "size_bytes", "sha256"):
+            self.assertIn(term, content["text"])
         self.assertEqual(self.rpc("skills/get", {"uri": "skill://other/SKILL.md"})[1]["error"]["code"], -32602)
 
     def test_same_authorized_task_through_resource_and_tool(self):
@@ -173,6 +178,7 @@ class DeveloperProtocolTests(unittest.TestCase):
     def test_developer_catalog_isolated_and_legacy_works(self):
         expected = {
             "search_tasks", "task_detail", "attach_task_source", "append_task_event", "create_subtask", "send_message",
+            "prepare_delivery", "commit_delivery",
         }
         for version in [protocol.MODERN, "2025-03-26"]:
             tools = self.result("tools/list", version=version)["tools"]
@@ -180,8 +186,9 @@ class DeveloperProtocolTests(unittest.TestCase):
             for tool in tools:
                 hints = tool["annotations"]
                 self.assertEqual(hints["readOnlyHint"], tool["name"] in {"search_tasks", "task_detail"})
-                self.assertTrue(hints["idempotentHint"])
-                self.assertEqual(hints["openWorldHint"], tool["name"] == "send_message")
+                self.assertEqual(hints["idempotentHint"], tool["name"] != "prepare_delivery")
+                self.assertEqual(hints["openWorldHint"],
+                                 tool["name"] in {"send_message", "prepare_delivery", "commit_delivery"})
             send_tool = next(tool for tool in tools if tool["name"] == "send_message")
             schema = send_tool["inputSchema"]
             self.assertEqual(set(schema["required"]), {"project", "task_id"})
@@ -207,6 +214,48 @@ class DeveloperProtocolTests(unittest.TestCase):
         result = self.result("resources/read", {"uri": old_task_uri}, version="2025-03-26")
         self.assertNotIn("resultType", result)
         self.assertEqual(json.loads(result["contents"][0]["text"])["id"], "T-42")
+
+    def test_delivery_contract_and_default_disabled_state(self):
+        task = {"project": "permitted", "task_id": "T-42"}
+        delivery = dict(task, delivery_id="delivery_example")
+        requests = (
+            ("prepare_delivery", dict(task, reply_to=42, text="See attached.", files=["draft.txt"])),
+            ("prepare_delivery", dict(delivery, retry_slots=[1])),
+            ("commit_delivery", dict(delivery, receipts=["sample-receipt"])),
+        )
+        for version in (protocol.MODERN, "2025-03-26"):
+            schemas = {t["name"]: t["inputSchema"] for t in self.result("tools/list", version=version)["tools"]}
+            prepare = schemas["prepare_delivery"]
+            self.assertEqual(set(prepare["required"]), {"project", "task_id"})
+            self.assertEqual({tuple(mode["required"]) for mode in prepare["oneOf"]}, {
+                ("reply_to", "text", "files"), ("delivery_id", "retry_slots"),
+            })
+            self.assertEqual(prepare["properties"]["reply_to"]["type"], "integer")
+            self.assertTrue(prepare["properties"]["retry_slots"]["uniqueItems"])
+            commit = schemas["commit_delivery"]
+            fields = {"project", "task_id", "delivery_id", "receipts"}
+            self.assertEqual(set(commit["required"]), fields)
+            self.assertEqual(set(commit["properties"]), fields)
+            for schema, key in ((prepare, "files"), (prepare, "retry_slots"), (commit, "receipts")):
+                self.assertFalse(schema["additionalProperties"])
+                items = schema["properties"][key]
+                self.assertEqual((items["minItems"], items["maxItems"]), (1, 10))
+
+            hidden = self.result("tools/list", token="daemon", version=version)["tools"]
+            self.assertFalse({"prepare_delivery", "commit_delivery"} & {t["name"] for t in hidden})
+            for name, args in requests:
+                for token, arguments, expected in (
+                    ("daemon", args, "forbidden"),
+                    ("developer", dict(args, project="other"), "forbidden"),
+                    ("developer", dict(args, binding_chat_id="override"), "invalid_input"),
+                    ("developer", args, "delivery_disabled"),
+                ):
+                    with self.subTest(version=version, name=name, expected=expected, token=token):
+                        result = self.result("tools/call", {"name": name, "arguments": arguments},
+                                             token=token, version=version)
+                        self.assertTrue(result["isError"])
+                        self.assertEqual(result["structuredContent"]["error"]["code"], expected)
+                        self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
     def test_developer_writes_use_the_authenticated_actor(self):
         source = {"source_agent": "codex", "session_id": "native-abc"}

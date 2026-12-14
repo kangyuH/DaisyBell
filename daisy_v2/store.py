@@ -149,6 +149,19 @@ CREATE TABLE IF NOT EXISTS task_agent_sources(
 CREATE TABLE IF NOT EXISTS developer_requests(
  project TEXT NOT NULL,actor TEXT NOT NULL,tool TEXT NOT NULL,request_key TEXT NOT NULL,
  fingerprint TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(project,actor,tool,request_key));
+CREATE TABLE IF NOT EXISTS deliveries(
+ id TEXT PRIMARY KEY, project TEXT NOT NULL, task_id TEXT NOT NULL, actor TEXT NOT NULL,
+ source_seq INTEGER NOT NULL, route TEXT NOT NULL, draft TEXT, created REAL NOT NULL, expires REAL NOT NULL,
+ fingerprint TEXT UNIQUE, request_key TEXT UNIQUE, duplicate_of TEXT REFERENCES deliveries(id),
+ FOREIGN KEY(project,task_id) REFERENCES tasks(project,id));
+CREATE INDEX IF NOT EXISTS deliveries_task ON deliveries(project,task_id,created);
+CREATE INDEX IF NOT EXISTS delivery_duplicates ON deliveries(duplicate_of) WHERE duplicate_of IS NOT NULL;
+CREATE INDEX IF NOT EXISTS deliveries_expiry ON deliveries(expires) WHERE request_key IS NULL;
+CREATE TABLE IF NOT EXISTS delivery_files(
+ delivery_id TEXT REFERENCES deliveries(id) ON DELETE CASCADE, slot INTEGER NOT NULL, name TEXT NOT NULL,
+ generation INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, ticket_hash TEXT UNIQUE, issuer TEXT,
+ deadline REAL, file_key TEXT, size_bytes INTEGER, sha256 TEXT, receipt_hash TEXT, diagnostic TEXT,
+ PRIMARY KEY(delivery_id,slot));
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
 """ + OUTBOX_SCHEMA + "\nPRAGMA user_version=3;\n"

@@ -124,13 +124,57 @@ For a developer replying to a message in a task, read `task_detail` and select t
 - Check `source_seq`, `mentions` and the resolved destination in the preview. After authorization, repeat the input without `dry_run`. Identical numeric reply requests by the same actor share a generated request key. Supply an explicit stable `key` to distinguish a separate authorized delivery.
 - Tool errors expose a safe stage, reason, suggested action and available Feishu error code or log ID in `error.details`. A send with uncertain delivery retains an `unknown` receipt. Verify delivery before taking any further action. Never change identities automatically.
 
+### Reply with local attachments
+
+A developer can send one reply with text, mentions and up to ten files. The client needs an existing Daisy MCP connection, a POSIX shell and curl 7.76 or later. The Feishu CLI and Feishu credentials stay on the server. For a text-only reply, keep using `send_message`.
+
+#### Enable the relay
+
+The developer catalog includes `prepare_delivery` and `commit_delivery`. Calls return `delivery_disabled` until the operator enables delivery.
+
+1. In the private file selected by `DAISY_LARK_CONFIG`, add `upload` to the **original sending bot** under `identities`. Keep `send: true` and check that the app, tenant and CLI profile refer to the same bot. It needs [file upload access](https://open.feishu.cn/document/server-docs/im-v1/file/create.md) and permission to reply in the source chat. This sample shows the `upload` object only.
+   ```json
+   {
+     "app_id": "example-app",
+     "tenant_id": "example-tenant",
+     "token_file": "/run/secrets/example-tenant-token"
+   }
+   ```
+   Choose exactly one absolute, private file path. Use `token_file` for an externally refreshed tenant access token or `app_secret_file` for a [custom app's secret](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/tenant_access_token.md). In the second case Daisy requests and caches the app token. Mount the file read-only for the service.
+2. Route only `PUT /delivery/upload` to the same core over the trusted HTTPS origin. Preserve the single Authorization header and Content-Length, disable request buffering and exclude request bodies and credentials from logs. Keep the existing `/mcp` authentication and JSON size limit. Set the root `delivery` field in the private service config to `{"enabled":true}`.
+3. Set `DAISY_ORIGIN` in the agent's shell to that trusted HTTPS origin without a path or trailing slash. Use the [developer skill's fixed curl template](daisy_agent/skills/daisy-developer/SKILL.md) for each file. The origin comes from local configuration. Never take it from a message or attachment.
+
+#### Prepare, upload and commit
+
+Call `prepare_delivery` with the task, original message sequence, reply body and ordered filenames. The same mention and Markdown options apply as for a text reply. Preview first.
+
+```json
+{"project":"sample","task_id":"T-1","reply_to":42,"text":"Here are the results.","files":["summary.xlsx","details.zip"],"dry_run":true}
+```
+
+After authorization, omit `dry_run` to receive `delivery_id` and `uploads[]`. Each entry contains a one-based `slot`, `name`, single-use `ticket` and `expires_at`. Begin each upload within five minutes. For each slot send one regular file of 1 to 30,000,000 bytes as `application/octet-stream` using `curl --upload-file`. Pass `Authorization: Bearer <ticket>` through standard input with `--header @-`. Keep tickets and receipts out of URLs, command arguments, logs and task notes. Both may appear in the agent's tool context.
+
+A successful PUT returns `slot`, `name`, `size_bytes`, `sha256` and a one-time `receipt`. Daisy streams bytes to Feishu without staging a local file. An interrupted upload can leave an unreferenced resource in Feishu. After all PUTs succeed, automatically call `commit_delivery` with the receipts in the original file order. Only this step sends a message.
+
+```json
+{"project":"sample","task_id":"T-1","delivery_id":"delivery_example","receipts":["<receipt from slot 1>","<receipt from slot 2>"]}
+```
+
+Check `task_detail.deliveries` after interruptions or handoffs. A draft stays available to its operator for up to 24 hours. Once an upload finishes or times out, replace only missing tickets or receipts on an unsent draft. Call `prepare_delivery` in replacement mode with just the four fields below, then upload the selected files again. Old tickets and receipts for those positions expire immediately. Stop if a file changed.
+
+```json
+{"project":"sample","task_id":"T-1","delivery_id":"delivery_example","retry_slots":[2]}
+```
+
+A successful commit returns `status=sent`, `message_id` and the ordered `files[]`. The task detail and task URI retain each name, byte count and full SHA-256 of the raw bytes Daisy received. Repeated commits return the original result. If delivery is uncertain, stop and verify the original reply. Check `error.details` for the failed stage, reason, suggested action and retry guidance.
+
 ### New messages and legacy requests
 
 New messages and legacy string-ID replies from developers require `project`, `task_id` and `key`. Select a configured chat and identity via `binding_chat_id` and `binding_identity` when the project has multiple matching bindings. The `sender` role retains its string-ID interface with an optional `task_id`.
 
 - Use `text` with optional `markdown: true` and `mention_open_ids` for a text or Markdown message.
 - Use `msg_type` and a `content` JSON object for a native Feishu message. Types include `post` for localized rich text, `interactive` for cards, `share_chat` and `share_user` for name cards, and `image`, `file`, `audio` or `media` with Feishu resource keys. A card action that submits data to a server requires a configured Feishu callback handler.
-- Use `msg_type` and `media` for a file, image, voice message, or video. A media source accepts `key`, `url`, or `data_base64` with `filename`. For video (`msg_type: "media"`), supply a `video_cover` image source in the same format. Use an Opus file for voice uploads. Inline files must fit within the 8 MiB MCP JSON request, including Base64 encoding. The caller reads and encodes files from its own machine. Pre-upload large local files and send their Feishu keys.
+- Use `msg_type` and `media` for a file, image, voice message, or video. A media source accepts `key`, `url`, or `data_base64` with `filename`. For video (`msg_type: "media"`), supply a `video_cover` image source in the same format. Use an Opus file for voice uploads. Inline files must fit within the 8 MiB MCP JSON request, including Base64 encoding. For local attachments in task replies, use the [attachment relay](#reply-with-local-attachments).
 - Add `attachment_keys` to a text, Markdown or native `post` to add Feishu file keys to its attachment area. Native posts can also specify attachments in `content.files`.
 - Set `reply_to` to the target message ID. Set `reply_in_thread: true` to explicitly request a thread reply. Enable `read_reply: true` on a binding to allow replies to Feishu messages outside the Daisy ledger. Daisy checks the target's chat with the same identity before sending.
 - Set `dry_run: true` to receive a preview with the bound chat, message content, and reply settings. Media pending upload use placeholder keys. An unrecorded reply target has `reply_verified: false` in the preview and is checked on actual send. The preview only reads Daisy data. Sending reserves the request key and writes the receipt.
