@@ -43,11 +43,27 @@ The converter checks event attribution, receipt coverage, source links, task his
 
 Start the new service on the verified V3 file. Check reads and permissions before resuming writes. Keep old binaries away from the new ledger, including during recovery drills. Before resuming writes, recovery can use the old service with its own ledger. After writes resume, preserve the V3 ledger and recover with a compatible version.
 
+### Dispatching a message to tasks
+
+Identify each independent change in the current batch before choosing a task. A reference to an earlier plan does not change the task that produced it. Combine confirmations of one result in a single action with multiple sources. When a change remains unclear, record the reason in that member's `noop`.
+
+Each action in `apply_decision` takes a `sources` array. Choose the first applicable form for each piece of evidence.
+
+| Form | Example source | When to use it |
+| --- | --- | --- |
+| Whole message | `{"message_id":"m1","mode":"original"}` | The whole message belongs to this change. A plain message ID also works. |
+| Exact excerpt | `{"message_id":"m2","mode":"extract","text":"A submits today"}` | The message says “A submits today, B checks tomorrow”. B's action takes “B checks tomorrow”. |
+| Minimal rewrite | `{"message_id":"m3","mode":"rewrite","original":"A and B are due Friday","text":"A is due Friday","group":"due"}` | The instruction explicitly affects both tasks, but extracting separate phrases loses meaning. In B's action use the same original and group with “B is due Friday”. |
+
+For repeated text, supply `start` as the zero-based Unicode code point offset of the excerpt or shared original. Each member's disposition lists all action refs that used it, once each. The service verifies exact matches and checks the resulting active ranges in the same transaction as the task changes. Only outputs of one rewrite group may share a range. Use distinct targets and submit all outputs together, including any exact excerpt within the group. If all outputs are exact excerpts, submit them separately with `extract`. Use `reuse` with the original event ID and unique source IDs to preserve existing fragments on a rerun. Work evidence can cite the same messages independently.
+
+The workbench's **拆分改写** view groups derived outputs with their original passage, targets and correction history. The service compares the outputs to the passage to identify actual rewrites. Simple excerpts stay out of the review list. Inspect conditions, negations and uncertainty when reviewing a split. Text matching alone cannot establish whether a split preserved the meaning.
+
 ### Reading a task timeline
 
-`events` indexes each entry by stable sequence, task, origin, actor, registration time and correction link. Message text stays in `messages`. The workbench resolves `sources` for visible dispatch events, showing each original message at its platform time (or receipt time when unavailable). A work record uses its registration time and retains its original kind, session and evidence. References in work evidence do not create additional message rows.
+`events` indexes each entry by stable sequence, task, origin, actor, registration time and correction link. The original stays in `messages`. Exact excerpts point to character ranges and only rewritten text needs separate storage. Older V3 entries continue to use whole messages. The workbench shows the task's text at the source message time, labels rewrites and lets the reader inspect the full message. A work record uses its registration time and retains its original kind, session and evidence.
 
-Decision text belongs to `dispatch_actions`. Only the dispatcher's existing session view reconstructs that context. Task and event details expose linked messages. Developer MCP keeps the original event groups and pagination, with a compatibility `body` assembled from the linked texts on read. Work content comes from `work_records`, an initial subtask goal from its task specification, and manual corrections from `event_corrections`.
+Decision text belongs to `dispatch_actions` and remains private to the dispatcher. Developer MCP `task_detail` returns active events by default. For dispatch events, `messages[].source_type` identifies the displayed text and `body` joins the displayed texts. The numeric message `seq` still refers to the original reply target. Set `include_original` to true for `messages[].original_text` or `include_history` to true to inspect replaced events. Work content comes from `work_records`, an initial subtask goal from its task specification, and manual corrections from `event_corrections`.
 
 ## Connect a developer agent
 
@@ -208,7 +224,9 @@ Set `DAISY_CORE_PORT` to choose the host loopback port. For Feishu operations, u
 
 ```bash
 python3 -B -m unittest discover
-PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi --controlled-model
+for scenario in create split rewrite negative confirm; do
+  PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi --controlled-model --case "$scenario" || exit 1
+done
 PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime cursor-cli
 PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi
 PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime cursor-cli --case split
@@ -216,7 +234,11 @@ PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi --case 
 python3 acceptance/replay_reference.py /path/to/private/reference-input
 ```
 
-The controlled-model Pi run uses the real SDK, MCP and SQLite with deterministic responses. The other two product runs require their respective live accounts. The reference driver reads `reference.json` (the frozen exporter projection without private attempt traces) and `expected.json` (the independent aggregate acceptance record). It uses a fresh temporary instance by default. Supply `--keep-instance` with a new private directory and `--port` to retain a reviewable local instance. Keep customer records, account identifiers, credentials, provider transcripts, databases and fixture projections outside the Git history.
+The controlled Pi cases exercise the real SDK, MCP and SQLite with deterministic model responses. They cover creation, exact excerpts, a shared deadline with uncertainty, a reference and ambiguous follow-up, and three confirmations of one result. The checks compare task versions, evidence, assignment ranges and Developer MCP text. Run the same cases without `--controlled-model` to test model judgement with a live account.
+
+Older V3 ledgers remain readable with their original whole-message links. When replaying decisions as new submissions, replace overlapping whole-message claims in a separate reviewed input with the corresponding fragments. Keep the original projection intact.
+
+The reference driver reads `reference.json` (the frozen exporter projection without private attempt traces) and `expected.json` (the independent aggregate acceptance record). It uses a fresh temporary instance by default. Supply `--keep-instance` with a new private directory and `--port` to retain a reviewable local instance. Keep customer records, account identifiers, credentials, provider transcripts, databases and fixture projections outside the Git history.
 
 
 ### Verify a developer handoff

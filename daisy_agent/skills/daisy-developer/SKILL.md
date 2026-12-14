@@ -2,7 +2,7 @@
 name: daisy-developer
 description: 办理、恢复和交接 Daisy 开发任务，读取目标与证据、记录进展、拆建子任务，用正文和本地附件回复任务中的飞书消息。
 metadata:
-  version: "1.3.1"
+  version: "1.4.0"
 ---
 
 # 办理 Daisy 开发任务
@@ -12,6 +12,8 @@ metadata:
 ## 开工或恢复
 
 - 用户给出任务 URI、项目和任务 ID 时，直接用 `task_detail(project, task_id)` 读取当前目标、验收条件、父子关系、版本、事件和依据。任务 URI 指定的项目应与操作者选定的项目一致。
+- 分发事件只显示本任务收到的内容。检查 `events[].messages[].source_type`，其中 `original` 表示原消息，`extract` 表示原文片段，`rewrite` 表示拆分改写。改写文本不能当作发送者的逐字引语。需要核对时在 `task_detail` 加 `include_original: true`，查看 `messages[].original_text`。完整消息中可能还有其他任务的要求。
+- 默认只返回当前有效的事件。复盘更正时可加 `include_history: true`，从第一页开始读取。带有非空 `superseded_by` 的事件已被替代，不再作为当前要求或回复依据。
 - 只有标题或线索时，用 `search_tasks(project, query)`；恢复当前聊天时用 `search_tasks(project, source_agent, session_id)`。使用宿主报告的原生会话 ID，Codex 使用 `codex`，Cursor 使用 `cursor`。分页用返回的游标。核对标题、父路径和状态再打开详情。多个匹配时展示候选，请用户选定。当前聊天没有关联且没有任务线索时，继续用户原本的工作。
 - 项目启动钩子可能已提供详情摘要。用户在本轮明确指定的任务优先。MCP 延迟就绪时，在第一次办理操作重做上述读取。无法读取时保留待办意图，告知具体缺少的连接或授权。
 - 用户已指明办理目标后，用 `attach_task_source` 带上 `project`、`task_id`、`source_agent`、原生 `session_id` 和 `request_key`。仅供浏览时保持只读。获得 `daisy_session_id` 后可以用它标识后续写入的来源。宿主未提供原生 ID 时，仍可查任务；需要登记时获取真实的宿主会话 ID。任务详情中的其他办理来源用于交接，当前操作者只登记自己的来源。
@@ -24,7 +26,7 @@ metadata:
 
 ## 回复任务中的飞书消息
 
-1. 在 `task_detail` 的 `events[].messages[]` 找到用户要回复的原话，按正文、发送人和时间确认。使用该消息的整数 `seq`。不要用事件序号、数组位置、会话 ID 或手抄的飞书 ID。多条消息都符合时先澄清，不默认回复最后一条。
+1. 在 `task_detail` 的 `events[].messages[]` 找到用户要回复的消息，按正文、发送人和时间确认。拆分或改写后仍回复整条来源消息。使用该消息的整数 `seq`。不要用事件序号、数组位置、会话 ID 或手抄的飞书 ID。多条消息都符合时先澄清，不默认回复最后一条。
 2. **有本地附件时转到下方「用本地附件回复任务消息」。** 纯文字回复通过 `send_message` 传当前 `project`、`task_id`、数字 `reply_to` 和 `text`。示例中的 42 代表选中的消息序号。
    ```json
    {"project":"sample","task_id":"T-1","reply_to":42,"text":"报告已整理好。","dry_run":true}

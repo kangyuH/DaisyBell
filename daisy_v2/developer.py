@@ -4,6 +4,7 @@ import json
 from urllib.parse import quote
 
 from .events import PUBLIC_EVENTS
+from .fragments import read_fragments
 from .store import Problem, allrows, digest, fail, ident, need, one, packed
 
 
@@ -116,6 +117,31 @@ def _search(db, a, actor):
     return dict(tasks=tasks, next_cursor=cursor)
 
 
+def fragment_index(fragments):
+    """Collect task-specific outputs without changing the original message index."""
+    index = {}
+    for part in fragments:
+        index.setdefault((part["event_id"], part["message_id"]), []).append(part)
+    return index
+
+
+def source_message(message, parts, include_original=False):
+    """One reply target per source message, even when it supplies multiple excerpts."""
+    result = dict(message)
+    if include_original:
+        result["original_text"] = message["text"]
+    if parts:
+        ordered = sorted(parts, key=lambda part: part["start"])
+        result["text"] = "\n".join(part["text"] for part in ordered)
+        result["source_type"] = parts[0]["mode"]
+        if any(part["mode"] == "rewrite" for part in parts):
+            result["source_type"] = "rewrite"
+    else:
+        # Older V3 decisions linked the entire message.
+        result["source_type"] = "original"
+    return result
+
+
 def _detail(db, a, actor, now):
     from .deliveries import history
 
@@ -134,9 +160,16 @@ def _detail(db, a, actor, now):
     task["agent_sources"] = _source_rows(db, project, tid)
     for source in task["agent_sources"]:
         del source["task_id"]
-    limit, before, prefix = _page(a, ["events", project, tid])
-    sql = "SELECT e.seq AS position,e.* FROM (" + PUBLIC_EVENTS + ") e WHERE e.project=? AND e.task_id=?"
+    include_history = a.get("include_history", False)
+    scope = ["events", project, tid]
+    if include_history:
+        scope.append("history")
+    limit, before, prefix = _page(a, scope)
+    sql = f"""SELECT e.seq AS position,e.*,newer.id AS superseded_by FROM ({PUBLIC_EVENTS}) e
+              LEFT JOIN events newer ON newer.supersedes=e.id WHERE e.project=? AND e.task_id=?"""
     params = [project, tid]
+    if not include_history:
+        sql += " AND newer.id IS NULL"
     if before is not None:
         sql += " AND e.seq<?"
         params.append(before)
@@ -151,6 +184,12 @@ def _detail(db, a, actor, now):
             (project, event["id"]),
         )
         event["sources"] = [message["id"] for message in messages]
+        if messages and event["origin"] in {"dispatch", "correction"}:
+            parts = fragment_index(read_fragments(db, project, event["id"]))
+            messages = [
+                source_message(m, parts.get((event["id"], m["id"])), a.get("include_original", False))
+                for m in messages
+            ]
         if messages or event["origin"] == "dispatch":
             event["messages"] = messages
         if event["origin"] == "dispatch":

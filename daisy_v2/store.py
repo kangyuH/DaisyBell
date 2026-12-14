@@ -10,6 +10,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
+from . import fragments
 from .events import DISPATCHER_EVENTS, EVENT_SCHEMA, snapshot_events
 
 
@@ -164,7 +165,7 @@ CREATE TABLE IF NOT EXISTS delivery_files(
  PRIMARY KEY(delivery_id,slot));
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
-""" + OUTBOX_SCHEMA + "\nPRAGMA user_version=3;\n"
+""" + fragments.SCHEMA + OUTBOX_SCHEMA + "\nPRAGMA user_version=3;\n"
 
 
 # The workbench polls this per-project counter. Update it in the same transaction
@@ -1020,6 +1021,15 @@ class Store:
             (project, tid),
         )
         for ev in events:
+            if not ev["superseded_by"]:
+                del ev["superseded_by"]
+            # Keep task lookup compact. The workbench alone needs the audit groups.
+            parts = fragments.read_fragments(db, project, ev["id"])
+            if parts:
+                ev["fragments"] = [
+                    {key: part[key] for key in ("message_id", "mode", "text")}
+                    for part in sorted(parts, key=lambda p: p["start"])
+                ]
             ev["sources"] = [
                 r[0]
                 for r in db.execute(
@@ -1047,12 +1057,8 @@ class Store:
                         "conflict", "run already committed with different request", 409
                     )
                 return {"receipt": json.loads(old["payload"])}
-            members = {
-                r[0]
-                for r in db.execute(
-                    "SELECT message_id FROM members WHERE batch_id=?", (bid,)
-                )
-            }
+            attribution = fragments.Attribution(db, project, bid)
+            members = set(attribution.messages)
             seen = {
                 r[0]
                 for r in db.execute(
@@ -1067,25 +1073,15 @@ class Store:
                     409,
                 )
             coverage = {mid: set() for mid in members}
-            refs = set()
-            for a1 in actions:
-                if not isinstance(a1, dict):
+            source_ids = {}
+            for action in actions:
+                if not isinstance(action, dict):
                     fail("invalid_input", "invalid action")
-                ref = need(a1.get("ref"), "action.ref")
-                sources = a1.get("sources")
-                if (
-                    ref in refs
-                    or not isinstance(sources, list)
-                    or not sources
-                    or not all(isinstance(x, str) and x in members for x in sources)
-                    or len(sources) != len(set(sources))
-                ):
-                    fail(
-                        "invalid_sources",
-                        "actions need unique refs and unique member sources",
-                    )
-                refs.add(ref)
-                for mid in sources:
+                ref = need(action.get("ref"), "action.ref")
+                if ref in source_ids:
+                    fail("invalid_sources", "duplicate action ref")
+                source_ids[ref] = attribution.add(action)
+                for mid in source_ids[ref]:
                     coverage[mid].add(ref)
             declared = set()
             for d in dispositions:
@@ -1116,6 +1112,7 @@ class Store:
             if declared != members:
                 fail("invalid_coverage", "all members need a disposition")
             resulting, task_refs, base_versions = [], {}, {}
+            prior_ids = set()
             now = self.clock()
             for action in actions:
                 ref, kind = action["ref"], action.get("kind")
@@ -1131,6 +1128,9 @@ class Store:
                         (need(action.get("event_id"), "event_id"), project, bid),
                         "prior batch event",
                     )
+                    if prior["id"] in prior_ids:
+                        fail("invalid_action", "an event can be reused or corrected only once")
+                    prior_ids.add(prior["id"])
                     if db.execute(
                         "SELECT 1 FROM events WHERE supersedes=?", (prior["id"],)
                     ).fetchone():
@@ -1143,7 +1143,7 @@ class Store:
                                 (prior["id"],),
                             )
                         }
-                        if linked != set(action["sources"]):
+                        if linked != set(source_ids[ref]):
                             fail("invalid_sources", "reused event sources differ")
                         db.execute(
                             "INSERT INTO dispatch_actions VALUES(?,?,?,?,?,NULL)",
@@ -1216,12 +1216,13 @@ class Store:
                 )
                 db.executemany(
                     "INSERT INTO sources VALUES(?,?,?)",
-                    ((eid, project, m) for m in action["sources"]),
+                    ((eid, project, m) for m in source_ids[ref]),
                 )
                 task_refs[ref] = tid
                 resulting.append(
                     {"ref": ref, "kind": kind, "task_id": tid, "event_id": eid}
                 )
+            attribution.save(db, resulting)
             if run["expires_at"] <= self.clock():
                 fail("lease_lost", "lease expired during this submission", 409)
             receipt = {
@@ -1440,7 +1441,15 @@ class Store:
                 db, project, tid, "correction", actor, now, supersedes
             )
             db.execute("INSERT INTO event_corrections VALUES(?,?)", (eid, body))
-            for mid in a.get("sources", []):
+            sources = a.get("sources")
+            if sources is not None and (
+                not isinstance(sources, list) or not all(isinstance(x, str) for x in sources)
+                or len(set(sources)) != len(sources)
+            ):
+                fail("invalid_sources", "expected unique source message IDs")
+            if supersedes:
+                sources = fragments.inherit(db, project, supersedes, eid, tid, sources)
+            for mid in sources or []:
                 one(
                     db,
                     "SELECT id FROM messages WHERE project=? AND id=?",
@@ -1496,6 +1505,7 @@ class Store:
             )
             data["receipts"] = [json.loads(r["payload"]) for r in data["receipts"]]
             data["runs"] = [self.public_run(r) for r in data["runs"]]
+            data["fragments"] = fragments.read_fragments(db, project)
             data["events"] = snapshot_events(db, project)
             enrich_snapshot(db, project, data)
             return dict(data, project=project)

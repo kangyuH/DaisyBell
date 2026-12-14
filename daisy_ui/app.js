@@ -329,6 +329,19 @@ function rebuildIndex() {
     if (!index.eventSources.has(event_id)) index.eventSources.set(event_id, []);
     index.eventSources.get(event_id).push(message_id);
   }
+  index.replacements = new Map(all("events").filter(e => e.supersedes).map(e => [e.supersedes, e]));
+  index.fragments = new Map();
+  const groups = new Map();
+  for (const f of all("fragments")) {
+    if (!index.fragments.has(f.event_id)) index.fragments.set(f.event_id, []);
+    index.fragments.get(f.event_id).push(f);
+    if (!groups.has(f.group_id)) groups.set(f.group_id, []);
+    groups.get(f.group_id).push(f);
+  }
+  // Audit the entire instruction, including outputs that were literal extracts.
+  index.rewrites = [...groups.values()].filter(group => group.some(f => f.mode === "rewrite"))
+    .sort((a, b) => index.events.get(b[0].event_id).seq - index.events.get(a[0].event_id).seq);
+  if ($("rewrite-dialog").open) renderRewrites();
   const firstReceipts = new Map();
   index.runAnchors = new Map();
   for (const run of all("runs")) {
@@ -381,7 +394,7 @@ function setPane(value) {
   for (const b of document.querySelectorAll(".mobile-tabs button"))
     b.setAttribute("aria-pressed", String(b.dataset.pane === value));
 }
-function navigate(id, mode = state.mode, batchId = null, focusMember = false) {
+function navigate(id, mode = state.mode, batchId = null, focusMember = false, runId = null) {
   const msg = sourceMessage(id);
   if (!msg) return;
   state.beforeRun = null;
@@ -389,7 +402,7 @@ function navigate(id, mode = state.mode, batchId = null, focusMember = false) {
   const batch = batchId ? byId("batches", batchId) : own;
   const nextMode = mode === "batch" && batch ? "batch" : "message";
   const cursor = nextMode === "batch" ? batch.anchor : id;
-  if (batch?.id !== index.membership.get(state.focus)?.id) state.run = null;
+  if (runId || batch?.id !== index.membership.get(state.focus)?.id) state.run = runId;
   state.wholeBatch = nextMode === "batch" && !focusMember && id === cursor;
   state.mode = nextMode;
   state.initial = false;
@@ -806,12 +819,12 @@ for (const dialog of document.querySelectorAll(".detail-dialog")) {
   }
 }
 
-function openMessage(id, mode = "batch", panelId = "message-task") {
+function openMessage(id, mode = "batch", panelId = "message-task", runId = null) {
   if (!sourceMessage(id)) return;
   if ($("task-dialog").open) $("task-dialog").close();
   const dialog = $("message-dialog");
   setPane("chat");
-  navigate(id, mode, null, true);
+  navigate(id, mode, null, true, runId);
   if (!dialog.open) {
     renderMessageDialog();
     $("messages").querySelector('[aria-current="true"]')?.focus({ preventScroll: true });
@@ -927,7 +940,7 @@ function render(reveal = false) {
   if ($("message-dialog").open) renderMessageDialog();
   if ($("task-dialog").open) renderTaskDialog();
   if (focusedDialog?.open && !focused.isConnected)
-    focusedDialog.querySelector('[role="tab"][aria-selected="true"]').focus();
+    focusedDialog.querySelector('[role="tab"][aria-selected="true"]')?.focus();
 }
 
 function renderMessageDialog() {
@@ -1037,8 +1050,13 @@ function inspectMessage(parent, msg, batch, receipt) {
       el("small", kindName(act.kind)),
       linkTask(act.task_id, receiptScope(receipt)),
     );
-    for (const id of index.eventSources.get(act.event_id) || [])
-      card.append(linkMessage(id));
+    for (const id of index.eventSources.get(act.event_id) || []) {
+      const parts = messageFragments(act.event_id, id), message = sourceMessage(id);
+      if (parts.length && message) {
+        const content = fragmentText(message, parts);
+        card.append(id === msg.id ? content : timelineMessage(message, content));
+      } else card.append(linkMessage(id));
+    }
     parent.append(card);
   }
 }
@@ -1063,6 +1081,35 @@ function notes(parent, kind, id) {
         ),
       ),
     );
+}
+function messageFragments(eventId, messageId) {
+  return index.fragments.get(eventId)?.filter(f => f.message_id === messageId)
+    .sort((a, b) => a.start - b.start) || [];
+}
+function highlightedSource(message, fragment, wholeGroup = false) {
+  // Ledger offsets are Unicode code points. JS string indices count UTF-16 units.
+  const chars = Array.from(message.text);
+  const start = wholeGroup ? fragment.start : fragment.original_start ?? fragment.start;
+  const end = wholeGroup ? fragment.end : fragment.original_end ?? fragment.end;
+  const line = el("p", null, "original");
+  line.append(chars.slice(0, start).join(""), el("mark", chars.slice(start, end).join("")),
+    chars.slice(end).join(""));
+  return line;
+}
+function fragmentText(message, parts) {
+  const content = el("div");
+  for (const part of parts) {
+    if (part.mode === "rewrite") content.append(el("span", "拆分改写", "badge rewrite-label"));
+    content.append(el("p", part.text || "（无文本）", "timeline-text"));
+    if (part.mode === "original") continue;
+    const fold = el("details", null, "fragment-source");
+    fold.append(el("summary", "查看完整原文"));
+    fold.ontoggle = () => {
+      if (fold.open && !fold.querySelector("p")) fold.append(highlightedSource(message, part));
+    };
+    content.append(fold);
+  }
+  return content;
 }
 function timelineMessage(message, content) {
   const row = el("div", null, "timeline-message");
@@ -1092,13 +1139,18 @@ function appendEvidence(card, event) {
   }
   for (const id of index.eventSources.get(event.id) || []) {
     if (linked.has(id)) continue;
-    card.append(messageEvidence(id, "引用原文 · "));
+    const parts = messageFragments(event.id, id), message = sourceMessage(id);
+    if (parts.length && message) card.append(timelineMessage(message, fragmentText(message, parts)));
+    else card.append(messageEvidence(id, "引用原文 · "));
   }
 }
 function timelineRows(taskId, scope) {
   const rows = [];
   for (const event of all("events")) {
     if (event.task_id !== taskId || !eventVisible(event, scope)) continue;
+    const replacement = index.replacements.get(event.id);
+    if (replacement && eventVisible(replacement, scope) &&
+        (event.origin === "dispatch" || index.fragments.has(event.id))) continue;
     const sources = index.eventSources.get(event.id) || [];
     if (event.origin === "dispatch" && sources.length) {
       for (const id of sources) {
@@ -1118,8 +1170,9 @@ function timelineCard(row, sessions) {
   if (event.origin === "dispatch") {
     if (message) {
       header.append(personLabel("b", message, message.sender), el("small", date(time)));
-      const content = el("div");
-      content.append(header, el("p", message.text || "（无文本）", "timeline-text"));
+      const parts = messageFragments(event.id, message.id);
+      const content = fragmentText(message, parts.length ? parts : [{ mode: "original", text: message.text }]);
+      content.prepend(header);
       card.append(timelineMessage(message, content));
     } else card.append(el("p", row.id ? "无法读取原文 · " + row.id : "没有关联原文", "muted"));
   } else {
@@ -1145,7 +1198,7 @@ function taskDetail(parent, row, asOf = null) {
   }
   if (row.goal) section(parent, "任务目标").append(el("p", row.goal));
   if (row.acceptance) section(parent, "验收条件").append(el("p", row.acceptance));
-  const events = section(parent, "事件与原话");
+  const events = section(parent, "事件与来源");
   const entries = timelineRows(row.id, asOf);
   const shownActions = new Set();
   for (const entry of entries) {
@@ -1513,6 +1566,7 @@ function resetView() {
   state.dialogTime = null;
   state.collapsed.clear();
   $("message-search").value = "";
+  $("rewrite-search").value = "";
   searchMessages();
   $("filter").value = "";
   setPane("chat");
@@ -1526,10 +1580,11 @@ function resetView() {
     "task-sessions",
     "task-copy-status",
     "notes-content",
+    "rewrite-content",
     "thread",
   ])
     $(id).replaceChildren();
-  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "dialog", "debug-dialog"])
+  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "rewrite-dialog", "dialog", "debug-dialog"])
     if ($(id).open) $(id).close();
 }
 $("exit").onclick = () => {
@@ -1610,6 +1665,64 @@ for (const id of ["message-dialog", "task-dialog"]) {
     document.querySelector(selector)?.focus({ preventScroll: true });
   });
 }
+function rewriteOutput(part, task) {
+  const event = index.events.get(part.event_id);
+  const next = index.replacements.get(event.id);
+  const row = el("div", null, next ? "history replaced" : "history");
+  const target = el("div", null, "row");
+  const openEvent = (e) => {
+    openTask(e.task_id, { time: e.created });
+    const entry = [...$("task-content").querySelectorAll(".timeline-entry")].find(x => x.dataset.event === e.id);
+    entry?.scrollIntoView({ block: "center" });
+  };
+  const rewritten = part.mode === "rewrite";
+  target.append(el("span", rewritten ? "改写" : "原文", rewritten ? "badge rewrite-label" : "badge"),
+    button(label(task), () => openEvent(event), "link"),
+    el("small", event.origin === "correction" ? "人工更正" : kindName(event.kind)));
+  if (next) target.append(button("已更正 · 查看后续", () => openEvent(next), "link"));
+  else target.append(el("small", "当前有效"));
+  row.append(target, el("p", part.text), el("small", event.id + " · " + date(event.created)));
+  return row;
+}
+function renderRewrites() {
+  const box = $("rewrite-content");
+  const tasks = new Map(all("tasks").map(t => [t.id, t]));
+  const query = $("rewrite-search").value.trim().toLowerCase();
+  const results = document.createDocumentFragment();
+  let count = 0;
+  for (const group of index.rewrites) {
+    const first = group[0], message = sourceMessage(first.message_id);
+    const taskFor = (part) => tasks.get(index.events.get(part.event_id).task_id);
+    if (query) {
+      const fields = [message.text, message.id, ...group.flatMap(f => [f.text, label(taskFor(f)), taskFor(f)?.id])];
+      if (!fields.some(value => value?.toLowerCase().includes(query))) continue;
+    }
+    count++;
+    const card = el("section", null, "rewrite-group");
+    const heading = el("div", null, "row");
+    const runId = index.eventRuns.get(first.event_id);
+    heading.append(el("h3", "消息 #" + message.seq), personLabel("b", message, message.sender),
+      el("small", date(clockValue(message))), messageButton(message.id, "查看会话", "link"));
+    if (runId) heading.append(button("批次与运行", () => openMessage(message.id, "batch", "batch-runs", runId), "link"));
+    const original = highlightedSource(message, first, true);
+    original.classList.add("rewrite-input");
+    card.append(heading, original);
+    for (const part of group) card.append(rewriteOutput(part, taskFor(part)));
+    results.append(card);
+  }
+  $("rewrite-count").textContent = count + " / " + index.rewrites.length + " 组";
+  if (!count) results.append(el("p", query ? "没有匹配的记录" : "本项目暂无拆分改写", "empty"));
+  box.replaceChildren(results);
+}
+$("rewrites").onclick = () => {
+  $("rewrite-search").value = "";
+  renderRewrites();
+  $("rewrite-dialog").showModal();
+  $("rewrite-search").focus();
+  $("rewrite-content").scrollTop = 0;
+};
+$("rewrite-search").oninput = renderRewrites;
+$("close-rewrites").onclick = () => $("rewrite-dialog").close();
 $("saved").onclick = () => {
   const box = $("notes-content");
   box.replaceChildren();

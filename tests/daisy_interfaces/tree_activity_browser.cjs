@@ -331,6 +331,74 @@ async function checkContent(page, fixture) {
   await page.keyboard.press("Escape");
 }
 
+function fragmentFixture() {
+  const data = snapshot();
+  data.messages[0].text = "A1提交，B1确认，A1复查。";
+  data.messages[3].text = "🔔 A2、A1明天交。";
+  const shared = { group_id: "split", message_id: "m4", start: 2, end: 10 };
+  const rewrite = { ...shared, event_id: "e4-0", mode: "rewrite", text: "A2明天交",
+    original_start: null, original_end: null };
+  // The original A2 assignment is later corrected to a different task.
+  const latest = { id: "move", task_id: "B1", actor: "reviewer", origin: "correction",
+    seq: data.events.length + 1, created: 5000, supersedes: rewrite.event_id, body: "Moved" };
+  data.events.push(latest);
+  data.sources.push({ event_id: latest.id, message_id: "m4" });
+  data.fragments = [
+    ...[10, 0].map(start => ({ event_id: "e1-0", message_id: "m1", group_id: "literal" + start,
+      mode: "extract", text: data.messages[0].text.slice(start, start + 4), start, end: start + 4,
+      original_start: start, original_end: start + 4 })),
+    rewrite,
+    { ...shared, event_id: "e4-1", mode: "extract", text: "A1明天交", original_start: 5, original_end: 10 },
+    { ...rewrite, event_id: latest.id },
+  ];
+  return data;
+}
+
+async function checkFragments(page) {
+  await page.locator("#token").fill("synthetic");
+  await page.locator("#signin button").click();
+  const task = page.locator("#task-dialog");
+  await page.locator('#tree [data-task="A1"] .tree-title').click();
+  assert.deepEqual(await task.locator(".timeline-text").allTextContents(), ["A1明天交", "A1提交", "A1复查"]);
+  assert.doesNotMatch(await task.innerText(), /B1确认|A2|拆分改写/);
+  await task.locator("summary").first().click();
+  await task.locator("mark").waitFor();
+  assert.equal(await task.locator("mark").textContent(), "A1明天交", "Unicode code point offset");
+  await page.keyboard.press("Escape");
+  await page.locator('#tree [data-task="A2"] .tree-title').click();
+  assert.equal(await task.locator(".timeline-entry").count(), 0, "superseded ownership is historical");
+  await page.keyboard.press("Escape");
+
+  await page.locator("#rewrites").click();
+  const audit = page.locator("#rewrite-dialog");
+  assert.equal(await audit.locator(".rewrite-group").count(), 1, "extract-only and reuse add no groups");
+  assert.equal(await audit.locator("mark").textContent(), "A2、A1明天交");
+  assert.deepEqual(await audit.locator(".history p").allTextContents(), ["A2明天交", "A1明天交", "A2明天交"]);
+  assert.equal(await audit.locator(".replaced").count(), 1);
+  await audit.locator("#rewrite-search").fill("A1复查");
+  assert.equal(await audit.locator(".rewrite-group").count(), 0);
+  await audit.locator("#rewrite-search").fill("A2明天交");
+  await audit.getByRole("button", {name:"A2", exact:true}).click();
+  assert.equal(await task.locator(".timeline-text").textContent(), "A2明天交");
+  assert.ok(await task.getByText("拆分改写", { exact:true }).isVisible());
+  assert.doesNotMatch(await task.innerText(), /A1明天交/);
+  await task.locator("summary").first().click();
+  await task.locator("mark").waitFor();
+  assert.equal(await task.locator("mark").textContent(), "A2、A1明天交");
+  await page.keyboard.press("Escape");
+  await audit.getByRole("button", {name:/查看后续/}).click();
+  assert.equal(await task.getAttribute("data-task"), "B1");
+  assert.equal(await task.locator('[data-event="move"] .timeline-text').textContent(), "A2明天交");
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await audit.locator("#rewrite-content").evaluate(box => box.scrollWidth <= box.clientWidth));
+  await audit.getByRole("button", {name:"批次与运行"}).click();
+  assert.equal(await page.locator("#batch-runs select").inputValue(), "r4");
+  await page.keyboard.press("Escape");
+  await audit.getByRole("button", {name:"查看会话"}).click();
+  assert.equal(await page.locator("#message-dialog").getAttribute("data-message"), "m4");
+}
+
 async function main() {
   const browser = await chromium.launch({ channel: process.env.DAISY_BROWSER_CHANNEL });
   try {
@@ -360,6 +428,9 @@ async function main() {
     fixture = contentFixture();
     await page.reload();
     await checkContent(page, fixture);
+    fixture = fragmentFixture();
+    await page.reload();
+    await checkFragments(page);
     assert.deepEqual(errors, []);
     console.log("Tree activity browser regression passed on Chromium " + browser.version());
   } finally {
