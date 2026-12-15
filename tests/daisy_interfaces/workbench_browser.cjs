@@ -80,6 +80,8 @@ async function main() {
     assert.equal(new URL(page.url()).origin, env.origin, "unexpected sign-in origin");
     await page.locator("#token").fill(env.token);
     await page.locator("#signin button").click();
+    await page.locator('[data-act="tools"]').click();
+    await page.locator('[data-act="review"]').click();
     await page.locator("#workspace").waitFor();
     const project = page.locator("#project");
     if (await project.inputValue() !== env.project) {

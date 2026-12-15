@@ -126,6 +126,8 @@ async function check(page) {
 
   await page.locator("#token").fill("synthetic");
   await page.locator("#signin button").click();
+  await page.locator('[data-act="tools"]').click();
+  await page.locator('[data-act="review"]').click();
   await page.locator("#workspace").waitFor();
   assert.equal(await page.locator("#tree-time").inputValue(), "latest");
   assert.equal(await page.locator("#next").isDisabled(), true);
@@ -281,6 +283,8 @@ function contentFixture() {
 async function checkContent(page, fixture) {
   await page.locator("#token").fill("synthetic");
   await page.locator("#signin button").click();
+  await page.locator('[data-act="tools"]').click();
+  await page.locator('[data-act="review"]').click();
   await page.locator("#start").click();
   await page.locator("#next").click();
   await page.locator('#messages [data-message="m1"]').click();
@@ -357,6 +361,8 @@ function fragmentFixture() {
 async function checkFragments(page) {
   await page.locator("#token").fill("synthetic");
   await page.locator("#signin button").click();
+  await page.locator('[data-act="tools"]').click();
+  await page.locator('[data-act="review"]').click();
   const task = page.locator("#task-dialog");
   await page.locator('#tree [data-task="A1"] .tree-title').click();
   assert.deepEqual(await task.locator(".timeline-text").allTextContents(), ["A1明天交", "A1提交", "A1复查"]);

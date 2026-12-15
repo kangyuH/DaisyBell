@@ -16,6 +16,8 @@ async function run(base, tokenFile, expectedUpdate) {
     await page.goto(base);
     await page.locator("#token").fill((await fs.readFile(tokenFile, "utf8")).trim());
     await page.locator("#signin button").click();
+    await page.locator('[data-act="tools"]').click();
+    await page.locator('[data-act="review"]').click();
     await page.locator("#tree-time").selectOption("latest");
     async function detail(title) {
       await page.locator("#tree").getByRole("button", { name: title, exact: true }).click();

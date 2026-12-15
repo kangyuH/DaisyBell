@@ -48,6 +48,8 @@ async function check(page, origin) {
   await page.goto(origin);
   await page.locator("#token").fill("operator-for-test");
   await page.locator("#signin button").click();
+  await page.locator('[data-act="tools"]').click();
+  await page.locator('[data-act="review"]').click();
   await page.locator("#debug-toggle").click();
   await page.locator("#debug-confirm").click();
   const select = page.locator("#dispatcher-runtime");

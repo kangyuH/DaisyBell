@@ -31,6 +31,14 @@ python3 -m daisy_v2.server --config "$HOME/daisy-state/example/config.json"
 
 Open the configured loopback address (default port 8090). Sign into the WebUI with the private `human.token` generated in the new instance. `GET /healthz` checks the listener. MCP uses `POST /mcp` with a bearer. Use SSH forwarding or an authenticated TLS reverse proxy for a second machine. Keep the database on local persistent storage. For an online backup use SQLite's backup operation, which includes committed WAL data.
 
+### Read tasks and trace messages
+
+The WebUI opens on **任务**. Choose a task in the project tree to read its event history, goal, acceptance criteria, notes and linked sessions. **复制提示词** copies a project-qualified read-only handoff prompt. The reader follows the latest ledger, with no separate task status workflow.
+
+**消息** lists the project's recorded originals, including messages without a task. Filter by source and topic, or press Ctrl+K (Command+K on macOS) to search tasks, speakers and originals. A source uses the recorded identity and chat ID. Open a linked task from a message or expand **查看原文** on a task entry to trace it back to the conversation.
+
+Use **更多工具 → 复核与调试** for the replay cursor, historical task tree, corrections and dispatcher controls. **返回工作台** restores the reading position. The two views use the same API, project, grants and refresh schedule.
+
 ## Upgrade the task ledger to V3
 
 New instances start with SQLite schema version 3. For an existing unversioned ledger, finish active runs, pause writers and stop the old service. Make a consistent SQLite backup, verify it with `PRAGMA integrity_check` and archive it with its checksum and service revision. Keep the original database intact. Run the offline converter on the backup in a private directory.
@@ -150,7 +158,7 @@ Replace private agent configuration atomically for subsequent sessions. The daem
 
 ## Control the dispatcher from the workbench
 
-The project operator can enable Debug in the WebUI and confirm the prompt to expose the dispatcher controls. The human token requires the explicit `dispatcher` permission. The instance builder grants this to the initial operator. For an existing instance, add the permission to the intended operator's configuration and reload the service.
+The project operator can open **更多工具 → 复核与调试**, enable Debug and confirm the prompt to expose the dispatcher controls. The human token requires the explicit `dispatcher` permission. The instance builder grants this to the initial operator. For an existing instance, add the permission to the intended operator's configuration and reload the service.
 
 The executor menu shows available entry aliases for the project. Select one for the next eligible claim or clear the override to use the local default. An active session keeps its original entry. If a selection becomes unavailable, restore the entry or change the selection. Reports expire after the longer of 30 seconds and two lease periods. After a Core restart, wait for the daemon to report again.
 
