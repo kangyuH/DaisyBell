@@ -69,6 +69,10 @@ function date(value) {
   return d ? d.toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) : "—";
 }
 function notice(message, error = false) {
+  if (!$("daily").hidden && message) {
+    reader.toast(message);
+    return;
+  }
   $("notice").textContent = message;
   $("notice").classList.toggle("error", error);
 }
@@ -125,6 +129,7 @@ async function loadDisplayNames() {
     if (epoch !== state.projectEpoch || token !== state.token || project !== state.project ||
         Array.isArray(state.data?.display_names)) return;
     state.displayNames = displayNameMap(entries);
+    reader.update();
     for (const node of document.querySelectorAll("[data-person]"))
       node.textContent = state.displayNames.get(node.dataset.person) || node.title;
   } catch {
@@ -159,6 +164,7 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
     if (!all("batches").length && all("messages").length) state.mode = "message";
     jump(steps().length);
   } else render();
+  reader.update();
   if (!Array.isArray(data.display_names) && loadNames && data.messages?.some(m => m.sender || m.mentions?.length))
     void loadDisplayNames();
 }
@@ -322,7 +328,7 @@ async function signIn(event) {
     $("token").value = "";
     $("login").hidden = true;
     $("tools").hidden = false;
-    $("workspace").hidden = false;
+    reader.show();
     notice("");
   } catch (err) {
     state.token = "";
@@ -1174,9 +1180,9 @@ function appendEvidence(card, event) {
     else card.append(messageEvidence(id, "引用原文 · "));
   }
 }
-function timelineRows(taskId, scope) {
+function timelineRows(taskId, scope, events = all("events")) {
   const rows = [];
-  for (const event of all("events")) {
+  for (const event of events) {
     if (event.task_id !== taskId || !eventVisible(event, scope)) continue;
     const replacement = index.replacements.get(event.id);
     if (replacement && eventVisible(replacement, scope) &&
@@ -1517,6 +1523,7 @@ function modal(title, fields, action) {
   $("dialog").showModal();
 }
 async function perform(suffix, data, idempotent) {
+  const requestEpoch = state.projectEpoch;
   let storageKey;
   if (idempotent) {
     const payload = new TextEncoder().encode(
@@ -1530,7 +1537,9 @@ async function perform(suffix, data, idempotent) {
     data.key = sessionStorage.getItem(storageKey) || crypto.randomUUID();
     sessionStorage.setItem(storageKey, data.key);
   }
+  if (requestEpoch !== state.projectEpoch) return;
   const result = await api(url(suffix), "POST", data);
+  if (requestEpoch !== state.projectEpoch) return;
   if (storageKey) sessionStorage.removeItem(storageKey);
   if (result.run_id) state.run = result.run_id;
   notice(
@@ -1539,12 +1548,15 @@ async function perform(suffix, data, idempotent) {
 }
 $("action-form").onsubmit = async (event) => {
   event.preventDefault();
+  const epoch = state.projectEpoch;
   $("submit").disabled = true;
   try {
     await submitAction(Object.fromEntries(new FormData(event.currentTarget)));
+    if (epoch !== state.projectEpoch) return;
     $("dialog").close();
     await refresh();
   } catch (err) {
+    if (epoch !== state.projectEpoch) return;
     $("form-error").textContent = err.message;
     if (err.status === 409) {
       const oldTask = byId("tasks", state.dialogTask);
@@ -1574,6 +1586,9 @@ $("sync").onclick = () =>
     .then(() => notice("已刷新"))
     .catch((e) => notice(e.message, true));
 function resetView() {
+  reader.clear();
+  submitAction = null;
+  notice("");
   ++state.projectEpoch;
   state.dispatcher = null;
   state.snapshotRevision = null;
@@ -1581,6 +1596,7 @@ function resetView() {
   state.awaitingStep = false;
   renderDispatcher();
   state.data = null;
+  for (const key of Object.keys(index)) delete index[key];
   state.mode = "batch";
   state.cursor = null;
   state.focus = null;
@@ -1623,6 +1639,8 @@ $("exit").onclick = () => {
   $("workspace").hidden = true;
   $("tools").hidden = true;
   $("login").hidden = false;
+  $("project").replaceChildren();
+  state.project = "";
   notice("");
 };
 $("project").onchange = () => {
@@ -1802,7 +1820,7 @@ for (const b of document.querySelectorAll(".mobile-tabs button"))
   b.onclick = () => setPane(b.dataset.pane);
 document.addEventListener("keydown", (ev) => {
   if (
-    !state.data ||
+    !state.data || !$("daily").hidden ||
     document.querySelector("dialog[open]") ||
     ev.target.closest("input,select,textarea,[contenteditable]")
   )
@@ -1814,3 +1832,1119 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 setPane("chat");
+
+// The task reader and the historical review UI have independent navigation state.
+const reader = (() => {
+  const mobile = matchMedia("(max-width:760px)");
+  const html = (s) =>
+    String(s ?? "").replace(
+      /[&<>"']/g,
+      (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+    );
+  const icons = {
+    turn: "M4 4v10h16m-5-5 5 5-5 5",
+    down: "m6 9 6 6 6-6",
+    up: "m6 15 6-6 6 6",
+    right: "m9 6 6 6-6 6",
+    left: "m15 6-6 6 6 6",
+    arrow: "M3 12h17m-6-6 6 6-6 6",
+    back: "M21 12H4m6 6-6-6 6-6",
+    close: "m5 5 14 14M5 19 19 5",
+    check: "m4 12 5 5L20 6",
+    more: "M4 12h.1M12 12h.1M20 12h.1",
+    copy: "M8 8h12v13H8z M4 16H3V3h12v1",
+    expand: "M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6",
+    shrink: "M4 10h6V4m4 0v6h6M4 14h6v6m4 0v-6h6",
+    fold: "M6 3l6 6 6-6M6 21l6-6 6 6",
+    unfold: "M6 9l6-6 6 6M6 15l6 6 6-6",
+    chat: "M3 4h18v13H9l-5 4v-4H3z M7 10h10",
+    file: "M5 3h10l4 4v14H5zM8 11h8m-8 4h6",
+    review: "M4 4v16M20 4v16M8 5l9 7-9 7z",
+    note: "M4 3h16v13l-5 5H4zM14 20v-5h5M8 8h8m-8 4h4",
+    edit: "m4 16 12-12 4 4L8 20l-5 1zM13 7l4 4",
+
+    folder: "M3 5h7l2 2h9v13H3z",
+  };
+  const icon = (k) =>
+    `<svg viewBox="0 0 24 24" aria-hidden="true">${k === "find" ? '<circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/>' : k === "brand" ? Array.from({ length: 10 }, (_, i) => `<path d="M12 0v10.25" transform="rotate(${i * 36} 12 12)"/>`).join("") : `<path d="${icons[k]}" ${k === "more" ? 'stroke-width="3.1"' : ""}/>`}</svg>`;
+  const btn = (action, label, css = "", attributes = "") =>
+    `<button type="button" data-act="${html(action)}" class="${css}" ${attributes}>${label}</button>`;
+  const ib = (act, glyph, name, cls = "") =>
+    btn(act, icon(glyph), "icon " + cls, `title="${name}" aria-label="${name}"`);
+  const tab = (a, title, n, current) =>
+    btn(
+      a,
+      title + (n !== null ? `<span class="mono">${n}</span>` : ""),
+      "tab",
+      `aria-pressed="${current}"`,
+    );
+  const mono = (s) => `<span class="mono">${html(s)}</span>`;
+  const label = {
+    subtask: "创建子任务",
+    dispatch: "消息记录",
+    message: "飞书摘录",
+    rewrite: "拆分改写",
+    work: "工作记录",
+    correction: "人工更正",
+  };
+  let today, yesterday;
+  const day = (t) =>
+    !t
+      ? ""
+      : t.startsWith(today)
+        ? "今天"
+        : t.startsWith(yesterday)
+          ? "昨天"
+          : t.slice(0, 4) !== today.slice(0, 4)
+            ? t.slice(0, 10)
+            : t.slice(5, 10).replace("-", "/");
+  const full = (t) => (t ? day(t) + " " + t.slice(11, 16) : "");
+  const stamp = (t) => (t ? (day(t) === "今天" ? t.slice(11, 16) : day(t)) : "—");
+  const source = (e) => !!e?.message;
+
+  let project,
+    s,
+    menuTrigger = null,
+    modalTrigger = null,
+    toastTimer,
+    searchFilter = "",
+    activeHit = -1;
+  const dateFmt = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  function when(value) {
+    const d = value instanceof Date ? value : timestamp(value);
+    return d ? dateFmt.format(d) : "";
+  }
+  const roomKey = (m) => JSON.stringify([m.platform || "", m.identity, m.chat_id]);
+  const personKey = (m) => JSON.stringify([m.identity, m.chat_id, m.sender]);
+  function indexBy(items, fn) {
+    const result = new Map();
+    for (const item of items) {
+      const key = fn(item);
+      if (!result.has(key)) result.set(key, []);
+      result.get(key).push(item);
+    }
+    return result;
+  }
+  function start(p) {
+    // All joins use IDs from this project's snapshot. Original messages exist independently of tasks.
+    const people = state.displayNames;
+    const messages = (p.messages || [])
+      .map((m) => ({
+        ...m,
+        by: people.get(personKey(m)) || m.sender || "未知发送者",
+        time: when(clockValue(m)),
+        ms: clockValue(m)?.getTime() || 0,
+        entries: [],
+      }))
+      .sort((a, b) => b.ms - a.ms || b.seq - a.seq);
+    const byId = new Map(messages.map((m) => [m.id, m]));
+    const rooms = new Map();
+    for (const [key, items] of indexBy(messages, roomKey)) {
+      const m = items[0],
+        id = String(m.chat_id || "未知来源"),
+        short = id.length > 10 ? id.slice(-4).toUpperCase() : id;
+      const threads = [...indexBy(items, topicKey)]
+        .filter(([, rows]) => rows.some((m) => m.topic_id))
+        .map(([tid, lines]) => {
+          const topic = lines.find((m) => m.topic_id).topic_id;
+          const root = lines.find((x) => x.id === topic || x.platform_id === topic) || lines.at(-1);
+          return {
+            tid,
+            lines: lines.slice().reverse(),
+            heading: (root.text || topic).replace(/\s+/g, " ").slice(0, 30),
+          };
+        });
+      const room = { key, id, short, identity: m.identity, items, threads, index: rooms.size + 1 };
+      room.threadIndex = new Map(threads.map((thread, i) => [thread.tid, i + 1]));
+      rooms.set(room.index, room);
+      for (const item of items) item.room = room;
+    }
+    const aliases = indexBy(rooms.values(), (room) => room.short);
+    for (const room of rooms.values()) {
+      const collision = aliases.get(room.short).length > 1;
+      room.title = collision ? room.id + " · " + room.identity : room.short;
+    }
+
+    const tasks = (p.tasks || []).map((t) => ({
+      ...t,
+      parent: t.parent_id,
+      sessions: (t.agent_sources || []).map((a) => ({
+        agent: a.source_agent,
+        id: a.session_id,
+        by: a.actor,
+        time: when(a.created),
+      })),
+    }));
+    const map = new Map(tasks.map((t) => [t.id, t]));
+    const descendants = indexBy(tasks, (t) => (map.has(t.parent) ? t.parent : null));
+    for (const t of tasks) if (!map.has(t.parent)) t.parent = null;
+    const grouped = indexBy(p.events || [], (e) => e.task_id);
+    const eventIndex = new Map();
+    for (const task of tasks) {
+      // Match the existing event timeline, including replacement visibility, time and ordering.
+      task.events = timelineRows(task.id, null, grouped.get(task.id) || []).map(
+        ({ event, message, time }) => {
+          const m = byId.get(message?.id);
+          const parts = m ? messageFragments(event.id, m.id) : [];
+          const row = {
+            owner: task.id,
+            key: encodeURIComponent(JSON.stringify([event.id, m?.id])),
+            type: m ? (parts.some((a) => a.mode === "rewrite") ? "rewrite" : "message") : event.origin,
+            by: m ? m.by : event.actor || "未知记录者",
+            time: when(time),
+            ms: time?.getTime() || 0,
+            text: m
+              ? parts.length
+                ? parts.map((a) => a.text).join("\n")
+                : m.text
+              : event.body || "未找到原文",
+            message: m,
+            original: m?.text,
+            parts,
+            event,
+          };
+          const ids = m
+            ? [m.id]
+            : new Set([
+                ...(index.eventSources.get(event.id) || []),
+                ...(event.evidence || [])
+                  .filter((item) => item.kind === "message")
+                  .map((item) => item.ref),
+              ]);
+          for (const id of ids) byId.get(id)?.entries.push(row);
+          eventIndex.set(row.key, row);
+          return row;
+        },
+      );
+    }
+    const order = (nodes) => {
+      for (const t of nodes) {
+        const children = descendants.get(t.id) || [];
+        order(children);
+        t.recent = Math.max(t.events[0]?.ms || 0, children[0]?.recent || 0);
+      }
+      nodes.sort((a, b) => b.recent - a.recent);
+    };
+    order(descendants.get(null) || []);
+    const latest = tasks.reduce(
+      (best, t) => ((t.events[0]?.ms || 0) > (best?.events[0]?.ms || 0) ? t : best),
+      null,
+    );
+    return {
+      task: latest?.id || descendants.get(null)?.[0]?.id,
+      map,
+      tasks,
+      descendants,
+      messages,
+      rooms,
+      byId,
+      eventIndex,
+      folded: new Set(),
+      open: new Set(),
+      tab: "events",
+      overview: false,
+      wide: false,
+      list: true,
+      view: "tasks",
+      treeY: 0,
+      scroll: new Map(),
+      channel: 0,
+      topics: new Map(),
+      positions: new Map(),
+      limits: new Map(),
+      feedFocus: null,
+      from: null,
+    };
+  }
+
+  const daily = $("daily");
+  const current = () => s.map.get(s.task);
+  const kids = (t) => s.descendants.get(t.id) || [];
+  const roots = () => s.descendants.get(null) || [];
+  const parents = () => s.tasks.filter((t) => kids(t).length);
+  const first = (t) => t.events[0];
+  const eventOf = (key) => s.eventIndex.get(key);
+  function clear() {
+    dismiss();
+    hideMenu();
+    clearTimeout(toastTimer);
+    for (const id of [
+      "reader",
+      "mast",
+      "treeHead",
+      "outline",
+      "inbox",
+      "channels",
+      "pop",
+      "sheet",
+      "toast",
+    ])
+      $(id).replaceChildren();
+    s = project = null;
+    document.querySelector(".mast").hidden = false;
+    daily.hidden = true;
+  }
+  function show() {
+    if (!s) return;
+    $("workspace").hidden = true;
+    document.querySelector(".mast").hidden = true;
+    daily.hidden = false;
+    notice("");
+    draw();
+  }
+  function openReview(id) {
+    remember();
+    dismiss();
+    hideMenu();
+    daily.hidden = true;
+    document.querySelector(".mast").hidden = false;
+    $("workspace").hidden = false;
+    render(true);
+    if (id) openMessage(id);
+    else $("back-reader").focus();
+  }
+  // Retain the first visible record if newer rows arrive above the reading position.
+  function anchor(box, selector) {
+    if (!box?.scrollTop) return null;
+    const top = box.getBoundingClientRect().top;
+    for (const node of box.querySelectorAll(selector)) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > top) return { id: node.id, y: rect.top - top };
+    }
+  }
+  function restore(box, item) {
+    if (!item || !box) return;
+    const node = $(item.id);
+    if (node && box.contains(node))
+      box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top - item.y;
+  }
+  function update() {
+    const next = start(state.data);
+    const reading = s && !daily.hidden;
+    const focus = reading && document.activeElement.dataset.act;
+    let position, treePosition;
+    if (reading) {
+      remember();
+      position = s.view === "messages" ? anchor($("feed"), ".post") : anchor($("paper"), ".entry");
+      treePosition = anchor($("outline"), "[id]");
+    }
+    if (s && project.id === state.project) {
+      for (const key of [
+        "folded",
+        "open",
+        "tab",
+        "overview",
+        "wide",
+        "list",
+        "view",
+        "treeY",
+        "scroll",
+        "positions",
+        "sourceY",
+        "feedFocus",
+        "from",
+        "limits",
+      ])
+        next[key] = s[key];
+      if (next.map.has(s.task)) next.task = s.task;
+      else {
+        next.tab = "events";
+        next.list = true;
+        next.wide = false;
+      }
+      const previous = new Map([...s.rooms.values()].map((r) => [r.key, r]));
+      for (const r of next.rooms.values()) {
+        const old = previous.get(r.key);
+        if (!old) continue;
+        if (s.channel === old.index) next.channel = r.index;
+        const topic = old.threads[s.topics.get(old.index) - 1];
+        if (topic) next.topics.set(r.index, r.threads.findIndex((t) => t.tid === topic.tid) + 1);
+      }
+    }
+    s = next;
+    project = { id: state.project, name: $("project").selectedOptions[0]?.text };
+    today = when(Date.now()).slice(0, 10);
+    yesterday = when(Date.now() - 86400000).slice(0, 10);
+    if ($("login").hidden && $("workspace").hidden) {
+      const menuAction = menuTrigger?.dataset.act;
+      hideMenu();
+      show();
+      restore(s.view === "messages" ? $("feed") : $("paper"), position);
+      restore($("outline"), treePosition);
+      if (menuAction) daily.querySelector('[data-act="' + escId(menuAction) + '"]')?.click();
+      if ($("sheet").open && $("query")) hits();
+      if (focus)
+        daily.querySelector('[data-act="' + escId(focus) + '"]')?.focus({ preventScroll: true });
+    }
+  }
+  const escId = (x) => CSS.escape(String(x));
+  function toast(message) {
+    $("toast").textContent = message;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => ($("toast").textContent = ""), 2300);
+  }
+  function header() {
+    $("mast").innerHTML = `<div class="brand">${icon("brand")}Daisy</div><span class="slash">/</span>
+    ${btn("project", html(project.name) + icon("down"), "flat project", 'aria-haspopup="true" aria-label="切换项目，当前为' + html(project.name) + '"')}
+    <nav id="nav" aria-label="工作台视图">
+      ${tab("view:tasks", "任务", null, s.view === "tasks")}${tab("view:messages", "消息", null, s.view === "messages")}
+    </nav>
+    <span class="fill"></span>
+    ${btn("find", icon("find") + "<span>搜索</span><kbd>Ctrl K</kbd>", "flat find", 'aria-label="搜索任务和原文" aria-keyshortcuts="Control+k Meta+k"')}
+    ${ib("tools", "more", "更多工具", "more")}`;
+  }
+  function draw() {
+    header();
+    for (const [id, v] of [
+      ["board", "tasks"],
+      ["mailbox", "messages"],
+    ])
+      $(id).hidden = s.view !== v;
+    if (s.view === "messages") drawMessages();
+    else {
+      drawTree();
+      drawReader();
+    }
+  }
+  function remember() {
+    if (s.view === "messages" && $("feed")) {
+      s.positions.set(positionKey(), $("feed").scrollTop);
+      s.sourceY = $("sourceList")?.scrollTop || 0;
+    }
+    if (s.view !== "tasks") return;
+    if ($("outline").offsetHeight) s.treeY = $("outline").scrollTop;
+    if ($("paper")?.offsetHeight) s.scroll.set(s.task + "/" + s.tab, $("paper").scrollTop);
+  }
+  function setLayout() {
+    $("board").className = [
+      s.overview ? "overview" : s.wide ? "wide" : "",
+      s.list ? "mobile-list" : "",
+    ].join(" ");
+  }
+  function drawTree() {
+    setLayout();
+
+    const groups = parents();
+    const closed = groups.every((t) => s.folded.has(t.id));
+    $("treeHead").innerHTML =
+      `<h1>项目任务</h1><span class="num mono">${s.tasks.length}</span><span class="fill"></span>
+    ${groups.length ? btn("fold-all", icon(closed ? "unfold" : "fold") + (closed ? "全部展开" : "全部折叠"), "text-btn") : ""}`;
+    function branch(t, depth) {
+      const rows = kids(t),
+        fold = s.folded.has(t.id),
+        selected = !s.overview && s.task === t.id;
+      const attrs = `id="node-${html(t.id)}" aria-pressed="${selected}"`;
+      const e = first(t);
+      if (!rows.length)
+        return btn(
+          "pick:" + t.id,
+          `<span class="name">${html(t.title)}</span>
+      <span class="peek">${e ? '<span class="source-type">' + html(label[e.type] || "工作记录") + "</span>" : ""}${html(e?.text?.slice(0, 180) || "暂无记录")}</span><span class="stamp" title="${e ? "最近记录 " + e.time : "暂无记录"}">${stamp(e?.time)}</span>`,
+          "leaf" + (selected ? " chosen" : ""),
+          attrs,
+        );
+      const row = `<div class="branch ${selected ? "chosen" : ""}">${btn("fold:" + t.id, icon(fold ? "right" : "down"), "fold", `aria-expanded="${!fold}" aria-label="${fold ? "展开" : "折叠"}${html(t.title)}"`)}
+      ${btn("pick:" + t.id, `<span class="name">${html(t.title)}</span>${mono(rows.length)}`, "parent", attrs)}</div>`;
+      if (fold) return row;
+      const children = rows.map((child) => branch(child, depth + 1)).join("");
+      return row + (depth > 0 && depth < 5 ? `<div class="indent">${children}</div>` : children);
+    }
+    $("outline").innerHTML =
+      roots()
+        .map((t) => branch(t, 0))
+        .join("") || '<p class="blank">暂无任务</p>';
+    $("outline").scrollTop = s.treeY;
+  }
+  function openTask(id, evKey, tabName = "events", setFocus = false) {
+    if (!s.map.has(id)) return;
+    remember();
+    const changedView = s.view !== "tasks";
+    if (changedView) s.from = s.view === "messages" ? "messages" : null;
+    s.view = "tasks";
+    s.task = id;
+    s.tab = tabName;
+    s.overview = false;
+    s.list = false;
+    const ancestors = new Set();
+    for (let p = current().parent; p && !ancestors.has(p); p = s.map.get(p)?.parent) {
+      ancestors.add(p);
+      s.folded.delete(p);
+    }
+    if (evKey && source(eventOf(evKey))) s.open.add(evKey);
+    if (changedView) draw();
+    else {
+      drawTree();
+      drawReader();
+    }
+    const key = $("node-" + id);
+    if (key && key.offsetWidth) {
+      key.scrollIntoView({ block: "nearest" });
+      if (setFocus) key.focus({ preventScroll: true });
+    }
+    if (evKey) {
+      const card = $(`ev-${evKey}`);
+      if (card) {
+        card.scrollIntoView({ block: "nearest" });
+        card.classList.add("jumped");
+        setTimeout(() => card.classList.remove("jumped"), 1400);
+      }
+    }
+  }
+  function goList() {
+    remember();
+    s.wide = false;
+    s.overview = true;
+    s.list = true;
+    drawTree();
+    drawReader();
+    const k = $("outline").querySelector('[data-act="pick:' + escId(s.task) + '"]');
+    k?.scrollIntoView({ block: "nearest" });
+  }
+  function switchView(view) {
+    if (view === s.view) return;
+    remember();
+    s.view = view;
+    s.from = null;
+    draw();
+  }
+  const positionKey = () =>
+    JSON.stringify([activeRoom()?.key, activeRoom()?.threads[s.topics.get(s.channel) - 1]?.tid]);
+  const activeRoom = () => s.rooms.get(s.channel);
+  const topicOf = (m) => m.room.threadIndex.get(topicKey(m)) || 0;
+  const roomLabel = (r) => (r ? "群聊 " + r.title : "全部消息");
+  const roomHint = (r) => [r.identity, r.id].filter(Boolean).join(" / ");
+  function changeSource(index, thread) {
+    remember();
+    s.channel = index;
+    if (thread != null) s.topics.set(index, thread);
+    s.feedFocus = null;
+    drawMessages();
+  }
+  function locateMessage(id) {
+    const m = s.byId.get(id);
+    if (!m) return;
+    remember();
+    s.from = s.view === "tasks" ? "tasks" : null;
+    s.view = "messages";
+    s.channel = m.room.index;
+    s.topics.set(s.channel, topicOf(m));
+    s.feedFocus = m.id;
+    draw();
+    const card = $("msg-" + id);
+    if (card) card.scrollIntoView({ block: "center" });
+    const selected = $("sourceList").querySelector(".chosen");
+    selected?.scrollIntoView({ block: "nearest" });
+  }
+  function post(m, room, thread) {
+    const links = [...new Map(m.entries.map((e) => [e.owner, e])).values()];
+    const number = topicOf(m),
+      topic = m.room.threads[number - 1];
+    const title = room
+      ? ""
+      : btn(
+          "channel:" + m.room.index,
+          html(roomLabel(m.room)),
+          "source-link",
+          `title="${html(roomHint(m.room))}"`,
+        );
+    const threadBtn =
+      !thread && topic?.lines.length > 1
+        ? btn("topic:" + m.id, icon("chat") + "查看话题 · " + topic.lines.length, "text-btn open-topic")
+        : "";
+    return `<article class="post${s.feedFocus === m.id ? " located" : ""}" id="msg-${html(m.id)}">
+    <div class="row post-head"><strong>${html(m.by)}</strong>${title}<span class="stamp push" title="${m.time}">${full(m.time)}</span></div>
+    <p class="entry-text">${html(m.text || "（无文本）")}</p>
+    <div class="post-links">${links.map((e) => btn("jump:" + e.key, icon("turn") + html(s.map.get(e.owner).title), "text-btn related")).join("")}${threadBtn}</div>
+  </article>`;
+  }
+  function drawMessages() {
+    const room = activeRoom(),
+      topics = room?.threads || [],
+      n = s.topics.get(s.channel) || 0;
+    const thread = topics[n - 1],
+      list = thread?.lines || room?.items || s.messages;
+    const rooms = [...s.rooms.values()];
+    const key = positionKey();
+    const limit = Math.max(s.limits.get(key) || 100, list.findIndex((m) => m.id === s.feedFocus) + 1);
+    s.limits.set(key, limit);
+    $("channels").innerHTML = `<div class="sources-head"><h1>消息来源</h1></div>
+    <nav id="sourceList" class="scroller" aria-label="按群筛选">
+    ${btn("channel:0", icon("chat") + "全部消息" + mono(s.messages.length), "all-sources" + (room ? "" : " chosen"), `aria-pressed="${!room}"`)}
+    <h3>飞书群聊　${rooms.length}</h3>
+    ${rooms
+      .map((r) => {
+        const m = r.items[0];
+        return btn(
+          "channel:" + r.index,
+          `<span class="row"><strong>${html(roomLabel(r))}</strong>${mono(r.items.length)}</span>
+        <span class="preview-line">${html(m.by)}　${html(m.text || "（无文本）")}</span>`,
+          "room" + (room === r ? " chosen" : ""),
+          `title="${html(roomHint(r))}" aria-pressed="${r === room}"`,
+        );
+      })
+      .join("")}</nav>`;
+    $("sourceList").scrollTop = s.sourceY || 0;
+    const selectSource = `<label class="choose-source mobile">来源<select id="roomPicker" aria-label="切换消息来源">${[null, ...rooms].map((r) => `<option value="${r?.index || 0}" ${(r?.index || 0) === s.channel ? "selected" : ""}>${html(roomLabel(r))}</option>`).join("")}</select>${icon("down")}</label>`;
+    const selectTopic = topics.length
+      ? `<label class="choose-topic ${thread ? "filtered" : ""}"><select aria-label="选择话题" id="topicPicker">
+    <option value="0">全部话题</option>${topics.map((t, i) => `<option value="${i + 1}" ${n === i + 1 ? "selected" : ""}>${html(t.heading)}　(${t.lines.length})</option>`).join("")}
+    </select>${icon("down")}</label>`
+      : "";
+    $("inbox").innerHTML = `<div class="inbox-head">
+    <div class="inbox-title row"><h1 class="desktop" ${room ? 'title="' + html(roomHint(room)) + '"' : ""}>${html(roomLabel(room))}</h1>
+      ${selectSource}
+      ${s.from === "tasks" ? btn("view:tasks", icon("back") + "返回任务", "text-btn push") : ""}
+    </div>
+    <div class="row feed-options"><span class="meta">${list.length} 条原文</span>${room ? `<span class="desktop meta group-code">${html(room.id)}</span>` : ""}${selectTopic}
+      ${thread ? btn("alltopics", icon("close"), "icon", 'aria-label="退出当前话题" title="退出当前话题"') : ""}
+    </div></div>
+    <div id="feed" class="scroller" aria-label="消息原文">${
+      list
+        .slice(0, limit)
+        .map((m) => post(m, room, thread))
+        .join("") || '<p class="blank">暂无消息记录</p>'
+    }${list.length > limit ? btn("more", "继续加载", "flat load") : ""}</div>`;
+    $("feed").scrollTop = s.positions.get(positionKey()) || 0;
+  }
+  function showOriginal(e) {
+    const chars = Array.from(e.original || e.text || "");
+    let pos = 0,
+      output = "";
+    for (const part of e.parts || []) {
+      const a = part.original_start ?? part.start,
+        b = part.original_end ?? part.end;
+      if (!Number.isInteger(a) || a < pos || !Number.isInteger(b) || b <= a || b > chars.length)
+        continue;
+      output +=
+        html(chars.slice(pos, a).join("")) + "<mark>" + html(chars.slice(a, b).join("")) + "</mark>";
+      pos = b;
+    }
+    return output + html(chars.slice(pos).join(""));
+  }
+
+  function evidence(e) {
+    const links = new Map((index.eventSources.get(e.event.id) || []).map((id) => [id, "引用原文"]));
+    const other = [];
+    for (const item of e.event.evidence || []) {
+      const title = item.label || item.kind;
+      if (item.kind === "message") links.set(item.ref, title);
+      else other.push(`<p class="meta">${html(title)}　${mono(item.ref)}</p>`);
+    }
+    for (const [id, title] of links) {
+      const m = s.byId.get(id);
+      other.push(
+        m
+          ? btn("locate:" + id, html(title + " · " + m.by) + icon("arrow"), "text-btn related")
+          : mono(id),
+      );
+    }
+    return other.join("");
+  }
+  function entry(e) {
+    const isMsg = source(e),
+      open = s.open.has(e.key);
+    const glyph = {
+      dispatch: "chat",
+      subtask: "file",
+      message: "chat",
+      rewrite: "edit",
+      work: "file",
+      correction: "edit",
+    }[e.type];
+    return `<article class="entry" id="ev-${e.key}">
+    <div class="date" title="${e.time}">${day(e.time)}<span class="stamp">${e.time.slice(11)}</span></div>
+    <div>
+      <div class="byline"><strong>${html(e.by)}</strong><span class="kind">${icon(glyph)}${html([label[e.type] || "工作记录", !isMsg && e.event.kind].filter(Boolean).join(" · "))}</span>${isMsg ? btn("locate:" + e.message.id, html(roomLabel(e.message.room)), "event-room", `title="在消息中查看 · ${html(roomHint(e.message.room))}"`) : ""}
+      <span class="date-mini muted">${full(e.time)}</span><div class="entry-actions">
+      ${isMsg ? btn("source:" + e.key, (open ? "收起原文" : "查看原文") + icon(open ? "up" : "down"), "text-btn", `aria-expanded="${open}" aria-controls="src-${e.key}"`) : ""}
+      </div></div>
+      <p class="entry-text">${html(e.text || "（无文本）")}</p>
+      ${e.event.supersedes ? `<p class="meta">更正自 ${html(e.event.supersedes)}</p>` : ""}
+      ${isMsg ? "" : evidence(e)}
+      ${
+        isMsg
+          ? `<div class="source" id="src-${e.key}" ${open ? "" : "hidden"}><div class="meta">${html(roomLabel(e.message.room))}　·　${html(e.by)}　 ${e.time}</div>
+      <p>${showOriginal(e)}</p>
+      <div class="source-actions row">${btn("locate:" + e.message.id, "在消息中查看" + icon("arrow"), "text-btn")}${btn("review:" + e.message.id, "复核归属", "text-btn muted")}</div></div>`
+          : ""
+      }
+    </div></article>`;
+  }
+  function childrenHtml(t) {
+    const rows = kids(t);
+    return rows.length
+      ? `<section><h3>下级任务　${rows.length}</h3>${rows.map((k) => btn("pick:" + k.id, html(k.title) + icon("arrow"), "child")).join("")}</section>`
+      : "";
+  }
+  function paper(t) {
+    if (s.tab === "events")
+      return t.events.length
+        ? t.events.map(entry).join("")
+        : `<div class="blank">这项任务还没有事件记录</div><div class="info">${childrenHtml(t)}</div>`;
+    if (s.tab === "sessions")
+      return t.sessions.length
+        ? t.sessions
+            .map(
+              (a, i) => `<section class="session">
+    <div class="row"><b>${html(a.agent)}</b><span class="meta">${html(a.by)}　·　${full(a.time)}</span>${ib("session:" + i, "copy", "复制会话编号", "push")}</div><code>${html(a.id)}</code>
+  </section>`,
+            )
+            .join("")
+        : '<div class="blank">暂无关联会话</div>';
+    return `<div class="info">${t.goal ? `<section><h3>任务目标</h3><p>${html(t.goal)}</p></section>` : ""}
+    ${t.acceptance ? `<section><h3>验收条件</h3><p>${html(t.acceptance)}</p></section>` : ""}
+    ${t.parent ? `<section><h3>上级任务</h3>${btn("pick:" + t.parent, html(s.map.get(t.parent).title) + icon("arrow"), "link")}</section>` : ""}
+    ${childrenHtml(t)}
+    <section id="reader-notes"></section>
+    <section><h3>拉取任务</h3><div class="row"><code>${html(command())}</code>${ib("copy", "copy", "复制提示词")}</div></section></div>`;
+  }
+  const command = () => taskCommand(state.project, s.task);
+  function drawReader() {
+    const t = current();
+    if (!t) {
+      $("reader").innerHTML = '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
+      return;
+    }
+    const path = t.parent
+      ? btn("pick:" + t.parent, html(s.map.get(t.parent).title), "crumb link")
+      : "顶层任务";
+    $("reader").innerHTML = `<div class="reader-heading">
+    <div class="trail">${ib("close", "back", "返回任务列表", "mobile back")}${s.from === "messages" ? btn("view:messages", icon("back") + "返回消息", "text-btn to-feed") : path}<span class="slash">/</span>${mono(t.id)}
+      <div class="row push desktop">${ib("wide", s.wide ? "shrink" : "expand", s.wide ? "恢复目录" : "展开阅读")}${ib("close", "close", "收起详情")}</div></div>
+    <h2>${html(t.title)}</h2><div class="tabs" aria-label="任务详情">
+      ${tab("tab:events", "事件记录", t.events.length, s.tab === "events")}
+      ${tab("tab:info", "任务信息", null, s.tab === "info")}
+      ${tab("tab:sessions", "关联会话", t.sessions.length || null, s.tab === "sessions")}
+      ${btn("copy", icon("copy") + '<span class="copylabel">复制提示词</span>', "flat copy-task", 'title="复制提示词" aria-label="复制提示词"')}
+    </div></div><div class="scroller" id="paper">${paper(t)}</div>`;
+    if ($("reader-notes")) notes($("reader-notes"), "task", t.id);
+    $("paper").scrollTop = s.scroll.get(t.id + "/" + s.tab) || 0;
+  }
+  function toggleSource(key, b) {
+    const open = !s.open.has(key);
+    if (open) s.open.add(key);
+    else s.open.delete(key);
+    const el = $("src-" + key);
+    el.hidden = !open;
+    b.setAttribute("aria-expanded", open);
+    b.innerHTML = (open ? "收起原文" : "查看原文") + icon(open ? "up" : "down");
+    if (open && el.getBoundingClientRect().bottom > $("paper").getBoundingClientRect().bottom)
+      el.scrollIntoView({ block: "nearest" });
+  }
+  function hideMenu(back = false) {
+    if (menuTrigger) menuTrigger.setAttribute("aria-expanded", "false");
+    $("pop").hidden = true;
+    if (back) menuTrigger?.focus({ preventScroll: true });
+    menuTrigger = null;
+  }
+  function menu(b, body, keyboard) {
+    if (menuTrigger === b) {
+      hideMenu(true);
+      return;
+    }
+    hideMenu();
+    menuTrigger = b;
+    b.setAttribute("aria-expanded", true);
+    const pop = $("pop");
+    pop.innerHTML = body;
+    pop.hidden = false;
+    const r = b.getBoundingClientRect();
+    pop.style.left =
+      Math.max(
+        10,
+        Math.min(
+          innerWidth - pop.offsetWidth - 10,
+          b.classList.contains("project") ? r.left : r.right - pop.offsetWidth,
+        ),
+      ) + "px";
+    pop.style.top =
+      Math.max(
+        7,
+        r.bottom + pop.offsetHeight + 15 > innerHeight ? r.top - pop.offsetHeight - 5 : r.bottom + 5,
+      ) + "px";
+    if (keyboard) pop.querySelector("button").focus();
+  }
+  function sheet(title, body) {
+    hideMenu();
+    const d = $("sheet");
+    if (!d.open) modalTrigger = lastMenuFocus || document.activeElement;
+    d.innerHTML = `<div class="sheet-header"><h2 id="sheetName">${title}</h2>${ib("dismiss", "close", "关闭", "push")}</div>${body}`;
+    if (!d.open) d.showModal();
+    const field = d.querySelector("input,textarea,select");
+    field?.focus();
+  }
+  function dismiss() {
+    if ($("sheet").open) $("sheet").close();
+    searchFilter = "";
+    activeHit = -1;
+    modalTrigger?.focus({ preventScroll: true });
+    modalTrigger = null;
+  }
+  async function copy(value, success) {
+    const epoch = state.projectEpoch;
+    try {
+      await navigator.clipboard.writeText(value);
+      if (epoch === state.projectEpoch) toast(success);
+    } catch {
+      if (epoch !== state.projectEpoch || daily.hidden) return;
+      sheet(
+        "手动复制",
+        `<div class="sheet-body"><label class="field">选中文字后按 Ctrl+C 复制<input id="clip" readonly value="${html(value)}"></label></div>`,
+      );
+      $("clip").select();
+    }
+  }
+  const highlight = (text, q) => {
+    const i = text.toLowerCase().indexOf(q);
+    if (!q || i < 0) return html(text);
+    return (
+      html(text.slice(0, i)) +
+      "<mark>" +
+      html(text.slice(i, i + q.length)) +
+      "</mark>" +
+      html(text.slice(i + q.length))
+    );
+  };
+  function find(filter) {
+    searchFilter = filter;
+    sheet(
+      filter === "original" ? "消息原文" : "搜索",
+      `<div class="search-line">${icon("find")}<input type="search" id="query" aria-label="搜索内容" placeholder="搜索任务、原文或发言人…" autocomplete="off"></div>
+    <div id="filters" class="tabs"></div><div class="sheet-body scroller" id="hits"></div>`,
+    );
+    hits();
+  }
+  function hits(limit = 50) {
+    const q = $("query").value.toLowerCase().trim(),
+      match = (...values) => values.join(" ").toLowerCase().includes(q);
+    const tasks = s.tasks.filter((t) => match(t.title, t.id));
+    const messages = s.messages.filter((e) => match(e.id, e.platform_id, e.text, e.by, e.room.id));
+    $("filters").innerHTML =
+      tab("filter:all", "全部", null, searchFilter === "all") +
+      tab("filter:tasks", "任务", tasks.length, searchFilter === "tasks") +
+      tab("filter:original", "原文", messages.length, searchFilter === "original");
+    const tHtml =
+      searchFilter === "original"
+        ? ""
+        : tasks
+            .slice(0, limit)
+            .map((t) =>
+              btn(
+                "hit:" + t.id,
+                `<span class="row"><strong>${highlight(t.title, q)}</strong><span class="stamp">${html(t.id)}</span></span><span class="snippet">${t.parent ? html(s.map.get(t.parent).title) : "顶层任务"}</span>`,
+                "hit",
+              ),
+            )
+            .join("");
+    const mHtml =
+      searchFilter === "tasks"
+        ? ""
+        : messages
+            .slice(0, limit)
+            .map((e) =>
+              btn(
+                "locate:" + e.id,
+                `<span class="row"><strong>${highlight(e.by, q)} · ${html(roomLabel(e.room))}</strong><span class="stamp">${full(e.time)}</span></span><span class="snippet">${highlight(e.text || "（无文本）", q)}</span>`,
+                "hit",
+              ),
+            )
+            .join("");
+    $("hits").innerHTML =
+      (searchFilter === "original" ? "" : tHtml) + (searchFilter === "tasks" ? "" : mHtml) ||
+      '<p class="blank">没有匹配的记录</p>';
+    if (
+      (searchFilter !== "original" && tasks.length > limit) ||
+      (searchFilter !== "tasks" && messages.length > limit)
+    )
+      $("hits").insertAdjacentHTML(
+        "beforeend",
+        btn("results:" + (limit + 50), "查看更多结果", "flat load"),
+      );
+    $("hits").scrollTop = 0;
+    activeHit = -1;
+  }
+
+  let lastMenuFocus = null;
+  function act(b, keyboard) {
+    lastMenuFocus = $("pop").contains(b) ? menuTrigger : null;
+    const [op, ...tail] = b.dataset.act.split(":");
+    const id = tail.join(":");
+    if (!["project", "tools"].includes(op)) hideMenu();
+    switch (op) {
+      case "tools":
+        menu(
+          b,
+          btn("review", icon("review") + "复核与调试") +
+            btn("notes", icon("note") + "已存备注") +
+            btn("sync", "刷新项目") +
+            btn("exit", "退出登录"),
+          keyboard,
+        );
+        break;
+      case "sync":
+      case "exit":
+        $(op).click();
+        break;
+      case "project":
+        menu(
+          b,
+          '<div class="meta">切换项目</div>' +
+            [...$("project").options]
+              .map((p) =>
+                btn(
+                  "choose:" + p.value,
+                  icon("folder") +
+                    html(p.text) +
+                    (project.id === p.value ? '<span class="push">' + icon("check") + "</span>" : ""),
+                ),
+              )
+              .join(""),
+          keyboard,
+        );
+        break;
+      case "choose":
+        if (id !== state.project) {
+          $("project").value = id;
+          $("project").dispatchEvent(new Event("change"));
+        }
+        break;
+      case "more":
+        remember();
+        s.limits.set(positionKey(), s.limits.get(positionKey()) + 100);
+        drawMessages();
+        break;
+      case "results": {
+        const y = $("hits").scrollTop;
+        hits(Number(id));
+        $("hits").scrollTop = y;
+        break;
+      }
+      case "view":
+        switchView(id);
+        break;
+      case "channel":
+        changeSource(Number(id));
+        break;
+      case "topic": {
+        const m = s.byId.get(id);
+        changeSource(m.room.index, topicOf(m));
+        break;
+      }
+      case "alltopics":
+        changeSource(s.channel, 0);
+        break;
+      case "locate":
+        if ($("sheet").open) dismiss();
+        locateMessage(id);
+        break;
+      case "pick":
+        openTask(id, null, "events", keyboard);
+        break;
+      case "hit":
+        dismiss();
+        openTask(id);
+        break;
+      case "jump":
+        dismiss();
+        openTask(eventOf(id).owner, id);
+        break;
+      case "fold-all":
+      case "fold": {
+        remember();
+        if (op === "fold-all")
+          s.folded = parents().every((t) => s.folded.has(t.id))
+            ? new Set()
+            : new Set(parents().map((t) => t.id));
+        else if (s.folded.has(id)) s.folded.delete(id);
+        else s.folded.add(id);
+        drawTree();
+        break;
+      }
+      case "close":
+        goList();
+        break;
+      case "wide":
+        remember();
+        s.wide = !s.wide;
+        setLayout();
+        drawReader();
+        $("outline").scrollTop = s.treeY;
+        break;
+      case "tab":
+        remember();
+        s.tab = id;
+        drawReader();
+        break;
+      case "source":
+        toggleSource(id, b);
+        break;
+      case "copy":
+        copy(command(), "已复制任务提示词");
+        break;
+      case "session":
+        copy(current().sessions[Number(id)].id, "已复制会话编号");
+        break;
+
+      case "find":
+        find("all");
+        break;
+      case "filter":
+        searchFilter = id;
+        hits();
+        $("query").focus();
+        break;
+
+      case "notes":
+        openReview();
+        $("saved").click();
+        break;
+      case "review":
+        openReview(id);
+        break;
+      case "dismiss":
+        dismiss();
+        break;
+    }
+    lastMenuFocus = null;
+    if (
+      (keyboard || ["tab", "fold", "fold-all", "wide"].includes(op)) &&
+      !b.isConnected &&
+      !$("sheet").open &&
+      !menuTrigger &&
+      !["pick", "close", "hit", "jump", "filter"].includes(op)
+    ) {
+      document
+        .querySelector('[data-act="' + escId(b.dataset.act) + '"]')
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  daily.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (b && !b.disabled) act(b, e.detail === 0);
+    else if (!$("pop").contains(e.target)) hideMenu();
+    if (e.target === $("sheet")) {
+      const r = $("sheet").getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
+        dismiss();
+    }
+  });
+  daily.addEventListener("change", (e) => {
+    if (e.target.id === "roomPicker") changeSource(Number(e.target.value));
+    if (e.target.id === "topicPicker") changeSource(s.channel, Number(e.target.value));
+  });
+  daily.addEventListener("input", (e) => {
+    if (e.target.id === "query") hits();
+  });
+  $("sheet").addEventListener("cancel", (e) => {
+    e.preventDefault();
+    dismiss();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (daily.hidden || !s || ev.isComposing || document.querySelector("dialog[open]:not(#sheet)"))
+      return;
+    const key = ev.key;
+    if ($("sheet").open) {
+      if (key === "Escape" && !ev.isComposing) {
+        ev.preventDefault();
+        dismiss();
+        return;
+      }
+      if (ev.target.id === "query" && ["ArrowDown", "ArrowUp", "Enter"].includes(key)) {
+        const rows = Array.from($("hits").querySelectorAll(".hit"));
+        if (!rows.length) return;
+        ev.preventDefault();
+        if (key === "Enter") {
+          rows[Math.max(activeHit, 0)].click();
+          return;
+        }
+        rows[activeHit]?.classList.remove("active");
+        activeHit =
+          key === "ArrowDown"
+            ? (activeHit + 1) % rows.length
+            : activeHit < 1
+              ? rows.length - 1
+              : activeHit - 1;
+        rows[activeHit].classList.add("active");
+        rows[activeHit].scrollIntoView({ block: "nearest" });
+      }
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && key.toLowerCase() === "k") {
+      ev.preventDefault();
+      find("all");
+      return;
+    }
+    if (menuTrigger) {
+      if (key === "Escape") {
+        hideMenu(true);
+        return;
+      }
+      if (key === "ArrowDown" || key === "ArrowUp") {
+        ev.preventDefault();
+        const rows = Array.from($("pop").querySelectorAll("button")),
+          i = rows.indexOf(document.activeElement);
+        rows[(i + (key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length].focus();
+        return;
+      }
+      if (key === "Tab") hideMenu();
+      return;
+    }
+    if (key === "Escape") {
+      if (s.view === "messages") {
+        if (s.topics.get(s.channel)) changeSource(s.channel, 0);
+        else switchView("tasks");
+      } else if (s.wide) {
+        remember();
+        s.wide = false;
+        draw();
+      } else if (!s.overview) goList();
+      return;
+    }
+    if (
+      ev.altKey ||
+      ev.ctrlKey ||
+      ev.metaKey ||
+      ev.shiftKey ||
+      s.view !== "tasks" ||
+      mobile.matches ||
+      s.wide
+    )
+      return;
+    if (key === "ArrowUp" || key === "ArrowDown") {
+      if (ev.target !== document.body && !$("outline").contains(ev.target)) return;
+      const rows = Array.from($("outline").querySelectorAll('[data-act^="pick:"]'));
+      const active = ev.target.dataset.act;
+      const anchor =
+        active?.startsWith("pick:") || active?.startsWith("fold:")
+          ? active.slice(5)
+          : s.folded.has(current()?.parent)
+            ? current().parent
+            : s.task;
+      const index = rows.findIndex((a) => a.dataset.act === "pick:" + anchor);
+      const next = rows[index + (key === "ArrowDown" ? 1 : -1)];
+      if (next) {
+        ev.preventDefault();
+        openTask(next.dataset.act.slice(5), null, "events", true);
+      }
+    }
+  });
+  window.addEventListener("resize", () => hideMenu());
+  document.addEventListener(
+    "scroll",
+    (e) => {
+      if (menuTrigger && !$("pop").contains(e.target)) hideMenu();
+    },
+    true,
+  );
+  $("back-reader").onclick = show;
+  return { update, clear, show, toast };
+})();

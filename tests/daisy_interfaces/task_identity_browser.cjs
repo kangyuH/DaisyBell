@@ -71,6 +71,8 @@ async function main() {
     assert.equal(namesRequests, 0);
     await page.locator("#token").fill("fixture");
     await page.locator("#signin button").click();
+    await page.locator('[data-act="tools"]').click();
+    await page.locator('[data-act="review"]').click();
     const bubble = id => page.locator('#messages [data-message="' + id + '"] b');
     const current = page.locator('#messages [aria-current="true"]');
     await current.waitFor();

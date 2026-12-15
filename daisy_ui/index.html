@@ -14,6 +14,7 @@
       <div class="brand"><i aria-hidden="true">✳</i> Daisy</div>
       <h1>项目工作台</h1>
       <div id="tools" hidden>
+        <button id="back-reader" type="button">返回工作台</button>
         <label class="sr" for="project">项目</label
         ><select id="project"></select>
         <div id="dispatcher-controls" role="group" aria-label="项目调试" hidden>
@@ -38,6 +39,25 @@
       </form>
     </main>
     <div id="notice" role="status" aria-live="polite"></div>
+    <div id="daily" hidden>
+      <div id="shell">
+        <header id="mast"></header>
+        <div id="board">
+          <aside id="catalog" aria-label="项目任务">
+            <div id="treeHead"></div>
+            <nav id="outline" class="scroller" aria-label="任务目录"></nav>
+          </aside>
+          <main id="reader" aria-label="阅读任务"></main>
+        </div>
+        <div id="mailbox" hidden>
+          <aside id="channels" aria-label="消息来源"></aside>
+          <main id="inbox" aria-label="消息原文"></main>
+        </div>
+      </div>
+      <div id="pop" hidden></div>
+      <dialog id="sheet" aria-labelledby="sheetName"></dialog>
+      <div id="toast" role="status" aria-live="polite"></div>
+    </div>
     <main id="workspace" data-pane="chat" hidden>
       <section id="debug-settings" aria-label="调试运行控制" hidden>
         <label for="dispatcher-runtime">Agent 入口</label>
