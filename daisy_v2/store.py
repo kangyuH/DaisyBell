@@ -6,6 +6,7 @@ import logging
 import secrets
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -188,12 +189,36 @@ BEGIN
 END;
 """
 
+ENTRY_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
+MAX_ENTRIES = 32
+LEGACY_ENTRIES = ("pi", "cursor-cli")
+LEGACY_PRODUCTS = (*LEGACY_ENTRIES, "fixture")
+
+
+def daemon_entries(args):
+    if "entries" not in args:
+        return LEGACY_ENTRIES
+    entries = args["entries"]
+    if (
+        not isinstance(entries, list)
+        or not 1 <= len(entries) <= MAX_ENTRIES
+        or any(not isinstance(e, str) or not re.fullmatch(ENTRY_PATTERN, e) for e in entries)
+        or len(set(entries)) != len(entries)
+    ):
+        fail("invalid_input", "expected a bounded list of unique entry aliases")
+    return tuple(entries)
+
+
 class Store:
     def __init__(self, path, projects, lease_seconds=90, clock=time.time):
         self.path, self.projects, self.clock = str(path), projects, clock
         self.lease_seconds = float(lease_seconds)
         if not 0 < self.lease_seconds <= 86400:
             raise ValueError("invalid lease_seconds")
+        # Advisory UI cache only. Each claim must supply its own capabilities.
+        self._entry_reports = {}
+        self._entry_lock = threading.Lock()
+        self._entry_ttl = max(30, 2 * self.lease_seconds)
         bindings = []
         for project, config in projects.items():
             for b in config.get("bindings", [config]):
@@ -494,6 +519,26 @@ class Store:
         ):
             fail("lease_lost", "current lease required", 409)
 
+    def report_entries(self, project, actor, entries=None):
+        with self._entry_lock:
+            key = (project, actor)
+            if entries is None:  # A valid renewal keeps this worker's last report live.
+                if key not in self._entry_reports:
+                    return
+                entries = self._entry_reports[key][1]
+            self._entry_reports[key] = (self.clock() + self._entry_ttl, entries)
+
+    def available_entries(self, project):
+        with self._entry_lock:
+            now = self.clock()
+            available = set()
+            for key, (expires, entries) in list(self._entry_reports.items()):
+                if expires <= now:
+                    del self._entry_reports[key]
+                elif key[0] == project:
+                    available.update(entries)
+            return sorted(available)
+
     @staticmethod
     def dispatcher_settings(db, project):
         row = db.execute(
@@ -530,6 +575,7 @@ class Store:
             "revision": progress["revision"] if progress else 0,
             "debug_enabled": settings["debug_enabled"],
             "runtime": settings["runtime"],
+            "entries": self.available_entries(project) if settings["debug_enabled"] else [],
             "paused": settings["paused"],
             "busy": busy,
             "can_step": idle_and_paused and bool(self.candidate(db, project, limit=1)),
@@ -582,8 +628,8 @@ class Store:
                 fail("debug_required", "enable debug controls first", 409)
             elif "runtime" in change:
                 runtime = change["runtime"]
-                if runtime not in ("pi", "cursor-cli"):
-                    fail("invalid_input", "choose pi or cursor-cli")
+                if runtime is not None and runtime not in self.available_entries(project):
+                    fail("invalid_input", "entry is unavailable for this project")
                 db.execute(
                     "UPDATE dispatcher_settings SET runtime=? WHERE project=?", (runtime, project)
                 )
@@ -621,12 +667,10 @@ class Store:
         for key in ("product", "skill_version", "session_id", "outcome", "exit_code"):
             if key in args:
                 values[key] = args[key]
-        if "product" in values and values["product"] not in {
-            "pi",
-            "cursor-cli",
-            "fixture",
-        }:
-            fail("invalid_input", "unknown runtime product")
+        if "product" in values and (
+            not isinstance(values["product"], str) or not re.fullmatch(ENTRY_PATTERN, values["product"])
+        ):
+            fail("invalid_input", "invalid entry alias")
         if "skill_version" in values and not re.fullmatch(
             r"(?:sha256:)?[a-fA-F0-9]{64}|[a-fA-F0-9]{40}|v?\d{1,8}(?:\.\d{1,8}){0,3}",
             values["skill_version"],
@@ -695,6 +739,8 @@ class Store:
         current = one(
             db, "SELECT * FROM attempt_details WHERE attempt_id=?", (attempt,)
         )
+        if current["product"] is None and "product" in vals and vals["product"] not in LEGACY_PRODUCTS:
+            fail("invalid_input", "entry was not selected at claim time")
         if any(current[k] is not None and current[k] != v for k, v in vals.items()):
             fail("conflict", "attempt metadata has already been recorded", 409)
         if phase == "started" and current["ended"] is not None:
@@ -716,7 +762,12 @@ class Store:
             if name in {"queue_list", "queue_claim"}:
                 settings = self.dispatcher_settings(db, project)
                 gate = dict(paused=settings["paused"], permit=settings["step_run"])
+                entries = daemon_entries(a)
             if name == "queue_list":
+                self.report_entries(project, actor, entries)
+                if settings["runtime"] and settings["runtime"] not in entries:
+                    # As in a paused queue, only committed runs await confirmation.
+                    gate = dict(paused=True, permit=None)
                 return {
                     "items": [
                         dict(self.public_run(r), run_id=r["id"])
@@ -733,7 +784,19 @@ class Store:
                     fail("not_claimable", "not eligible for claim", 409)
                 owner = need(a.get("owner"), "owner")
                 claim_fields = self.attempt_fields(a)
-                runtime = settings["runtime"] or claim_fields.get("product")
+                default = claim_fields.get("product")
+                if "entries" in a:
+                    if default not in entries:
+                        fail("invalid_input", "product must name a declared default entry")
+                elif default is not None and default not in LEGACY_PRODUCTS:
+                    fail("invalid_input", "unsupported legacy product")
+                self.report_entries(project, actor, entries)
+                runtime = settings["runtime"] or default
+                if settings["runtime"] and runtime not in entries:
+                    if self.receipt(db, rid) is None:
+                        fail("not_claimable", "selected entry is unavailable on this daemon", 409)
+                    # Confirmation requires no session. Never send an unsupported alias.
+                    runtime = None
                 if settings["step_run"] == rid:
                     db.execute(
                         "UPDATE dispatcher_settings SET step_run=NULL WHERE project=?", (project,)
@@ -789,6 +852,7 @@ class Store:
             if name == "queue_attempt":
                 return self.report_attempt(db, rid, a, now)
             if name == "queue_renew":
+                self.report_entries(project, actor)
                 db.execute(
                     "UPDATE runs SET expires_at=?,updated=? WHERE id=?",
                     (now + self.lease_seconds, now, rid),

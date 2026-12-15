@@ -40,12 +40,9 @@
     <div id="notice" role="status" aria-live="polite"></div>
     <main id="workspace" data-pane="chat" hidden>
       <section id="debug-settings" aria-label="调试运行控制" hidden>
-        <label for="dispatcher-runtime">Dispatcher 执行器</label>
-        <select id="dispatcher-runtime">
-          <option value="" disabled>沿用启动配置</option>
-          <option value="pi">Pi</option>
-          <option value="cursor-cli">Cursor CLI</option>
-        </select>
+        <label for="dispatcher-runtime">Agent 入口</label>
+        <select id="dispatcher-runtime" aria-describedby="entry-state"></select>
+        <output id="entry-state" aria-live="polite" hidden></output>
         <div class="queue-player" role="group" aria-label="实际队列控制">
           <button id="queue-toggle" type="button">
             <span id="queue-icon" aria-hidden="true"></span><span id="queue-action"></span>

@@ -251,6 +251,98 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(["pi", "cursor-cli"],
                          [a["product"] for a in self.s.snapshot("example")["attempts"]])
 
+    def test_entry_reports_are_bounded_and_scoped_to_project_and_daemon(self):
+        self.s.dispatcher("example", {"debug_enabled": True})
+        entries = ["a" * 32] + ["entry_" + str(n) for n in range(31)]
+        for invalid in (None, [], ["pi", "pi"], ["UPPER"], ["-x"], ["x.y"], ["a/b"],
+                        ["a b"], ["x\n"], [1], [{}], ["a" * 33], entries + ["extra"]):
+            with self.subTest(invalid=invalid), self.assertRaises(Problem):
+                self.q("queue_list", entries=invalid)
+        self.assertEqual([], self.s.dispatcher("example")["entries"])
+        self.q("queue_list", entries=entries)
+        self.assertEqual(sorted(entries), self.s.dispatcher("example")["entries"])
+        self.s.queue("queue_list", {"project": "example", "entries": ["review"]}, "other-daemon")
+        self.s.queue("queue_list", {"project": "other", "entries": ["foreign"]}, "test-daemon")
+        self.q("queue_list", entries=["primary"])
+        self.assertEqual(["primary", "review"], self.s.dispatcher("example")["entries"])
+        with self.assertRaises(Problem):
+            self.s.dispatcher("example", {"runtime": "foreign"})
+
+    def test_claim_rechecks_entries_before_consuming_step_or_attempt(self):
+        rid = self.msg("m2", True)["run_id"]
+        self.s.dispatcher("example", {"debug_enabled": True})
+        self.s.dispatcher("example", {"action": "pause"})
+        self.s.dispatcher("example", {"action": "step", "key": "once"})
+        entries = ["primary", "review"]
+        self.assertEqual(rid, self.q("queue_list", entries=entries)["items"][0]["run_id"])
+        self.s.dispatcher("example", {"runtime": "review"})
+        self.assertFalse(self.q("queue_list", entries=["primary"])["items"])
+        for args in ({"product": "primary", "entries": ["primary"]}, {"product": "pi"}, {}):
+            with self.subTest(args=args), self.assertRaises(Problem) as error:
+                self.q("queue_claim", run_id=rid, owner="worker", **args)
+            self.assertEqual("not_claimable", error.exception.code)
+        for args in ({"product": "primary"}, {"product": "primary", "entries": ["review"]},
+                     {"entries": entries}, {"product": "primary", "entries": ["primary", "/bin"]}):
+            with self.subTest(args=args), self.assertRaises(Problem) as error:
+                self.q("queue_claim", run_id=rid, owner="worker", **args)
+            self.assertEqual("invalid_input", error.exception.code)
+        self.assertEqual([], self.s.snapshot("example")["attempts"])
+        # A cold UI cache cannot prevent a compatible daemon from using the one step.
+        self.s = Store(self.s.path, self.s.projects, 10, lambda: self.now[0])
+        self.assertEqual([], self.s.dispatcher("example")["entries"])
+        claim = self.q("queue_claim", run_id=rid, owner="worker", product="primary", entries=entries)
+        self.assertEqual(("review", 1), (claim["runtime"], claim["attempts"]))
+        self.s.dispatcher("example", {"runtime": None})
+        report = dict(run_id=rid, lease_token=claim["lease_token"], phase="started")
+        with self.assertRaises(Problem):
+            self.q("queue_attempt", product="primary", **report)
+        self.q("queue_attempt", product="review", **report)
+        self.q("queue_release", run_id=rid, lease_token=claim["lease_token"])
+        self.assertFalse(self.q("queue_list", entries=entries)["items"])
+        self.s.dispatcher("example", {"action": "play"})
+        second = self.q("queue_claim", run_id=rid, owner="worker", product="primary", entries=entries)
+        self.assertEqual("primary", second["runtime"])
+        self.assertEqual(["review", "primary"], [a["product"] for a in self.s.snapshot("example")["attempts"]])
+
+    def test_renew_keeps_only_the_active_report_and_expiry_preserves_selection(self):
+        rid = self.msg("m2", True)["run_id"]
+        entries = ["primary", "review"]
+        claim = self.q("queue_claim", run_id=rid, owner="worker", entries=entries, product="primary")
+        self.s.queue("queue_list", {"project": "example", "entries": ["idle"]}, "other-daemon")
+        self.s.dispatcher("example", {"debug_enabled": True})
+        self.s.dispatcher("example", {"runtime": "review"})
+        for _ in range(80):
+            self.now[0] += 9
+            self.q("queue_renew", run_id=rid, lease_token=claim["lease_token"])
+        self.assertEqual(entries, self.s.dispatcher("example")["entries"])
+        self.now[0] += 31
+        state = self.s.dispatcher("example")
+        self.assertEqual(([], "review"), (state["entries"], state["runtime"]))
+        with self.assertRaises(Problem):
+            self.s.dispatcher("example", {"runtime": "primary"})
+        self.assertIsNone(self.s.dispatcher("example", {"runtime": None})["runtime"])
+
+    def test_receipt_confirmation_survives_unavailable_entry_while_paused(self):
+        self.q("queue_list", entries=["review"])
+        self.s.dispatcher("example", {"debug_enabled": True})
+        self.s.dispatcher("example", {"runtime": "review"})
+        rid = self.msg("m2", True)["run_id"]
+        claim = self.q("queue_claim", run_id=rid, owner="worker", entries=["review"], product="review")
+        self.read(claim)
+        receipt = self.s.apply_decision(self.decision(claim), claim["session_token"])
+        self.s.dispatcher("example", {"action": "pause"})
+        for args in ({"entries": ["primary"], "product": "primary"}, {}):
+            self.now[0] += 11
+            opts = {"entries": args["entries"]} if args else {}
+            self.assertEqual(rid, self.q("queue_list", **opts)["items"][0]["run_id"])
+            recovered = self.q("queue_claim", run_id=rid, owner="worker", **args)
+            self.assertIsNone(recovered["runtime"])
+            self.assertEqual(receipt["receipt"], self.q("dispatch_result", run_id=rid)["receipt"])
+        self.q("queue_finish", run_id=rid, lease_token=recovered["lease_token"])
+        snapshot = self.s.snapshot("example")
+        self.assertEqual(1, len(snapshot["receipts"]))
+        self.assertIsNone(snapshot["attempts"][-1]["session_started"])
+
     def test_visibility_coverage_and_atomic_conflict(self):
         self.msg("m1")
         r = self.msg("m2", True)
@@ -588,6 +680,30 @@ class HttpTest(unittest.TestCase):
         with urllib.request.urlopen(request) as resp:
             return json.load(resp)
 
+    def daemon(self, name, **args):
+        params = {"name": name, "arguments": {"project": "example", **args}}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        return self.req("/mcp", "daemon-for-test", request)["result"]["structuredContent"]
+
+    def test_entry_reporting_via_mcp_and_debug_visibility(self):
+        path, operator = "/api/projects/example/dispatcher", "operator-for-test"
+        self.assertEqual("forbidden", self.daemon("queue_list", project="other", entries=["x"])["error"]["code"])
+        self.assertEqual("invalid_input", self.daemon("queue_list", entries=["/path"])["error"]["code"])
+        entries = ["primary", "review"]
+        self.assertEqual([], self.daemon("queue_list", entries=entries)["items"])
+        self.assertFalse(self.req(path, operator)["entries"])
+        self.assertEqual(entries, self.req(path, operator, {"debug_enabled": True})["entries"])
+        self.assertEqual("review", self.req(path, operator, {"runtime": "review"})["runtime"])
+        reader = self.req(path, "human-for-test")
+        self.assertNotIn("entries", reader)
+        self.assertNotIn("runtime", reader)
+        message = {"chat_id": "room-a", "identity": "bot-a", "message_id": "test",
+                   "text": "Request", "mentions": ["bot-a"]}
+        rid = self.req("/api/events", "ingress-for-test", message)["run_id"]
+        claim = self.daemon("queue_claim", entries=entries, product="primary", owner="worker", run_id=rid)
+        self.assertEqual("review", claim["runtime"])
+        self.assertIsNone(self.req(path, operator, {"runtime": None})["runtime"])
+
     def test_dispatcher_settings_require_human_project_permission_and_debug(self):
         path = "/api/projects/example/dispatcher"
         reader, operator = "human-for-test", "operator-for-test"
@@ -610,6 +726,8 @@ class HttpTest(unittest.TestCase):
             self.req(path, operator, {"runtime": "arbitrary-command"})
         self.assertEqual(400, err.exception.code)
         err.exception.close()
+        # A legacy daemon still advertises its two supported built-in products.
+        self.daemon("queue_list")
         self.assertEqual("cursor-cli", self.req(path, operator, {"runtime": "cursor-cli"})["runtime"])
         self.assertTrue(self.req(path, operator, {"action": "pause"})["paused"])
         self.assertFalse(self.req(path, operator)["can_step"])
