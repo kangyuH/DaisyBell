@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,6 +13,66 @@ from deployment.install_developer_client import PACKAGE, install
 
 
 class ProjectSetupTest(unittest.TestCase):
+    def test_cli_defaults_to_only_mcp_for_clean_clients(self):
+        for client, name in [("codex", ".codex/config.toml"), ("cursor", ".cursor/mcp.json")]:
+            with self.subTest(client=client), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cmd = [sys.executable, "-m", "deployment.install_developer_client", "--workspace", tmp,
+                       "--client", client, "--url", "https://example.org/mcp"]
+                result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+                self.assertNotIn("hook", result.stdout)
+                self.assertEqual([p for p in root.rglob("*") if p.is_file()], [root / name])
+                text = (root / name).read_text()
+                self.assertIn("https://example.org/mcp", text)
+                self.assertIn("DAISY_DEVELOPER_TOKEN", text)
+                self.assertNotIn("enabled_tools", text)
+                self.assertNotIn("developer_instructions", text)
+                install(root, client, url="https://example.org/mcp")
+                self.assertEqual((root / name).read_text(), text)
+
+    def test_mcp_only_preserves_existing_alias_policies_and_hook_files(self):
+        url = "https://example.org/mcp"
+        for client in ("cursor", "codex"):
+            with self.subTest(client=client), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                folder = root / ("." + client)
+                folder.mkdir()
+                if client == "codex":
+                    (folder / "config.toml").write_text(
+                        '[mcp_servers.daisy]\nurl = "https://example.org/mcp"\n'
+                        'bearer_token_env_var = "DAISY_DEVELOPER_TOKEN"\nenabled_tools = ["task_detail"]\n')
+                else:
+                    (folder / "mcp.json").write_text(json.dumps({"mcpServers": {"custom": {
+                        "url": url, "headers": {"Authorization": "Bearer ${env:DAISY_DEVELOPER_TOKEN}"}
+                    }}}))
+                (folder / "hooks.json").write_text("unrelated host-managed content")
+                before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                install(root, client, url=url)
+                self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+
+    def test_default_reinstall_leaves_legacy_files_intact(self):
+        for client in ("cursor", "codex"):
+            with self.subTest(client=client), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                url = "https://example.org/mcp"
+                install(root, client, "example", url)
+                skill = next(root.rglob("SKILL.md"))
+                skill.write_text("existing local instructions")
+                before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                install(root, client, url=url)
+                self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+
+    def test_mcp_only_rejects_conflicting_auth_without_changes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conf = root / ".codex/config.toml"
+            conf.parent.mkdir()
+            existing = '[mcp_servers.other]\nurl = "https://example.org/mcp"\nbearer_token_env_var = "OTHER"\n'
+            conf.write_text(existing)
+            with self.assertRaisesRegex(ValueError, "authentication"):
+                install(root, "codex", url="https://example.org/mcp")
+            self.assertEqual(conf.read_text(), existing)
+
     def test_project_install_preserves_existing_hooks_and_servers_and_is_repeatable(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

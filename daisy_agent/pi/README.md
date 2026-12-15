@@ -1,6 +1,6 @@
 # Pi dispatcher entry
 
-This command runs one isolated Pi session. It receives a version 1 JSON request on stdin, loads the SHA-256 verified dispatcher skill and exposes only the scoped Daisy MCP tools. The daemon checks the durable receipt separately.
+This command runs one isolated Pi session. It receives a v1 (local file) or v2 (remote MCP resource) JSON request on stdin, loads the SHA-256 verified dispatcher skill and exposes only the scoped Daisy MCP tools. The daemon checks the durable receipt separately.
 
 ## Installation
 

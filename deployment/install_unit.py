@@ -17,6 +17,8 @@ def install(args):
     root=Path(__file__).resolve().parents[1]
     executable=Path(sys.executable).resolve()
     cmd=[str(executable),"-B","-m"]
+    if getattr(args, "remote_skill", False) and args.component != "dispatcher":
+        raise ValueError("--remote-skill requires dispatcher")
     if args.component=="service":
         if not args.config or not args.config.is_file():
             raise ValueError("service requires --config")
@@ -25,6 +27,8 @@ def install(args):
         if not args.project or not args.env_file or not args.registry:
             raise ValueError("dispatcher requires --project, --env-file and --registry")
         cmd+=["daisy_agent.daemon","--project",args.project,"--registry",str(args.registry.resolve())]
+        if getattr(args, "remote_skill", False):
+            cmd.append("--remote-skill")
         subprocess.run([*cmd,"--check"],cwd=root,check=True)
     else:
         if not all((args.identity,args.url,args.token_file,args.spool)):
@@ -60,6 +64,7 @@ if __name__=="__main__":
     parser.add_argument("--config",type=Path)
     parser.add_argument("--env-file",type=Path)
     parser.add_argument("--registry",type=Path)
+    parser.add_argument("--remote-skill",action="store_true",help="use MCP dispatcher skills with v2 entries")
     parser.add_argument("--check",action="store_true",help="validate arguments without writing or starting a unit")
     parser.add_argument("--project")
     parser.add_argument("--identity")

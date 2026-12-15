@@ -5,16 +5,25 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const cwd = process.cwd();
-const allowed = new Set(["project_context", "batch_context", "run_context", "task_tree", "task_detail",
-  "message_context", "topic_history", "get_message_tasks", "apply_decision", "dispatch_result"]);
+const dispatcherUri = "skill://dispatcher/SKILL.md";
+const reserved = new Set(["bash", "read", "write", "edit", "grep", "find", "ls"]);
 class Failure extends Error {}
 
 function readRequest() {
   const req = JSON.parse(fs.readFileSync(0, "utf8"));
-  const required = ["project", "batch_id", "run_id", "reason", "skill_file", "skill_sha256",
+  const required = ["project", "batch_id", "run_id", "reason", "skill_sha256",
     "session_token", "mcp_url"];
+  const remote = req?.version === 2;
+  required.push(remote ? "skill_uri" : "skill_file");
   const fields = new Set([...required, "version", "instruction"]);
-  if (req?.version !== 1 || Object.keys(req).some(key => !fields.has(key)) ||
+  if (remote) {
+    fields.add("skill_size");
+    if (req.skill_uri !== dispatcherUri || !Number.isSafeInteger(req.skill_size) ||
+        req.skill_size < 1 || req.skill_size > 1048576 || !/^[a-f0-9]{64}$/.test(req.skill_sha256)) {
+      throw new Failure("invalid_input");
+    }
+  }
+  if ((!remote && req?.version !== 1) || Object.keys(req).some(key => !fields.has(key)) ||
       required.some(key => typeof req[key] !== "string" || !req[key]) ||
       (req.instruction !== undefined && typeof req.instruction !== "string")) {
     throw new Failure("invalid_input");
@@ -60,7 +69,8 @@ async function loadProfile() {
   return { sdk, options: { authStorage, modelRegistry, model, thinkingLevel, settingsManager } };
 }
 
-async function connectTools({ mcp_url, session_token }) {
+async function connectTools(request) {
+  const { mcp_url, session_token } = request;
   let nextId = 0;
   let mcpSession;
   let version = "2025-03-26";
@@ -76,7 +86,14 @@ async function connectTools({ mcp_url, session_token }) {
     if (!response.ok) throw new Failure("mcp_http_" + response.status);
     if (method === "initialize") mcpSession = response.headers.get("Mcp-Session-Id");
     if (notification) return;
-    const message = await response.json();
+    const parts = [];
+    let bytes = 0;
+    for await (const part of response.body) {
+      bytes += part.length;
+      if (bytes > 4 * 1024 * 1024) throw new Failure("mcp_request");
+      parts.push(part);
+    }
+    const message = JSON.parse(Buffer.concat(parts).toString("utf8"));
     if (message.id !== id || message.error) throw new Failure("mcp_request");
     return message.result;
   }
@@ -85,11 +102,33 @@ async function connectTools({ mcp_url, session_token }) {
     clientInfo: { name: "daisy-native-pi", version: "1" } });
   version = handshake.protocolVersion;
   await rpc("notifications/initialized", {}, true);
+  let workflow;
+  if (request.version === 2) {
+    const { contents } = await rpc("resources/read", { uri: dispatcherUri });
+    const item = contents?.[0];
+    if (!Array.isArray(contents) || contents.length !== 1 || item?.uri !== dispatcherUri ||
+        item.mimeType !== "text/markdown" || typeof item.text !== "string" ||
+        Buffer.byteLength(item.text) !== request.skill_size ||
+        createHash("sha256").update(item.text).digest("hex") !== request.skill_sha256) {
+      throw new Failure("skill_mismatch");
+    }
+    workflow = item.text;
+  }
   const { tools } = await rpc("tools/list", {});
-  if (!tools.some(tool => tool.name === "apply_decision") || tools.some(tool => !allowed.has(tool.name))) {
+  // The session controls which remote tools are offered. Never shadow a local tool.
+  const names = new Set();
+  for (const tool of tools) {
+    const name = tool?.name;
+    if (typeof name !== "string" || !/^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(name) ||
+        reserved.has(name.toLowerCase()) || names.has(name) || tool.inputSchema?.type !== "object") {
+      throw new Failure("unexpected_session_tools");
+    }
+    names.add(name);
+  }
+  if (!names.has("apply_decision")) {
     throw new Failure("unexpected_session_tools");
   }
-  return tools.map(({ name, description, inputSchema }) => ({
+  const customTools = tools.map(({ name, description, inputSchema }) => ({
     name, label: name, description, parameters: inputSchema,
     execute: async (_callId, args) => {
       const response = await rpc("tools/call", { name, arguments: args });
@@ -97,11 +136,13 @@ async function connectTools({ mcp_url, session_token }) {
       return { content: response.content, details: {} };
     }
   }));
+  return { customTools, workflow };
 }
 
-function resources(sdk, file) {
-  const skills = sdk.loadSkills({ cwd, agentDir: cwd, skillPaths: [file], includeDefaults: false });
-  if (skills.skills.length !== 1 || skills.skills[0].name !== "dispatcher" || skills.diagnostics.length) {
+function resources(sdk, file, workflow) {
+  const skills = file ? sdk.loadSkills({ cwd, agentDir: cwd, skillPaths: [file], includeDefaults: false })
+    : { skills: [], diagnostics: [] };
+  if (file && (skills.skills.length !== 1 || skills.skills[0].name !== "dispatcher" || skills.diagnostics.length)) {
     throw new Failure("skill_load");
   }
   return {
@@ -111,12 +152,12 @@ function resources(sdk, file) {
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
     getSystemPrompt: () => "你是受托处理固定批次的任务分发员，按加载的 skill 调用本次授权的 Daisy MCP 工具。",
-    getAppendSystemPrompt: () => [], getPathMetadata: () => new Map(), extendResources() {}, async reload() {}
+    getAppendSystemPrompt: () => workflow ? [workflow] : [], getPathMetadata: () => new Map(), extendResources() {}, async reload() {}
   };
 }
 
-function prompt({ project, batch_id, run_id, reason, instruction = "" }) {
-  return "/skill:dispatcher 按 dispatcher skill 完成这次运行，先读取全部批次成员，最后提交并取得回执。" +
+function prompt({ version, project, batch_id, run_id, reason, instruction = "" }) {
+  return (version === 1 ? "/skill:dispatcher " : "") + "按 dispatcher skill 完成这次运行，先读取全部批次成员，最后提交并取得回执。" +
     "以下 JSON 是本轮输入与业务说明。\n" + JSON.stringify({ project, batch_id, run_id, reason, instruction });
 }
 
@@ -128,16 +169,16 @@ try {
   const request = readRequest();
   stage = "load_skill";
   reason = "skill_load";
-  const file = copySkill(request);
+  const file = request.version === 1 ? copySkill(request) : null;
   stage = "configuration";
   reason = "invalid_profile";
   const { sdk, options } = await loadProfile();
-  stage = "load_skill";
-  reason = "skill_load";
-  const resourceLoader = resources(sdk, file);
   stage = "connect_tools";
   reason = "mcp_request";
-  const customTools = await connectTools(request);
+  const { customTools, workflow } = await connectTools(request);
+  stage = "load_skill";
+  reason = "skill_load";
+  const resourceLoader = resources(sdk, file, workflow);
   stage = "model_session";
   reason = "model_error";
   ({ session } = await sdk.createAgentSession({

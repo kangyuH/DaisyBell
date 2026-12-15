@@ -1,9 +1,14 @@
 """Small stateless Streamable HTTP MCP client for the scheduling process."""
 import itertools
 import json
+import re
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+
+DISPATCHER_SKILL_URI = "skill://dispatcher/SKILL.md"
 
 
 class MCPError(Exception):
@@ -56,17 +61,37 @@ class Client:
                 msg = json.loads(body)
         except HTTPError as exc:
             raise MCPError("http_" + str(exc.code)) from exc
-        except (URLError, OSError, ValueError) as exc:
+        except (URLError, HTTPException, OSError, ValueError, RecursionError) as exc:
             raise MCPError("transport") from exc
-        if msg.get("id") != rpc.get("id") or "result" not in msg:
-            raise MCPError("protocol", str((msg.get("error") or {}).get("code", "bad reply")))
+        if not isinstance(msg, dict) or msg.get("id") != rpc.get("id") or "result" not in msg:
+            error = msg.get("error") if isinstance(msg, dict) else None
+            code = error.get("code", "bad reply") if isinstance(error, dict) else "bad reply"
+            raise MCPError("protocol", str(code))
         return msg["result"]
 
     def connect(self):
         result = self.rpc("initialize", {"protocolVersion": self.version, "capabilities": {},
                           "clientInfo": {"name": "daisy-daemon", "version": "1.0"}})
+        if not isinstance(result, dict) or not isinstance(result.get("protocolVersion"), str):
+            raise MCPError("protocol")
         self.version = result["protocolVersion"]
         self.rpc("notifications/initialized", notify=True)
+
+    def dispatcher_skill(self):
+        """Read only the manifest. The entry independently fetches and verifies the bytes."""
+        listing = self.rpc("resources/list", {})
+        resources = listing.get("resources") if isinstance(listing, dict) else None
+        if not isinstance(resources, list):
+            raise MCPError("skill_manifest")
+        matches = [r for r in resources if isinstance(r, dict) and r.get("uri") == DISPATCHER_SKILL_URI]
+        if len(matches) != 1 or not isinstance(matches[0].get("_meta"), dict):
+            raise MCPError("skill_manifest")
+        meta = matches[0]["_meta"]
+        digest, size = meta.get("daisy_sha256"), meta.get("daisy_size")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(size) is not int or not 1 <= size <= 1024 * 1024):
+            raise MCPError("skill_manifest")
+        return digest, size
 
     def call(self, name, **args):
         result = self.rpc("tools/call", {"name": name, "arguments": args})

@@ -18,6 +18,8 @@
 !daisy_agent/skills/
 !daisy_agent/skills/daisy-developer/
 !daisy_agent/skills/daisy-developer/SKILL.md
+!daisy_agent/skills/dispatcher/
+!daisy_agent/skills/dispatcher/SKILL.md
 !tools/
 tools/*
 !tools/bot-upload/

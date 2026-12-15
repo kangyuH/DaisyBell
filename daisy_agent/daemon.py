@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from .mcp import Client, MCPError
+from .mcp import Client, DISPATCHER_SKILL_URI, MCPError
 from .products import Product, SKILL, registry
 
 
@@ -35,8 +35,10 @@ class Runner:
     def call(self, name, **args):
         return self.mcp.call(name, project=self.cfg.project, **args)
 
-    def attempt(self, claim, phase, *, outcome=None, report=None):
+    def attempt(self, claim, phase, *, outcome=None, report=None, skill_version=None):
         args = {"run_id": claim["run_id"], "lease_token": claim["lease_token"], "phase": phase}
+        if skill_version is not None:
+            args["skill_version"] = skill_version
         if outcome:
             args["outcome"] = outcome
         if report:
@@ -70,10 +72,11 @@ class Runner:
             return "idle"
         # The daemon chooses the candidate; the server independently checks eligibility at claim time.
         item = items[0]
-        skill_hash = hashlib.sha256(SKILL.read_bytes()).hexdigest()
+        claim_args = dict(run_id=item["run_id"], owner=self.cfg.owner, product=default, entries=entries)
+        if not self.cfg.remote_skill:
+            claim_args["skill_version"] = hashlib.sha256(SKILL.read_bytes()).hexdigest()
         try:
-            claim = self.call("queue_claim", run_id=item["run_id"], owner=self.cfg.owner,
-                              product=default, entries=entries, skill_version=skill_hash)
+            claim = self.call("queue_claim", **claim_args)
         except MCPError as exc:
             if exc.code in {"conflict","not_available","not_claimable","lease_conflict","unavailable"}:
                 return "contended"
@@ -90,9 +93,6 @@ class Runner:
             return existing
         if runtime is None:
             return self.settle(claim, "product_start_failed", attempts, failure_outcome="startup_failed")
-        self.attempt(claim, "started")
-        log("attempt", run_id=run, runtime=runtime, attempt=attempts,
-            skill_sha256=skill_hash)
         proc = None
         try:
             deadline = time.monotonic() + self.cfg.session_timeout
@@ -105,6 +105,26 @@ class Runner:
                 return self.cfg.renew_interval
             delay = renew_delay(claim)
             renew = time.monotonic() + delay
+            if self.cfg.remote_skill:
+                # Bound the handshake and listing by the next renewal and session deadline.
+                timeout = min(10, delay / 3, self.cfg.session_timeout / 3)
+                try:
+                    if not isinstance(claim.get("session_token"), str):
+                        raise MCPError("protocol")
+                    scoped = Client(self.cfg.url, claim["session_token"], timeout=timeout)
+                    scoped.connect()
+                    skill_hash, claim["skill_size"] = scoped.dispatcher_skill()
+                except (MCPError, OSError, ValueError, RecursionError):
+                    log("skill_manifest_failed", run_id=run, runtime=runtime)
+                    return self.settle(claim, "startup_failed", attempts, failure_outcome="startup_failed")
+                if self.stop.is_set() or time.monotonic() >= deadline:
+                    stopped = self.stop.is_set()
+                    return self.settle(claim, "shutdown" if stopped else "session_timeout", attempts,
+                                       failure_outcome="cancelled" if stopped else "timeout")
+            else:
+                skill_hash = claim_args["skill_version"]
+            self.attempt(claim, "started", skill_version=skill_hash if self.cfg.remote_skill else None)
+            log("attempt", run_id=run, runtime=runtime, attempt=attempts, skill_sha256=skill_hash)
             try:
                 proc = self.product(runtime, commands[runtime], self.cfg, claim, skill_hash)
             except (OSError, ValueError):
@@ -139,7 +159,9 @@ def parser():
     p.add_argument("--project", required=True)
     p.add_argument("--queue", choices=["messages"], default="messages")
     p.add_argument("--registry", default=os.getenv("DAISY_AGENT_REGISTRY"))
-    p.add_argument("--check", action="store_true", help="validate local registry and skill without launching or polling")
+    p.add_argument("--remote-skill", action="store_true",
+                   help="use v2 entries and the scoped dispatcher Skill advertised by Daisy MCP")
+    p.add_argument("--check", action="store_true", help="validate local settings without launching or polling")
     p.add_argument("--owner", default=socket.gethostname()+"-"+uuid.uuid4().hex[:8])
     p.add_argument("--poll-interval", type=float, default=5)
     p.add_argument("--renew-interval", type=float, default=15)
@@ -159,8 +181,9 @@ def main():
     try:
         default, entries = registry(cfg.registry, check=cfg.check)
         if cfg.check:
-            log("registry_ok", default=default, entries=list(entries),
-                skill_sha256=hashlib.sha256(SKILL.read_bytes()).hexdigest())
+            skill = ({"skill_uri": DISPATCHER_SKILL_URI} if cfg.remote_skill else
+                     {"skill_sha256": hashlib.sha256(SKILL.read_bytes()).hexdigest()})
+            log("registry_ok", default=default, entries=list(entries), **skill)
             return 0
     except (OSError, ValueError, RecursionError):
         p.error("check --registry, file permissions, entry commands and dispatcher skill")
