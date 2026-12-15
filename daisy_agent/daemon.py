@@ -12,7 +12,7 @@ import time
 import uuid
 
 from .mcp import Client, MCPError
-from .products import Product, SKILL
+from .products import Product, SKILL, registry
 
 
 def log(event, **fields):
@@ -63,7 +63,9 @@ class Runner:
         return None
 
     def once(self):
-        items = self.call("queue_list", queue="messages")["items"]
+        default, commands = registry(self.cfg.registry)
+        entries = list(commands)
+        items = self.call("queue_list", queue="messages", entries=entries)["items"]
         if not items:
             return "idle"
         # The daemon chooses the candidate; the server independently checks eligibility at claim time.
@@ -71,23 +73,26 @@ class Runner:
         skill_hash = hashlib.sha256(SKILL.read_bytes()).hexdigest()
         try:
             claim = self.call("queue_claim", run_id=item["run_id"], owner=self.cfg.owner,
-                              product=self.cfg.runtime, skill_version=skill_hash)
+                              product=default, entries=entries, skill_version=skill_hash)
         except MCPError as exc:
             if exc.code in {"conflict","not_available","not_claimable","lease_conflict","unavailable"}:
                 return "contended"
             raise
         claim["project"] = self.cfg.project
         run = claim["run_id"]
-        runtime = claim.get("runtime") or self.cfg.runtime
+        runtime = claim.get("runtime", default)
         attempts = claim.get("attempts") or int(item.get("attempts", 0)) + 1
+        if type(runtime) is not str or runtime not in commands:
+            runtime = None
         existing = self.settle(claim, None, attempts)
         if existing:
             log("recovered", run_id=run, runtime=runtime, state=existing)
             return existing
+        if runtime is None:
+            return self.settle(claim, "product_start_failed", attempts, failure_outcome="startup_failed")
         self.attempt(claim, "started")
         log("attempt", run_id=run, runtime=runtime, attempt=attempts,
-            skill_sha256=skill_hash,
-            model=self.cfg.pi_model if runtime == "pi" else self.cfg.cursor_model)
+            skill_sha256=skill_hash)
         proc = None
         try:
             deadline = time.monotonic() + self.cfg.session_timeout
@@ -101,10 +106,9 @@ class Runner:
             delay = renew_delay(claim)
             renew = time.monotonic() + delay
             try:
-                proc = self.product(runtime, self.cfg, self.cfg.url, claim)
-            except (OSError, ValueError) as exc:
-                reason = "missing_model_key" if str(exc) == "missing_model_key" else "product_start_failed"
-                return self.settle(claim, reason, attempts, failure_outcome="startup_failed")
+                proc = self.product(runtime, commands[runtime], self.cfg, claim, skill_hash)
+            except (OSError, ValueError):
+                return self.settle(claim, "product_start_failed", attempts, failure_outcome="startup_failed")
             while proc.poll() is None:
                 now = time.monotonic()
                 if self.stop.is_set() or now >= deadline:
@@ -119,6 +123,8 @@ class Runner:
                     renew = time.monotonic() + delay
                 self.stop.wait(min(0.25, max(0, deadline-now), max(0, renew-time.monotonic())))
             report = proc.result()
+            proc.close()
+            proc = None
             log("product_exit", run_id=run, **report)
             failure = report.get("cause", "session_ended_without_receipt")
             return self.settle(claim, failure, attempts, report=report)
@@ -132,18 +138,14 @@ def parser():
     p.add_argument("--url", default=os.getenv("DAISY_MCP_URL", "http://127.0.0.1:8090/mcp"))
     p.add_argument("--project", required=True)
     p.add_argument("--queue", choices=["messages"], default="messages")
-    p.add_argument("--runtime", choices=["pi","cursor-cli"], default=os.getenv("DAISY_DISPATCHER_RUNTIME","pi"))
+    p.add_argument("--registry", default=os.getenv("DAISY_AGENT_REGISTRY"))
+    p.add_argument("--check", action="store_true", help="validate local registry and skill without launching or polling")
     p.add_argument("--owner", default=socket.gethostname()+"-"+uuid.uuid4().hex[:8])
     p.add_argument("--poll-interval", type=float, default=5)
     p.add_argument("--renew-interval", type=float, default=15)
     p.add_argument("--session-timeout", type=float, default=360)
     p.add_argument("--max-attempts", type=int, default=4)
     p.add_argument("--concurrency", type=int, default=1)
-    p.add_argument("--pi-prefix", default=os.getenv("DAISY_PI_PREFIX", str(Path(__file__).parent/"pi")))
-    p.add_argument("--node", default=os.getenv("DAISY_NODE","node"))
-    p.add_argument("--pi-model", default=os.getenv("DAISY_PI_MODEL","deepseek-flash"))
-    p.add_argument("--cursor-binary", default=os.getenv("DAISY_CURSOR",str(Path.home()/".local/bin/cursor-agent")))
-    p.add_argument("--cursor-model", default=os.getenv("DAISY_CURSOR_MODEL"))
     p.add_argument("--temp-root", default=os.getenv("DAISY_SESSION_TMP"))
     p.add_argument("--once", action="store_true", help="handle at most one item; exit 0 on idle/completion")
     return p
@@ -154,6 +156,14 @@ def main():
     cfg = p.parse_args()
     if min(cfg.concurrency,cfg.poll_interval,cfg.renew_interval,cfg.session_timeout,cfg.max_attempts) <= 0:
         p.error("intervals, capacity and attempt limit must be positive")
+    try:
+        default, entries = registry(cfg.registry, check=cfg.check)
+        if cfg.check:
+            log("registry_ok", default=default, entries=list(entries),
+                skill_sha256=hashlib.sha256(SKILL.read_bytes()).hexdigest())
+            return 0
+    except (OSError, ValueError, RecursionError):
+        p.error("check --registry, file permissions, entry commands and dispatcher skill")
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
@@ -170,6 +180,9 @@ def main():
                     mcp = Client(cfg.url, token)
                     mcp.connect()
                 state = Runner(cfg, mcp, stop).once()
+            except (OSError, ValueError, RecursionError):
+                log("local_configuration_error")
+                state = "unknown"
             except (MCPError, KeyError) as exc:
                 log("service_error", code=exc.code if isinstance(exc,MCPError) else "bad_contract")
                 mcp = None

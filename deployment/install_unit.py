@@ -22,9 +22,10 @@ def install(args):
             raise ValueError("service requires --config")
         cmd+=["daisy_v2.server","--config",str(args.config.resolve())]
     elif args.component=="dispatcher":
-        if not args.project or not args.env_file:
-            raise ValueError("dispatcher requires --project and --env-file")
-        cmd+=["daisy_agent.daemon","--project",args.project]
+        if not args.project or not args.env_file or not args.registry:
+            raise ValueError("dispatcher requires --project, --env-file and --registry")
+        cmd+=["daisy_agent.daemon","--project",args.project,"--registry",str(args.registry.resolve())]
+        subprocess.run([*cmd,"--check"],cwd=root,check=True)
     else:
         if not all((args.identity,args.url,args.token_file,args.spool)):
             raise ValueError("ingress requires --identity, --url, --token-file and --spool")
@@ -37,13 +38,12 @@ def install(args):
         if not args.env_file.is_file():
             raise ValueError("private environment file missing")
         lines.append("EnvironmentFile="+str(args.env_file.resolve()).replace("%","%%"))
-    if args.provider_env_file:
-        if args.component != "dispatcher" or not args.provider_env_file.is_file():
-            raise ValueError("a provider environment file belongs to a dispatcher unit")
-        lines.append("EnvironmentFile="+str(args.provider_env_file.resolve()).replace("%","%%"))
     lines+=["ExecStart="+" ".join(quote(x) for x in cmd),"Restart=on-failure","RestartSec=5",
             "TimeoutStopSec=20","","[Install]","WantedBy=default.target",""]
-    units=Path(os.environ.get("XDG_CONFIG_HOME",Path.home()/".config"))/"systemd"/"user"
+    if args.check:
+        return
+    config_home=os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config"
+    units=Path(config_home)/"systemd"/"user"
     units.mkdir(parents=True,exist_ok=True)
     name=f"daisy-v2-{args.component}.service"
     unit=units/name
@@ -59,7 +59,8 @@ if __name__=="__main__":
     parser.add_argument("component",choices=["service","dispatcher","ingress"])
     parser.add_argument("--config",type=Path)
     parser.add_argument("--env-file",type=Path)
-    parser.add_argument("--provider-env-file",type=Path)
+    parser.add_argument("--registry",type=Path)
+    parser.add_argument("--check",action="store_true",help="validate arguments without writing or starting a unit")
     parser.add_argument("--project")
     parser.add_argument("--identity")
     parser.add_argument("--url")

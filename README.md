@@ -12,7 +12,7 @@ Daisy receives Feishu events, seals pending messages into batches and maintains 
 | `daisy_v2.server` | Authenticated HTTP MCP and human HTTP API | Separate principals for ingress, daemon, bounded dispatcher sessions, human actions and optional sending. |
 | `daisy_ui` | Task tree, linked sources, run history, annotations, corrections and reruns | Corrections append to the ledger. Reruns keep the original batch and create another request. |
 | `daisy_agent.daemon` | Polling the designated project queue, local capacity, renewals, retries and confirmation | If a process dies after committing, the next owner reads the receipt and completes the queue item. |
-| Native adapters | Start the chosen native product with a scoped workspace, skill and remote tools | Cursor CLI uses its own account. Pi uses the pinned SDK and agent-side DeepSeek key. The product owns its model/tool loop. |
+| Native adapters | Start the chosen native product with a scoped workspace, skill and remote tools | Cursor CLI uses its own account. Pi uses its pinned SDK and a private agent profile. The product owns its model/tool loop. |
 | Dispatcher skill and project knowledge | Common processing procedure and independently supplied versioned business rules | The agent reads the full batch and current task tree, submits source-backed actions or a reason for each no-op. |
 
 The historical exporter and isolated reference store in `tools/` support offline verification. Live service requests run through `daisy_v2/`.
@@ -86,25 +86,58 @@ For Cursor, use `--client cursor` and that operator's own bearer. On Windows, se
 
 ## Run a dispatcher on an agent machine
 
-Provision a daemon token restricted to its project. For a remote service use HTTPS or a loopback SSH tunnel. Configure `DAISY_MCP_URL`, `DAISY_DAEMON_TOKEN_FILE` and `DAISY_DISPATCHER_RUNTIME` in this daemon's private environment file. Runtime options are `pi` and `cursor-cli`. Configure the following only on the agent machine.
+Give each project its own daemon token and a local registry. The daemon environment needs only the scheduling settings, such as `DAISY_MCP_URL` and `DAISY_DAEMON_TOKEN_FILE`. Use HTTPS for a remote service or a loopback SSH tunnel. Keep agent credentials, models, gateway settings, token limits, compaction and provider retries in the agent installation.
 
-- Pi requires Node 20.6+ and the pinned Pi package. Create a private dependency prefix, copy `daisy_agent/pi/package.json` and its lockfile there and run `npm ci --ignore-scripts --no-audit --no-fund`. Set `DAISY_NODE` and `DAISY_PI_PREFIX`. For direct DeepSeek access set `DEEPSEEK_API_KEY`.
-- To use an OpenAI-compatible Chat Completions gateway, set `DAISY_PI_BASE_URL` (for example `https://models.example.org/v1`), `DAISY_PI_API_KEY` and `DAISY_PI_MODEL` in the private provider environment. Check for an overriding `--pi-model` argument. The URL and gateway key are required together. HTTP is allowed only on loopback. The gateway gets a client identifier and a random `x-opencode-session` ID shared across model turns. Keep credentials out of the URL. Gateway errors follow the normal failure path without switching to a direct key.
-- Cursor CLI requires an authenticated native installation. Set `DAISY_CURSOR` to the executable and optionally `DAISY_CURSOR_MODEL`. The adapter creates a scoped workspace and makes the run's MCP tools available to the product.
+A registry is a private JSON file owned by the daemon user or root. Protect its directory, commands and dependencies from changes by untrusted users. Use mode 0600 and atomic replacement. Each of the 1–32 unique aliases matches `^[a-z][a-z0-9_-]{0,31}$`. The default must be registered. A command is a fixed argument vector with an absolute executable path. The daemon never expands a shell alias or substitutes task input into the command. A local executable wrapper can implement a redirect.
 
-```bash
-python3 -m daisy_agent.daemon --project sample --runtime cursor-cli --once
-python3 deployment/install_unit.py service --config "$HOME/daisy-state/example/config.json"
-python3 deployment/install_unit.py dispatcher --project sample --env-file "$HOME/daisy-state/dispatcher.env"
+```json
+{
+  "default": "primary",
+  "entries": {
+    "primary": ["/opt/node/bin/node", "/opt/entries/pi/session.mjs", "--prefix", "/opt/pi/deps", "--profile", "/opt/pi/private/profile.mjs"],
+    "alternate": ["/usr/bin/python3", "-B", "/opt/entries/cursor_entry.py", "--executable", "/opt/cursor/private/launch"]
+  }
+}
 ```
 
-Add `--provider-env-file /private/provider.env` to the dispatcher unit to load a dedicated model key. The service and dispatcher units can live on different machines. The install command enables and starts one user unit. For an unattended deployment the user service manager must survive logout. Check `systemctl --user status daisy-v2-service daisy-v2-dispatcher` and `loginctl show-user "$USER" -p Linger`. Restart the dispatcher after changing its runtime or credentials.
+- Follow the [Pi installation and profile guide](daisy_agent/pi/README.md). The pinned SDK runs outside Core.
+- Install `cursor_entry.py` beside `cursor_hook.py`. The private launch command wraps the authenticated Cursor CLI, selects its account and model, and passes through all arguments. Preserve the temporary `HOME`, `CURSOR_CONFIG_DIR`, `CURSOR_LOGIN_SHELL=0` and scoped `DAISY_SESSION_TOKEN`. Set any required native login directory inside the wrapper.
+- Register only trusted programs. A fresh home, workspace, process group and minimal environment limit accidental credential transfer. Programs under the same OS account can still access that account's files.
+
+```bash
+registry="$HOME/daisy-state/sample.json"
+python3 -m daisy_agent.daemon --project sample --registry "$registry" --check
+python3 -m daisy_agent.daemon --project sample --registry "$registry" --once
+python3 deployment/install_unit.py service --config "$HOME/daisy-state/example/config.json"
+python3 deployment/install_unit.py dispatcher --project sample --env-file "$HOME/daisy-state/dispatcher.env" --registry "$registry" --check
+```
+
+The check verifies the registry structure, executable paths and local skill without launching an agent, polling or changing units. Test each agent on a synthetic ledger before use. Removing `--check` from the installer writes, enables and restarts one user unit named `daisy-v2-dispatcher.service`. Use distinct units for additional projects. Check the user service manager's lifetime with `loginctl show-user "$USER" -p Linger`.
+
+### Entry protocol v1
+
+The daemon snapshots the registry before listing work and advertises aliases in `entries` on `queue_list` and `queue_claim`. It sends the default as `product` on claim and validates the returned `runtime` against that snapshot. It launches one command per attempt. The entry reads a single UTF-8 JSON object from stdin through EOF.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Integer 1 |
+| `project`, `batch_id`, `run_id`, `reason`, `instruction` | Identifiers, trigger and optional operator instruction as strings |
+| `skill_file`, `skill_sha256` | Absolute skill path and lowercase SHA-256 of the file bytes. Check the digest before use |
+| `mcp_url`, `session_token` | MCP endpoint and run-scoped credential. Keep these out of command lines and model prompts |
+
+Load the skill, query context and source messages using the session's MCP tools and submit via `apply_decision`. Write one JSON object of at most 8192 bytes to stdout. Include `version` 1 and `status` of `ok` or `error`. Optional fields include a UUID `session_id`, integer `input_tokens`, `output_tokens`, `request_retries` and an error `stage` and `reason` such as `model_session` and `model_length`. Only recognized diagnostic codes reach the daemon log. It discards stderr. The daemon checks the durable receipt before launching and again after exit, including after timeout or failure. A receipt permits confirmation even after a crash. A successful exit alone cannot confirm work.
+
+### Migration and rollback
+
+Upgrade Core first. Old daemons omit `entries` and support the two legacy product names. Old Core versions reject the new arguments. Keep compatible aliases during rollout. Move all product flags and provider environment files out of daemon units. Remove legacy overrides in drop-ins. Validate each registry and confirm the operator selection is available. Drain active work and switch one project at a time, retaining the previous installation. To roll back, clear incompatible selections, drain, restore legacy daemons and only then roll back Core if needed. Preserve all receipts and ledger writes.
+
+Replace private agent configuration atomically for subsequent sessions. The daemon reads the registry as part of the existing queue poll. Updating a registered command or an agent profile needs no change to Core or daemon code. Pin each installation to a versioned path and retain the previous files until in-flight sessions finish.
 
 ## Control the dispatcher from the workbench
 
 The project operator can enable Debug in the WebUI and confirm the prompt to expose the dispatcher controls. The human token requires the explicit `dispatcher` permission. The instance builder grants this to the initial operator. For an existing instance, add the permission to the intended operator's configuration and reload the service.
 
-The executor menu selects Pi or Cursor CLI for the next claim in the selected project. Before an operator chooses one, the daemon's startup setting applies. Both products must be available on the agent machine. An active session keeps its executor until it finishes.
+The executor menu shows available entry aliases for the project. Select one for the next eligible claim or clear the override to use the local default. An active session keeps its original entry. If a selection becomes unavailable, restore the entry or change the selection. Reports expire after the longer of 30 seconds and two lease periods. After a Core restart, wait for the daemon to report again.
 
 Pause prevents new claims while the current work finishes. Play resumes automatic claims. While paused, Next batch grants one eligible request to the project's daemon and leaves the queue paused afterwards. The control is disabled while work is in flight or the queue is empty. Pausing preserves the operator's browsing position. Play, Next batch and executor changes bring the workbench to the end of the timeline and show the current ledger. The original timeline arrows still browse history.
 
@@ -225,16 +258,17 @@ Set `DAISY_CORE_PORT` to choose the host loopback port. For Feishu operations, u
 ```bash
 python3 -B -m unittest discover
 for scenario in create split rewrite negative confirm; do
-  PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi --controlled-model --case "$scenario" || exit 1
+  PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --pi-prefix /opt/pi/deps --controlled-model --case "$scenario" || exit 1
 done
-PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime cursor-cli
-PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi
-PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime cursor-cli --case split
-PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime pi --case split
+PYTHONPATH=. python3 tests/daisy_agent/pi_profile_acceptance.py --node /opt/node/bin/node --pi-prefix /opt/pi/deps
+PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry /private/cursor-default.json
+PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry /private/pi-default.json
+PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry /private/cursor-default.json --case split
+PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry /private/pi-default.json --case split
 python3 acceptance/replay_reference.py /path/to/private/reference-input
 ```
 
-The controlled Pi cases exercise the real SDK, MCP and SQLite with deterministic model responses. They cover creation, exact excerpts, a shared deadline with uncertainty, a reference and ambiguous follow-up, and three confirmations of one result. The checks compare task versions, evidence, assignment ranges and Developer MCP text. Run the same cases without `--controlled-model` to test model judgement with a live account.
+The controlled Pi cases exercise the real SDK, MCP and SQLite with deterministic model responses. They cover creation, exact excerpts, a shared deadline with uncertainty, a reference and ambiguous follow-up, and three confirmations of one result. The checks compare task versions, evidence, assignment ranges and Developer MCP text. Run the same cases with a live registry to test model judgement with a live account.
 
 Older V3 ledgers remain readable with their original whole-message links. When replaying decisions as new submissions, replace overlapping whole-message claims in a separate reviewed input with the corresponding fragments. Keep the original projection intact.
 

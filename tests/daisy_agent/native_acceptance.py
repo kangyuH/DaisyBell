@@ -1,21 +1,19 @@
 """Run a native product against a new synthetic project and its real HTTP MCP/SQLite service.
 
-PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --runtime cursor-cli --case split
+PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry /private/entries.json --case split
 Use --controlled-model with Pi for deterministic tool calls. The controlled test
 replaces only the provider's response stream. The Pi SDK and MCP stay live.
 """
 import argparse
-from contextlib import nullcontext
 import hashlib
 import json
-import os
+import shutil
 from pathlib import Path
 import re
 import secrets
 import tempfile
 import threading
 from urllib.request import Request, urlopen
-from unittest.mock import patch
 
 from daisy_agent import products
 from daisy_agent.daemon import parser as daemon_parser, Runner
@@ -167,9 +165,8 @@ def verify(case, db, snapshot, receipt, messages, developer):
     return evidence
 
 
-def run(runtime, controlled=False, timeout=160, case="create"):
-    if controlled and runtime != "pi":
-        raise ValueError("controlled provider is available for Pi only")
+def run(args):
+    case, controlled = args.case, args.controlled_model
     tasks, knowledge, messages = scenario(case)
     initial = {"seed_tasks":tasks,"knowledge":knowledge,"messages":messages}
     digest = hashlib.sha256(json.dumps(initial,sort_keys=True).encode()).hexdigest()
@@ -201,24 +198,25 @@ def run(runtime, controlled=False, timeout=160, case="create"):
                     with urlopen(req,timeout=10) as reply:
                         identifiers=json.load(reply)
                 url=root+"/mcp"
-                cfg=daemon_parser().parse_args(["--url",url,"--project",PROJECT,"--runtime",runtime,
-                    "--session-timeout",str(timeout),"--renew-interval","5","--once"])
+                registry = args.registry
+                if controlled:
+                    registry = Path(work) / "registry.json"
+                    fixture = Path(work) / "profile.json"
+                    fixture.write_text(json.dumps({"decision":controlled_decision(case, messages),
+                                                   "gateway":args.gateway,"maxTokens":args.max_tokens}))
+                    command = [str(Path(args.node).resolve()),
+                               str(products.SKILL.parents[2]/"pi"/"session.mjs"),
+                               "--prefix",str(args.pi_prefix.resolve()),"--profile",
+                               str(Path(__file__).resolve().with_name("pi_provider_fixture.mjs")),str(fixture)]
+                    registry.write_text(json.dumps({"default":"pi","entries":{"pi":command}}))
+                    registry.chmod(0o600)
+                runtime, _ = products.registry(registry, check=True)
+                cfg=daemon_parser().parse_args(["--url",url,"--project",PROJECT,"--registry",str(registry),
+                    "--session-timeout",str(args.timeout),"--renew-interval","5","--once"])
                 cfg.temp_root=work
                 mcp=Client(url,token)
                 mcp.connect()
-                original_prepare=products.prepare
-                def controlled_prepare(*args):
-                    argv,env,cwd,data=original_prepare(*args)
-                    argv=[argv[0],"--import",str(Path(__file__).with_name("pi_provider_fixture.mjs").resolve()),*argv[1:]]
-                    env["SYNTHETIC_DECISION"] = json.dumps(controlled_decision(case, messages))
-                    return argv,env,cwd,data
-                fixture_env = {"DEEPSEEK_API_KEY":"synthetic-test-value"}
-                if controlled and ("DAISY_PI_BASE_URL" in os.environ or "DAISY_PI_API_KEY" in os.environ):
-                    fixture_env.update(DAISY_PI_BASE_URL="https://models.example.org/v1",
-                                       DAISY_PI_API_KEY="synthetic-gateway-key")
-                with (patch.object(products,"prepare",controlled_prepare) if controlled else nullcontext()), (
-                        patch.dict(os.environ, fixture_env) if controlled else nullcontext()):
-                    outcome=Runner(cfg,mcp,threading.Event()).once()
+                outcome=Runner(cfg,mcp,threading.Event()).once()
                 run_id=identifiers["run_id"]
                 final=mcp.call("dispatch_result",project=PROJECT,run_id=run_id)
                 assert outcome=="completed" and final["state"]=="done", (outcome,tools)
@@ -246,9 +244,16 @@ def run(runtime, controlled=False, timeout=160, case="create"):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--runtime",choices=["pi","cursor-cli"],required=True)
-    p.add_argument("--controlled-model",action="store_true")
+    source=p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--registry", type=Path)
+    source.add_argument("--controlled-model",action="store_true")
+    p.add_argument("--node",default=shutil.which("node"))
+    p.add_argument("--pi-prefix",type=Path)
+    p.add_argument("--gateway",action="store_true")
+    p.add_argument("--max-tokens",type=int,default=4096)
     p.add_argument("--case",choices=["create","split","rewrite","negative","confirm"],default="create")
     p.add_argument("--timeout",type=float,default=160)
     args=p.parse_args()
-    run(args.runtime,args.controlled_model,args.timeout,args.case)
+    if args.controlled_model and not (args.node and args.pi_prefix):
+        p.error("controlled model requires Node and --pi-prefix")
+    run(args)

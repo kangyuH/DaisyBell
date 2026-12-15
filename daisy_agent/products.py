@@ -1,168 +1,150 @@
-"""Native product startup only; scheduling and business writes belong to their owners."""
+"""Process boundary for trusted, locally registered dispatcher entries."""
 import json
 import os
 from pathlib import Path
-import shlex
-import sys
+import re
 import signal
+import stat
 import subprocess
 import tempfile
-from urllib.parse import urlsplit
+import time
+import uuid
 
-PACKAGE = Path(__file__).resolve().parent
-SKILL = PACKAGE / "skills" / "dispatcher" / "SKILL.md"
-
-
-def private_write(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path,"x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as handle:
-        handle.write(text)
+SKILL = Path(__file__).resolve().parent / "skills" / "dispatcher" / "SKILL.md"
+ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+MAX_REPORT = 8192
 
 
-def prompt_for(claim):
-    context = {field: claim.get(field) for field in
-               ("project", "batch_id", "run_id", "reason", "instruction")}
-    return ("按 dispatcher skill 完成这次运行，先读取全部批次成员，最后提交并取得回执。"
-            "以下 JSON 是本轮输入与业务说明。\n" + json.dumps(context, ensure_ascii=False))
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field")
+    return obj
 
 
-def product_environment():
-    # Scheduling credentials, Feishu credentials and service paths stay outside both products.
-    names = ("PATH", "LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
-             "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
-    return {k: os.environ[k] for k in names if k in os.environ}
+def registry(path, *, check=False):
+    """Take one complete snapshot per queue iteration. Replace the file atomically."""
+    if not path:
+        raise ValueError("missing registry")
+    with open(path, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_uid not in (os.getuid(), 0):
+            raise ValueError("unsafe registry")
+        data = source.read(65537)
+    if len(data) > 65536:
+        raise ValueError("oversized registry")
+    cfg = json.loads(data, object_pairs_hook=unique_object)
+    if type(cfg) is not dict or set(cfg) != {"default", "entries"}:
+        raise ValueError("invalid registry")
+    entries, default = cfg["entries"], cfg["default"]
+    if (type(entries) is not dict or not 1 <= len(entries) <= 32 or
+            type(default) is not str or default not in entries):
+        raise ValueError("invalid default or entry count")
+    for name, argv in entries.items():
+        if (not ALIAS.fullmatch(name) or type(argv) is not list or not argv or
+                any(type(arg) is not str or not arg or not arg.isprintable() for arg in argv)
+                or not os.path.isabs(argv[0])):
+            raise ValueError("invalid entry")
+        if check and not (os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK)):
+            raise ValueError("unavailable executable")
+    return default, entries
 
 
-def pi_environment():
-    # Never forward a direct provider key to a configured gateway.
-    if "DAISY_PI_BASE_URL" not in os.environ and "DAISY_PI_API_KEY" not in os.environ:
-        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-        if not key:
-            raise ValueError("missing_model_key")
-        return {"DEEPSEEK_API_KEY": key}
-
-    base_url = os.environ.get("DAISY_PI_BASE_URL", "").strip().rstrip("/")
-    key = os.environ.get("DAISY_PI_API_KEY", "").strip()
-    if not key:
-        raise ValueError("missing_model_key")
+def parse_report(data):
+    """Only known diagnostic codes and bounded metrics may reach the journal."""
+    invalid = {"cause": "invalid_response"}
+    if len(data) > MAX_REPORT:
+        return invalid
     try:
-        parsed = urlsplit(base_url)
-        local = parsed.hostname in ("127.0.0.1", "::1", "localhost")
-        if (not parsed.hostname or parsed.username is not None or parsed.port == 0
-                or "?" in base_url or "#" in base_url or "\\" in base_url
-                or any(ch.isspace() or not ch.isprintable() for ch in base_url)
-                or not (parsed.scheme == "https" or (parsed.scheme == "http" and local))):
-            raise ValueError
-    except ValueError:
-        raise ValueError("invalid_model_endpoint") from None
-    return {"DAISY_PI_BASE_URL": base_url, "DAISY_PI_API_KEY": key}
-
-
-def prepare(work, runtime, config, url, claim):
-    prompt = prompt_for(claim)
-    env = product_environment()
-    env["HOME"] = str(work / "home")
-    Path(env["HOME"]).mkdir(mode=0o700, parents=True, exist_ok=True)
-    cwd = work / "workspace"
-    cwd.mkdir(mode=0o700)
-    if runtime == "pi":
-        env.update(pi_environment())
-        request = {"url":url, "token":claim["session_token"], "prefix":str(Path(config.pi_prefix).expanduser().resolve()),
-                   "skillFile":str(SKILL), "model":config.pi_model, "prompt":prompt}
-        return [config.node, str(PACKAGE / "pi" / "session.mjs")], env, cwd, json.dumps(request).encode()
-    if runtime != "cursor-cli":
-        raise ValueError("unknown runtime")
-    # Keep native login in its normal XDG auth directory. Global skills, MCP and CLI state use the temporary home.
-    env["XDG_CONFIG_HOME"] = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    env["CURSOR_CONFIG_DIR"] = str(work / "cursor-config")
-    env["CURSOR_LOGIN_SHELL"] = "0"
-    env["DAISY_SESSION_TOKEN"] = claim["session_token"]
-    if os.environ.get("CURSOR_API_KEY"):
-        env["CURSOR_API_KEY"] = os.environ["CURSOR_API_KEY"]
-    project = cwd / ".cursor"
-    private_write(project / "skills/dispatcher/SKILL.md", SKILL.read_text(encoding="utf-8"))
-    private_write(project / "rules/dispatch-run.mdc", "---\nalwaysApply: true\n---\n" + prompt)
-    private_write(project / "mcp.json", json.dumps({"mcpServers":{"daisy":{"url":url,
-        "headers":{"Authorization":"Bearer ${env:DAISY_SESSION_TOKEN}"}}}}))
-    private_write(project / "cli.json", json.dumps({"permissions":{"allow":["Mcp(daisy:*)"],
-        "deny":["Shell(*)","Write(**)","WebFetch(*)"]}}))
-    private_write(project / "sandbox.json", json.dumps({"readBoundary":"workspace"}))
-    hook = shlex.join([sys.executable, str(PACKAGE / "cursor_hook.py"), str(cwd)])
-    private_write(project / "hooks.json", json.dumps({"version":1, "hooks":{
-        "preToolUse":[{"command":hook,"failClosed":True}],
-        "beforeMCPExecution":[{"command":hook,"failClosed":True}]}}))
-    argv = [config.cursor_binary, "--workspace", str(cwd), "--print", "--output-format", "json",
-            "--approve-mcps", "--trust"]
-    if config.cursor_model:
-        argv += ["--model", config.cursor_model]
-    # Include role and immutable identifiers even on product releases that defer loading workspace rules.
-    argv.append("使用 workspace 的 dispatcher skill 和 dispatch-run 规则，经 daisy MCP "
-                "完成 project=" + claim["project"] + " batch_id=" + claim["batch_id"]
-                + " run_id=" + claim["run_id"] + "，收到服务端回执后结束。")
-    return argv, env, cwd, b""
+        obj = json.loads(data, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return invalid
+    if (type(obj) is not dict or type(obj.get("version")) is not int or obj["version"] != 1
+            or obj.get("status") not in ("ok", "error")):
+        return invalid
+    out = {}
+    if obj.get("stage") in ("configuration", "load_skill", "connect_tools", "model_session"):
+        out["stage"] = obj["stage"]
+    if type(obj.get("session_id")) is str:
+        try:
+            out["session_id"] = str(uuid.UUID(obj["session_id"]))
+        except ValueError:
+            pass
+    for key in ("input_tokens", "output_tokens", "request_retries"):
+        if type(obj.get(key)) is int and 0 <= obj[key] < 2**31:
+            out[key] = obj[key]
+    if obj["status"] == "error":
+        code = obj.get("reason")
+        known = ("invalid_input", "invalid_profile", "unexpected_session_tools", "skill_mismatch", "skill_load", "mcp_request",
+                 "product_start_failed", "product_exit", "invalid_response", "authentication",
+                 "model_error", "model_length", "model_aborted", "model_incomplete")
+        http = isinstance(code, str) and re.fullmatch(r"(model|mcp_http)_[45][0-9]{2}", code)
+        out["cause"] = code if code in known or http else "runtime_failure"
+    return out
 
 
 class Product:
-    def __init__(self, runtime, config, url, claim):
+    def __init__(self, runtime, argv, cfg, claim, skill_hash):
         self.runtime = runtime
-        self.tmp = tempfile.TemporaryDirectory(prefix="daisy-session-", dir=config.temp_root)
-        work = Path(self.tmp.name)
-        self.proc = None
-        self.output = None
+        payload = {key: claim.get(key) for key in ("batch_id", "run_id", "reason", "instruction")}
+        payload.update(instruction=payload["instruction"] or "", version=1, project=cfg.project, session_token=claim["session_token"],
+                       mcp_url=cfg.url, skill_file=str(SKILL), skill_sha256=skill_hash)
+        self.input = memoryview(json.dumps(payload, ensure_ascii=False).encode())
+        self.output = bytearray()
+        self.temp = tempfile.TemporaryDirectory(dir=cfg.temp_root, prefix="dispatch-")
         try:
-            argv, env, cwd, payload = prepare(work, runtime, config, url, claim)
-            self.output = tempfile.TemporaryFile(dir=work)
-            with tempfile.TemporaryFile(dir=work) as input_data:
-                input_data.write(payload)
-                input_data.seek(0)
-                self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=input_data, stdout=self.output,
-                                             stderr=subprocess.STDOUT, start_new_session=True)
+            work = Path(self.temp.name).resolve()
+            home = work / "home"
+            home.mkdir(mode=0o700)
+            workspace = work / "workspace"
+            workspace.mkdir(mode=0o700)
+            env = {"HOME": str(home), "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+            self.proc = subprocess.Popen(argv, cwd=workspace, env=env, start_new_session=True, bufsize=0,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL)
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+            self.poll()
         except BaseException:
             self.close()
             raise
 
     def poll(self):
-        return self.proc.poll()
-
-    def result(self):
-        self.output.seek(0)
-        text = self.output.read(262144).decode(errors="replace")
-        failed = self.proc.returncode != 0
-        status = {"product":self.runtime, "exit_code":self.proc.returncode}
-        if failed:
-            status["cause"] = "product_exit"
-            for marker,cause in (("unauthorized","authentication"),("401","authentication"),
-                                 ("not authenticated","authentication"),("not logged in","authentication"),
-                                 ("connection","connection"),("rate limit","rate_limit")):
-                if marker in text.lower():
-                    status["cause"] = cause
-                    break
-        for line in text.splitlines():
+        # Neither a reader that stalls nor an endless writer may block lease renewal.
+        if not self.proc.stdin.closed:
             try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                sid = obj.get("session_id")
-                if isinstance(sid, str) and len(sid) < 100 and all(c.isalnum() or c in "-_" for c in sid):
-                    status["session_id"] = sid
-                if self.runtime == "pi" and obj.get("stage") in ("configuration","connect_tools","load_skill","model_session"):
-                    status["stage"] = obj["stage"]
-                    cause = obj.get("reason", "")
-                    if len(cause) < 50 and all(c.isalnum() or c in "_ " for c in cause):
-                        status["cause"] = cause
+                n = self.proc.stdin.write(self.input)
+                if n:
+                    self.input = self.input[n:]
+            except BrokenPipeError:
+                self.input = b""
+            if not self.input:
+                self.proc.stdin.close()
+        status = self.proc.poll()
+        for _ in range(16):
+            chunk = self.proc.stdout.read(65536)
+            if not chunk:
+                break
+            if len(self.output) <= MAX_REPORT:
+                self.output.extend(chunk[:MAX_REPORT + 1 - len(self.output)])
         return status
 
+    def result(self):
+        report = parse_report(bytes(self.output))
+        if self.proc.returncode:
+            report.setdefault("cause", "product_exit")
+        return dict(report, product=self.runtime, exit_code=self.proc.returncode)
+
     def close(self):
-        if self.proc and self.proc.poll() is None:
+        if hasattr(self, "proc"):
+            # The entry may already have exited while a child still holds a session token.
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+                time.sleep(0.1)
                 os.killpg(self.proc.pid, signal.SIGKILL)
-                self.proc.wait()
             except ProcessLookupError:
-                self.proc.wait()
-        if self.output:
-            self.output.close()
-        self.tmp.cleanup()
+                pass
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+        self.temp.cleanup()
