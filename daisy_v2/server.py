@@ -15,12 +15,17 @@ from . import developer_protocol as protocol
 from .deliveries import Deliveries, issue
 from .delivery_tools import delivery_tools
 from .sender_names import SenderNames
-from .store import Problem, Store, digest, fail, need, packed
+from .store import ENTRY_PATTERN, MAX_ENTRIES, Problem, Store, digest, fail, need, packed
 
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 BOOLEAN = {"type": "boolean"}
 STRINGS = {"type": "array", "items": STRING}
+ENTRIES = {
+    "type": "array", "items": {**STRING, "pattern": ENTRY_PATTERN},
+    "minItems": 1, "maxItems": MAX_ENTRIES, "uniqueItems": True,
+    "description": "Local entry aliases for this project. When claiming, set product to the default alias.",
+}
 SOURCE_START = {
     **INTEGER, "minimum": 0,
     "description": "Zero-based Unicode code point offset of text (extract) or original (rewrite) if ambiguous.",
@@ -151,6 +156,7 @@ TOOLS = {
         "List eligible candidates in the specified project and queue.",
         "",
         queue=STRING,
+        entries=ENTRIES,
     ),
     "queue_claim": spec(
         "daemon",
@@ -158,6 +164,7 @@ TOOLS = {
         "run_id owner",
         run_id=STRING,
         owner=STRING,
+        entries=ENTRIES,
         product=STRING,
         skill_version=STRING,
     ),
@@ -513,7 +520,12 @@ class Application:
         if method != "GET" or "read" not in permissions:
             fail("forbidden", "read permission required", 403)
         if len(parts) == 3 and resource == "dispatcher":
-            return dict(self.store.dispatcher(project), can_write="dispatcher" in permissions)
+            status = self.store.dispatcher(project)
+            status["can_write"] = "dispatcher" in permissions
+            if not status["can_write"]:
+                status.pop("entries")
+                status.pop("runtime")
+            return status
         if len(parts) == 3 and resource == "display-names":
             with self.store.connection() as db:
                 return {"entries": self.store.display_name_entries(db, project)}

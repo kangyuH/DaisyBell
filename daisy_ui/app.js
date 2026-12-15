@@ -162,15 +162,40 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
   if (!Array.isArray(data.display_names) && loadNames && data.messages?.some(m => m.sender || m.mentions?.length))
     void loadDisplayNames();
 }
+function renderEntries(settings, locked) {
+  const select = $("dispatcher-runtime");
+  const entries = settings?.entries || [];
+  const selected = settings?.runtime || "";
+  const unavailable = selected && !entries.includes(selected);
+  // Avoid disturbing an open menu on each status poll.
+  const key = JSON.stringify([entries, unavailable ? selected : null]);
+  if (select.dataset.options !== key) {
+    const options = [new Option("跟随本机默认", ""), ...entries.map(name => new Option(name, name))];
+    if (unavailable) {
+      const previous = new Option(selected, selected);
+      previous.disabled = true;
+      options.push(previous);
+    }
+    select.replaceChildren(...options);
+    select.dataset.options = key;
+  }
+  if (select.value !== selected) select.value = selected;
+  select.disabled = locked || (!entries.length && !selected);
+  const hint = $("entry-state");
+  const text = unavailable ? "当前入口暂不可选，可切换或恢复本机默认。"
+    : entries.length ? "" : "入口暂不可选，等待调度器上报。";
+  if (hint.textContent !== text) hint.textContent = text;
+  hint.hidden = !text;
+}
+
 function renderDispatcher() {
   const settings = state.dispatcher;
   $("dispatcher-controls").hidden = !settings?.can_write;
   $("debug-toggle").setAttribute("aria-checked", String(!!settings?.debug_enabled));
   $("debug-toggle").disabled = !settings?.can_write || state.dispatcherBusy;
   $("debug-settings").hidden = !settings?.can_write || !settings.debug_enabled;
-  $("dispatcher-runtime").value = settings?.runtime || "";
   const locked = !settings?.debug_enabled || !settings?.can_write || state.dispatcherBusy;
-  $("dispatcher-runtime").disabled = locked;
+  renderEntries(settings, locked);
   $("queue-toggle").disabled = locked;
   $("queue-step").disabled = locked || !settings.paused || settings.busy || !settings.can_step;
   $("queue-icon").textContent = settings?.paused ? "▶" : "Ⅱ";
@@ -209,8 +234,9 @@ async function updateDispatcher(change, showLatest = false) {
       state.awaitingStep = settings.busy;
     }
     const message = { play: "已启用自动领取。", pause: "已停止新的自动领取。", step: "已放行一个批次。" };
-    notice(message[change.action] ||
-      (change.runtime ? "已保存执行器，将从下次领取起使用。" : "已更新项目 Debug 模式。"));
+    if ("runtime" in change) {
+      notice(change.runtime ? "已保存入口，下次领取生效。" : "下次领取将使用本机默认入口。");
+    } else notice(message[change.action] || "已更新项目 Debug 模式。");
   } catch (err) {
     if (epoch !== state.projectEpoch) return;
     notice(err.message, true);
@@ -235,7 +261,7 @@ $("debug-toggle").onclick = () => {
   }
   const projectName = $("project").selectedOptions[0].text;
   $("debug-warning").textContent =
-    "开启后可以为「" + projectName + "」切换执行器、控制实际队列。播放或单步会让 dispatcher 领取工作，可能产生模型用量。";
+    "开启后可以为「" + projectName + "」切换 Agent 入口、控制实际队列。播放或单步会让 dispatcher 领取工作，可能产生模型用量。";
   $("debug-dialog").showModal();
 };
 $("debug-cancel").onclick = () => $("debug-dialog").close();
@@ -244,7 +270,7 @@ $("debug-confirm").onclick = () => {
   updateDispatcher({ debug_enabled: true });
 };
 $("dispatcher-runtime").onchange = (event) => {
-  updateDispatcher({ runtime: event.target.value }, true);
+  updateDispatcher({ runtime: event.target.value || null }, true);
 };
 
 $("queue-toggle").onclick = () => {
@@ -1308,7 +1334,7 @@ function attemptDetails(parent, runId) {
     heading.append(
       el(
         "strong",
-        "尝试 " + (index + 1) + " · " + (item.product || "产品未登记"),
+        "尝试 " + (index + 1) + " · 选定入口 " + (item.product || "未登记"),
       ),
       el(
         "span",
@@ -1331,9 +1357,8 @@ function attemptDetails(parent, runId) {
       ),
       el("p", "Skill 版本　" + (item.skill_version || "未登记"), "meta"),
       el("p", "产品会话　" + (item.session_id || "未提供"), "meta"),
+      el("p", "启动上报　" + (item.session_started ? date(item.session_started) : "未登记"), "meta"),
     );
-    if (item.session_started)
-      card.append(el("p", "会话启动　" + date(item.session_started), "meta"));
     if (item.exit_code != null)
       card.append(el("p", "退出码　" + item.exit_code, "meta"));
     box.append(card);

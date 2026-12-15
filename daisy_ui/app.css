@@ -148,6 +148,7 @@ small,
   background: var(--soft);
 }
 #debug-settings label,
+#entry-state,
 #queue-state {
   font-size: 12px;
   color: var(--muted);
