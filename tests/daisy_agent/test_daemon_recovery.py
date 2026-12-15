@@ -1,5 +1,7 @@
 """Exercise actual daemon takeover against the HTTP service and persisted SQLite ledger."""
 from pathlib import Path
+import json
+import sys
 import secrets
 import tempfile
 import threading
@@ -41,7 +43,10 @@ class LeaseRecoveryTest(unittest.TestCase):
                     now[0]+=31
                     second=Client(url,token)
                     second.connect()
-                    cfg=parser().parse_args(["--url",url,"--owner","second","--project","demo"])
+                    registry=Path(root)/"entries.json"
+                    registry.write_text(json.dumps({"default":"sample","entries":{"sample":[sys.executable]}}))
+                    registry.chmod(0o600)
+                    cfg=parser().parse_args(["--url",url,"--registry",str(registry),"--owner","second","--project","demo"])
                     def unexpected_product(*args):
                         self.fail("takeover attempted to run a second model session")
                     self.assertEqual(Runner(cfg,second,threading.Event(),unexpected_product).once(),"completed")
@@ -49,7 +54,7 @@ class LeaseRecoveryTest(unittest.TestCase):
                                      {"receipt":receipt,"state":"done"})
                     records=http.app.store.snapshot("demo")["attempts"]
                     self.assertEqual([attempt["outcome"] for attempt in records],["lease_expired","recovered"])
-                    self.assertEqual(records[1]["product"],"pi")
+                    self.assertEqual(records[1]["product"],"sample")
                     with http.app.store.connection() as db:
                         self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],1)
                         self.assertEqual(db.execute("SELECT count(*) FROM lease_history").fetchone()[0],2)

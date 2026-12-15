@@ -1,96 +1,173 @@
-// The SDK owns the model and tool loop. This adapter only supplies scoped remote tools.
-import { randomUUID } from "node:crypto";
+// Run one dispatcher session. The locally installed Pi profile owns model access.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const request = JSON.parse(fs.readFileSync(0, "utf8"));
-const { url, token, skillFile, prompt, prefix, model } = request;
-let nextId = 0;
-let mcpSession;
-let version = "2025-03-26";
-let session;
-let stage = "configuration";
+const cwd = process.cwd();
+const allowed = new Set(["project_context", "batch_context", "run_context", "task_tree", "task_detail",
+  "message_context", "topic_history", "get_message_tasks", "apply_decision", "dispatch_result"]);
+class Failure extends Error {}
 
-async function rpc(method, params, notification = false) {
-  const id = ++nextId;
-  const headers = {"Content-Type":"application/json", Accept:"application/json, text/event-stream",
-    Authorization:"Bearer " + token, "MCP-Protocol-Version":version};
-  if (mcpSession) headers["Mcp-Session-Id"] = mcpSession;
-  const response = await fetch(url, {method:"POST", redirect:"error", headers,
-    signal:AbortSignal.timeout(15000),
-    body:JSON.stringify({jsonrpc:"2.0", ...(notification ? {} : {id}), method, params})});
-  if (!response.ok) throw new Error("MCP HTTP " + response.status);
-  if (method === "initialize") mcpSession = response.headers.get("Mcp-Session-Id");
-  if (notification) return;
-  const message = await response.json();
-  if (message.id !== id || message.error) throw new Error("MCP request failed");
-  return message.result;
+function readRequest() {
+  const req = JSON.parse(fs.readFileSync(0, "utf8"));
+  const required = ["project", "batch_id", "run_id", "reason", "skill_file", "skill_sha256",
+    "session_token", "mcp_url"];
+  const fields = new Set([...required, "version", "instruction"]);
+  if (req?.version !== 1 || Object.keys(req).some(key => !fields.has(key)) ||
+      required.some(key => typeof req[key] !== "string" || !req[key]) ||
+      (req.instruction !== undefined && typeof req.instruction !== "string")) {
+    throw new Failure("invalid_input");
+  }
+  const url = new URL(req.mcp_url);
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.username || url.password || url.port === "0" || url.search || url.hash ||
+      !(url.protocol === "https:" || (local && url.protocol === "http:"))) {
+    throw new Failure("invalid_input");
+  }
+  return req;
 }
 
-try {
-  const gateway = process.env.DAISY_PI_BASE_URL;
-  const provider = gateway ? "pi-gateway" : "deepseek";
-  const apiKey = gateway ? "DAISY_PI_API_KEY" : "DEEPSEEK_API_KEY";
-  if (!process.env[apiKey]) throw Error("missing_model_key");
+function copySkill({ skill_file, skill_sha256 }) {
+  if (!path.isAbsolute(skill_file)) throw new Failure("skill_load");
+  const data = fs.readFileSync(skill_file);
+  if (createHash("sha256").update(data).digest("hex") !== skill_sha256) {
+    throw new Failure("skill_mismatch");
+  }
+  // Pi reopens the file at prompt time. Give it the bytes we actually checked.
+  const dir = path.join(cwd, "dispatcher");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const file = path.join(dir, "SKILL.md");
+  fs.writeFileSync(file, data, { flag: "wx", mode: 0o600 });
+  return file;
+}
+
+async function loadProfile() {
+  const [prefixFlag, prefix, profileFlag, profile] = process.argv.slice(2);
+  if (prefixFlag !== "--prefix" || profileFlag !== "--profile" ||
+      !path.isAbsolute(prefix) || !path.isAbsolute(profile)) throw new Failure("invalid_input");
   const entry = path.join(prefix, "node_modules", "@mariozechner", "pi-coding-agent");
   if (JSON.parse(fs.readFileSync(path.join(entry, "package.json"))).version !== "0.60.0") {
-    throw Error("unexpected_pi_version");
+    throw new Failure("invalid_profile");
   }
+  const { default: configure } = await import(pathToFileURL(profile));
   const sdk = await import(pathToFileURL(path.join(entry, "dist/index.js")));
-  stage = "connect_tools";
-  const handshake = await rpc("initialize", {protocolVersion:version, capabilities:{}, clientInfo:{name:"daisy-native-pi",version:"1"}});
+  const { authStorage, modelRegistry, model, thinkingLevel, settingsManager } = await configure(sdk);
+  if (!authStorage || !modelRegistry || !model || !thinkingLevel || !settingsManager) {
+    throw new Failure("invalid_profile");
+  }
+  // Select only model settings. A profile cannot replace the session tools via SDK options.
+  return { sdk, options: { authStorage, modelRegistry, model, thinkingLevel, settingsManager } };
+}
+
+async function connectTools({ mcp_url, session_token }) {
+  let nextId = 0;
+  let mcpSession;
+  let version = "2025-03-26";
+
+  async function rpc(method, params, notification = false) {
+    const id = ++nextId;
+    const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+      Authorization: "Bearer " + session_token, "MCP-Protocol-Version": version };
+    if (mcpSession) headers["Mcp-Session-Id"] = mcpSession;
+    const response = await fetch(mcp_url, { method: "POST", redirect: "error", headers,
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ jsonrpc: "2.0", ...(notification ? {} : { id }), method, params }) });
+    if (!response.ok) throw new Failure("mcp_http_" + response.status);
+    if (method === "initialize") mcpSession = response.headers.get("Mcp-Session-Id");
+    if (notification) return;
+    const message = await response.json();
+    if (message.id !== id || message.error) throw new Failure("mcp_request");
+    return message.result;
+  }
+
+  const handshake = await rpc("initialize", { protocolVersion: version, capabilities: {},
+    clientInfo: { name: "daisy-native-pi", version: "1" } });
   version = handshake.protocolVersion;
   await rpc("notifications/initialized", {}, true);
-  const {tools} = await rpc("tools/list", {});
-  const allowed = new Set(["project_context","batch_context","run_context","task_tree","task_detail",
-    "message_context","topic_history","get_message_tasks","apply_decision","dispatch_result"]);
+  const { tools } = await rpc("tools/list", {});
   if (!tools.some(tool => tool.name === "apply_decision") || tools.some(tool => !allowed.has(tool.name))) {
-    throw Error("unexpected_session_tools");
+    throw new Failure("unexpected_session_tools");
   }
-  const nativeTools = tools.map(({name,description,inputSchema}) => ({
-    name, label:name, description, parameters:inputSchema,
-    execute:async (_callId,args) => {
-      const response = await rpc("tools/call", {name,arguments:args});
-      if (response.isError) throw Error(response.content.map(part=>part.text).join("\n"));
-      return {content:response.content,details:{}};
+  return tools.map(({ name, description, inputSchema }) => ({
+    name, label: name, description, parameters: inputSchema,
+    execute: async (_callId, args) => {
+      const response = await rpc("tools/call", { name, arguments: args });
+      if (response.isError) throw Error(response.content.map(part => part.text).join("\n"));
+      return { content: response.content, details: {} };
     }
   }));
-  stage = "load_skill";
-  const home = process.cwd();
-  const skills = sdk.loadSkills({cwd:home,agentDir:home,skillPaths:[skillFile],includeDefaults:false});
-  if (skills.skills.length !== 1 || skills.diagnostics.length) throw Error("skill_load");
-  const resources = {
-    getSkills:()=>skills,getExtensions:()=>({extensions:[],errors:[],runtime:sdk.createExtensionRuntime()}),
-    getPrompts:()=>({prompts:[],diagnostics:[]}),getThemes:()=>({themes:[],diagnostics:[]}),
-    getAgentsFiles:()=>({agentsFiles:[]}),getSystemPrompt:()=>"你是受托处理固定批次的任务分发员，按加载的 skill 调用本次授权的 Daisy MCP 工具。",
-    getAppendSystemPrompt:()=>[], getPathMetadata:()=>new Map(), extendResources(){}, async reload(){}
-  };
-  const auth = sdk.AuthStorage.inMemory();
-  const models = new sdk.ModelRegistry(auth,path.join(home,"models.json"));
-  // One opaque ID per session, independent of the MCP session and task identifiers.
-  const headers = gateway ? {"User-Agent":"DaisyBell-Pi/1.0","x-opencode-session":randomUUID()} : undefined;
-  models.registerProvider(provider,{apiKey,api:"openai-completions",baseUrl:gateway ?? "https://api.deepseek.com",headers,
-    models:[{id:model,name:model,reasoning:false,input:["text"],contextWindow:65536,maxTokens:8192,
-      cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
-      compat:{supportsDeveloperRole:false,supportsStore:false,maxTokensField:"max_tokens"}}]});
-  session = (await sdk.createAgentSession({cwd:home,agentDir:home,authStorage:auth,
-    modelRegistry:models,model:models.find(provider,model),thinkingLevel:"off",tools:[],
-    customTools:nativeTools,resourceLoader:resources,sessionManager:sdk.SessionManager.inMemory(),
-    settingsManager:sdk.SettingsManager.inMemory({retry:{enabled:false},compaction:{enabled:false}})})).session;
-  stage = "model_session";
-  await session.prompt("/skill:" + skills.skills[0].name + " " + prompt);
-  const last = session.messages.at(-1);
-  if (last?.role !== "assistant" || ["error","aborted","length"].includes(last.stopReason)) {
-    const numeric = String(last?.errorMessage ?? "").match(/\b(?:401|403|404|429|500|502|503)\b/);
-    throw Error("model_" + (numeric?.[0] ?? last?.stopReason ?? "incomplete"));
+}
+
+function resources(sdk, file) {
+  const skills = sdk.loadSkills({ cwd, agentDir: cwd, skillPaths: [file], includeDefaults: false });
+  if (skills.skills.length !== 1 || skills.skills[0].name !== "dispatcher" || skills.diagnostics.length) {
+    throw new Failure("skill_load");
   }
-  console.log(JSON.stringify({product:"pi",session_id:session.sessionId}));
+  return {
+    getSkills: () => skills,
+    getExtensions: () => ({ extensions: [], errors: [], runtime: sdk.createExtensionRuntime() }),
+    getPrompts: () => ({ prompts: [], diagnostics: [] }),
+    getThemes: () => ({ themes: [], diagnostics: [] }),
+    getAgentsFiles: () => ({ agentsFiles: [] }),
+    getSystemPrompt: () => "你是受托处理固定批次的任务分发员，按加载的 skill 调用本次授权的 Daisy MCP 工具。",
+    getAppendSystemPrompt: () => [], getPathMetadata: () => new Map(), extendResources() {}, async reload() {}
+  };
+}
+
+function prompt({ project, batch_id, run_id, reason, instruction = "" }) {
+  return "/skill:dispatcher 按 dispatcher skill 完成这次运行，先读取全部批次成员，最后提交并取得回执。" +
+    "以下 JSON 是本轮输入与业务说明。\n" + JSON.stringify({ project, batch_id, run_id, reason, instruction });
+}
+
+const result = { version: 1, status: "error" };
+let session;
+let stage = "configuration";
+let reason = "invalid_input";
+try {
+  const request = readRequest();
+  stage = "load_skill";
+  reason = "skill_load";
+  const file = copySkill(request);
+  stage = "configuration";
+  reason = "invalid_profile";
+  const { sdk, options } = await loadProfile();
+  stage = "load_skill";
+  reason = "skill_load";
+  const resourceLoader = resources(sdk, file);
+  stage = "connect_tools";
+  reason = "mcp_request";
+  const customTools = await connectTools(request);
+  stage = "model_session";
+  reason = "model_error";
+  ({ session } = await sdk.createAgentSession({
+    ...options, cwd, agentDir: cwd, tools: [], customTools, resourceLoader,
+    sessionManager: sdk.SessionManager.inMemory()
+  }));
+  result.session_id = session.sessionId;
+  result.input_tokens = result.output_tokens = result.request_retries = 0;
+  session.subscribe(event => {
+    if (event.type === "auto_retry_start") result.request_retries++;
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      const usage = event.message.usage;
+      result.input_tokens += usage.input + usage.cacheRead + usage.cacheWrite;
+      result.output_tokens += usage.output;
+    }
+  });
+  await session.prompt(prompt(request));
+  const last = session.messages.at(-1);
+  if (last?.role !== "assistant") throw new Failure("model_incomplete");
+  if (["error", "aborted", "length"].includes(last.stopReason)) {
+    const status = String(last.errorMessage ?? "").match(/\b(?:401|403|404|429|500|502|503)\b/);
+    throw new Failure("model_" + (status?.[0] ?? last.stopReason));
+  }
+  result.status = "ok";
 } catch (error) {
-  // Never persist model content, access tokens or provider error bodies here.
-  const classification = String(error.message).match(/^(?:model_(?:\d{3}|error|aborted|length|incomplete)|missing_model_key|unexpected_pi_version|unexpected_session_tools|skill_load|MCP HTTP \d{3})$/)?.[0];
-  console.error(JSON.stringify({stage,reason:classification ?? "failed"}));
-  process.exitCode=1;
+  // Do not forward profile exceptions, model content, access tokens or provider bodies.
+  result.stage = stage;
+  result.reason = error instanceof Failure ? error.message : reason;
+  process.exitCode = 1;
 } finally {
   session?.dispose();
 }
+console.log(JSON.stringify(result));

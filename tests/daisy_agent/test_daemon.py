@@ -1,4 +1,9 @@
+import io
 import json
+import sys
+import subprocess
+import time
+from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import tempfile
@@ -9,7 +14,7 @@ from unittest.mock import patch
 from daisy_agent.cursor_hook import decision
 from daisy_agent.daemon import parser, Runner
 from daisy_agent.mcp import Client, MCPError
-from daisy_agent.products import prepare
+from daisy_agent.products import registry, parse_report
 
 
 class Queue:
@@ -46,8 +51,17 @@ class ProductExit:
 
 class DispatcherTest(unittest.TestCase):
     def setUp(self):
-        self.cfg=parser().parse_args(["--project","demo","--once"])
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "entries.json"
+        self.configure({"sample":[sys.executable], "other":[sys.executable]})
+        self.cfg = parser().parse_args(["--project","demo","--once","--registry",str(self.path)])
         self.stop=threading.Event()
+
+    def configure(self, commands):
+        self.path.write_text(json.dumps({"default":"sample", "entries":commands}))
+        self.path.chmod(0o600)
 
     def test_empty_skips_product(self):
         q=Queue(); q.items=[]
@@ -67,19 +81,20 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(Runner(self.cfg,q,self.stop,ProductExit).once(),"completed")
 
     def test_claim_selects_native_runtime_without_changing_daemon_default(self):
-        self.cfg.runtime = "pi"
         choices = []
         def capture(runtime, *args):
             choices.append(runtime)
             return ProductExit()
-        for override in ("cursor-cli", None):
+        for override in ("other", None):
             q = Queue([None, {"run": "r"}])
             if override:
                 q.claim["runtime"] = override
             self.assertEqual(Runner(self.cfg, q, self.stop, capture).once(), "completed")
             claim_args = next(args for name, args in q.calls if name == "queue_claim")
-            self.assertEqual(claim_args["product"], "pi")
-        self.assertEqual(choices, ["cursor-cli", "pi"])
+            self.assertEqual(claim_args["product"], "sample")
+            self.assertEqual(claim_args["entries"], ["sample","other"])
+            self.assertEqual(q.calls[0][1]["entries"], claim_args["entries"])
+        self.assertEqual(choices, ["other", "sample"])
 
     def test_no_receipt_releases_the_same_run(self):
         q=Queue([None,None])
@@ -93,59 +108,143 @@ class DispatcherTest(unittest.TestCase):
             Runner(self.cfg,q,self.stop,ProductExit).once()
         self.assertEqual(q.calls[-1][0],"dispatch_result")
 
-    def test_per_product_credentials_and_skill(self):
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
-                "DAISY_DAEMON_TOKEN":"secret-daemon","DEEPSEEK_API_KEY":"secret-model"}):
-            for runtime in ("pi","cursor-cli"):
-                work=Path(d)/runtime
-                work.mkdir()
-                argv,env,cwd,data=prepare(work,runtime,self.cfg,"http://127.0.0.1/mcp",Queue().claim)
-                self.assertNotIn("DAISY_DAEMON_TOKEN",env)
-                self.assertNotIn("lease",data.decode())
-                if runtime=="pi":
-                    self.assertEqual(json.loads(data)["token"],"scoped")
-                else:
-                    self.assertNotIn("DEEPSEEK_API_KEY",env)
-                    self.assertTrue((cwd/".cursor/skills/dispatcher/SKILL.md").exists())
-                    self.assertNotIn("scoped",(cwd/".cursor/mcp.json").read_text())
-                    self.assertNotIn("secret-daemon"," ".join(argv))
+    def test_unknown_selection_never_becomes_a_command(self):
+        for invalid in ("sample --evil", "/bin/sh", "custom", "", None, [], "sample\n"):
+            q = Queue([None, None])
+            q.claim["runtime"] = invalid
+            with self.subTest(invalid=invalid):
+                result = Runner(self.cfg, q, self.stop, lambda *args: self.fail("launched")).once()
+                self.assertEqual(result, "released")
+                self.assertEqual(q.calls[-2][1]["outcome"], "startup_failed")
 
-    def test_gateway_key_is_scoped_to_pi(self):
-        settings = {"DAISY_PI_BASE_URL": "https://models.example.org/v1/",
-                    "DAISY_PI_API_KEY": "test-gateway", "DEEPSEEK_API_KEY": "test-direct"}
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, settings, clear=True):
-            os.environ["HOME"] = d
-            for runtime in ("pi", "cursor-cli"):
-                work = Path(d) / runtime
-                work.mkdir()
-                argv, env, _, payload = prepare(work, runtime, self.cfg, "http://localhost/mcp", Queue().claim)
-                self.assertNotIn("DEEPSEEK_API_KEY", env)
-                self.assertNotIn("test-gateway", " ".join(argv) + payload.decode())
-                if runtime == "pi":
-                    self.assertEqual(env["DAISY_PI_API_KEY"], "test-gateway")
-                    self.assertEqual(env["DAISY_PI_BASE_URL"], "https://models.example.org/v1")
-                else:
-                    self.assertNotIn("DAISY_PI_API_KEY", env)
-                    self.assertNotIn("DAISY_PI_BASE_URL", env)
+    def test_snapshot_survives_registry_replacement_while_claiming(self):
+        class QueueWithReload(Queue):
+            def call(inner, name, **kw):
+                if name == "queue_claim":
+                    self.configure({"sample":[sys.executable, "new"]})
+                return super().call(name, **kw)
+        commands = []
+        def capture(runtime, argv, *args):
+            commands.append(argv)
+            return ProductExit()
+        for _ in range(2):
+            Runner(self.cfg, QueueWithReload([None, None]), self.stop, capture).once()
+        self.assertEqual(commands, [[sys.executable],[sys.executable, "new"]])
 
-    def test_direct_key_and_gateway_config_are_not_interchangeable(self):
-        from daisy_agent.products import pi_environment
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY":"test-direct"}, clear=True):
-            self.assertEqual(pi_environment(), {"DEEPSEEK_API_KEY":"test-direct"})
-            os.environ["DAISY_PI_BASE_URL"] = "http://127.0.0.1:8000/v1"
-            with self.assertRaisesRegex(ValueError, "missing_model_key"):
-                pi_environment()
-            os.environ["DAISY_PI_API_KEY"] = "test-gateway"
-            self.assertEqual(pi_environment()["DAISY_PI_API_KEY"], "test-gateway")
-            for invalid in ("", "http://models.example.org", "https://user@models.example.org",
-                            "https://models.example.org/v1?key=demo", "https://models.example.org:bad",
-                            "http://[::1", "https://example.org/#abc"):
-                os.environ["DAISY_PI_BASE_URL"] = invalid
-                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid_model_endpoint"):
-                    pi_environment()
-            del os.environ["DAISY_PI_BASE_URL"]
-            with self.assertRaisesRegex(ValueError, "invalid_model_endpoint"):
-                pi_environment()
+    def test_check_never_installs_polls_or_launches(self):
+        marker = self.root / "marker"
+        self.configure({"sample":[sys.executable,"-c",f"open({str(marker)!r},'w').close()"]})
+        env_file = self.root / "empty.env"
+        env_file.touch()
+        install = Path(__file__).resolve().parents[2] / "deployment" / "install_unit.py"
+        command = [sys.executable, "-B", str(install), "dispatcher", "--project", "demo", "--check",
+                   "--registry", str(self.path), "--env-file", str(env_file)]
+        proc = subprocess.run(command, env={"XDG_CONFIG_HOME":str(self.root)}, capture_output=True,
+                              text=True, timeout=10, check=True)
+        self.assertEqual(json.loads(proc.stdout)["entries"], ["sample"])
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.root / "systemd").exists())
+        self.configure({"sample":[str(self.root / "missing")]})
+        self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=10).returncode, 0)
+
+    def test_oversized_output_cannot_forge_a_receipt(self):
+        self.configure({"sample":[sys.executable, "-c", "print('x'*9000)"]})
+        q = Queue([None, None])
+        self.assertEqual(Runner(self.cfg, q, self.stop).once(), "released")
+        self.assertEqual(q.calls[-1][1]["error"], "invalid_response")
+
+    def test_invalid_registry_does_not_claim(self):
+        for bad in ([], ["relative"], ["/bin/echo", "x\n"], ["/bin/echo", None], "a string"):
+            self.configure({"sample":bad})
+            with self.assertRaises(ValueError):
+                registry(self.path)
+        for name in ("a"*33, "Sample", "../a", "$(whoami)", "app ", "a\n"):
+            self.configure({"sample":[sys.executable],name:[sys.executable]})
+            with self.assertRaises(ValueError):
+                registry(self.path)
+        self.configure({"sample":[sys.executable]})
+        self.path.chmod(0o666)
+        q = Queue()
+        with self.assertRaises(ValueError):
+            Runner(self.cfg, q, self.stop).once()
+        self.assertFalse(q.calls)
+        self.path.chmod(0o600)
+        self.path.write_text('{"default":"sample","entries":{"sample":["/a"],"sample":["/b"]}}')
+        with self.assertRaises(ValueError):
+            registry(self.path)
+
+    def test_scoped_stdin_no_shell_no_credential_inheritance_or_raw_diagnostics(self):
+        q = Queue([None, None])
+        q.claim.update(reason="rerun", instruction="Line\n$(touch should-not-run)", messages=["private"])
+        dump = self.root / "dump"
+        code = ("import json,sys,os; req=json.load(sys.stdin); "
+                "json.dump([req,dict(os.environ),sys.argv,os.getcwd()],open(sys.argv[1],'w')); "
+                "print('secret',file=sys.stderr); "
+                "print(json.dumps(dict(version=1,status='ok',receipt='secret',session_id='secret')))")
+        self.configure({"sample":[sys.executable,"-c",code,str(dump)]})
+        output = io.StringIO()
+        with patch.dict(os.environ, {"DAISY_DAEMON_TOKEN":"secret", "PROVIDER_KEY":"secret",
+                                     "DAISY_DAEMON_TOKEN_FILE":"secret"}), redirect_stdout(output):
+            self.assertEqual(Runner(self.cfg, q, self.stop).once(), "released")
+        req, env, argv, cwd = json.loads(dump.read_text())
+        self.assertEqual(set(req), {"version","run_id","batch_id","project","reason","instruction",
+                                    "skill_file","skill_sha256","session_token","mcp_url"})
+        self.assertEqual(req["session_token"], "scoped")
+        self.assertEqual(req["instruction"], q.claim["instruction"])
+        self.assertFalse(Path(cwd).exists())
+        self.assertNotIn("secret", json.dumps(env) + output.getvalue())
+        self.assertNotIn("scoped", json.dumps([env,argv]) + output.getvalue())
+        self.assertEqual(q.calls[-1][1]["error"], "session_ended_without_receipt")
+
+    def test_report_is_bounded_and_redacted(self):
+        for raw in (b"x"*100000, b"[]", b"{}{}", b'{"version":1,"status":"ok","status":"error"}'):
+            self.assertEqual(parse_report(raw), {"cause":"invalid_response"})
+        data = dict(version=1,status="error",stage="model_session",reason="model_length",
+                    session_id="secret",details="secret",input_tokens=-1,request_retries=0)
+        self.assertEqual(parse_report(json.dumps(data).encode()),
+                         {"cause":"model_length","stage":"model_session","request_retries":0})
+        data.update(stage="secret",reason="secret",output_tokens=True)
+        self.assertEqual(parse_report(json.dumps(data).encode()), {"cause":"runtime_failure","request_retries":0})
+
+    def test_renew_failure_closes_product_without_releasing(self):
+        class LostQueue(Queue):
+            def call(inner, name, **kw):
+                if name == "queue_renew":
+                    raise MCPError("lease_conflict")
+                return super().call(name, **kw)
+        class Hanging(ProductExit):
+            def poll(self):
+                return None
+        q = LostQueue([None])
+        self.cfg.renew_interval = 0.01
+        proc = Hanging()
+        with self.assertRaises(MCPError):
+            Runner(self.cfg, q, self.stop, lambda *args: proc).once()
+        self.assertTrue(proc.closed)
+        self.assertFalse(any(n in ("queue_finish","queue_release") for n,_ in q.calls))
+
+    def test_timeout_kills_process_group_and_removes_workspace(self):
+        q = Queue([None, None])
+        marker = self.root / "child"
+        code = ("import os,sys,time,signal; "
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                "pid=os.fork(); pid and open(sys.argv[1],'w').write(str(pid)); time.sleep(30)")
+        self.configure({"sample":[sys.executable,"-c",code,str(marker)]})
+        self.cfg.temp_root = str(self.root)
+        self.cfg.session_timeout = 0.8
+        self.assertEqual(Runner(self.cfg, q, self.stop).once(), "released")
+        self.assertEqual(q.calls[-1][1]["error"],"session_timeout")
+        self.assertFalse(list(self.root.glob("dispatch-*")))
+        proc = Path("/proc") / marker.read_text() / "stat"
+        for _ in range(50):
+            try:
+                if proc.read_text().split()[2] == "Z":
+                    break
+            except FileNotFoundError:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("child still running")
 
     def test_hook_accepts_only_dispatcher_inputs(self):
         w=Path("/tmp/example")
