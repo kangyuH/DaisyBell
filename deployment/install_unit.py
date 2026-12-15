@@ -40,9 +40,10 @@ def install(args):
         lines.append("EnvironmentFile="+str(args.env_file.resolve()).replace("%","%%"))
     lines+=["ExecStart="+" ".join(quote(x) for x in cmd),"Restart=on-failure","RestartSec=5",
             "TimeoutStopSec=20","","[Install]","WantedBy=default.target",""]
-    units=Path(os.environ.get("XDG_CONFIG_HOME",Path.home()/".config"))/"systemd"/"user"
     if args.check:
         return
+    config_home=os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config"
+    units=Path(config_home)/"systemd"/"user"
     units.mkdir(parents=True,exist_ok=True)
     name=f"daisy-v2-{args.component}.service"
     unit=units/name
