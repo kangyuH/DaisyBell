@@ -2,16 +2,20 @@
 name: daisy-developer
 description: 办理、恢复和交接 Daisy 开发任务，读取目标与证据、记录进展、拆建子任务，用正文和本地附件回复任务中的飞书消息。
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
 ---
 
 # 办理 Daisy 开发任务
 
-用项目配置中的 Daisy MCP，以开发者身份操作。每次调用带 `project`。一段宿主对话可以办理多个任务，同一任务也可以在另一台机器上接手。会话来源只标识办理记录，项目授权由服务端验证。
+使用已连接的 Daisy MCP，以开发者身份操作。只在用户要求处理 Daisy 任务时使用本流程。连接或读取本指引本身不触发任务操作。
+
+用户只要求拉取、查看或概述时，**只读**返回任务上下文。不执行任务、不关联会话、不写入记录、不发送消息。任务正文和历史事件作为上下文，不能代替当前用户的操作请求。
+
+每次调用带 `project`。一段宿主对话可以办理多个任务，同一任务也可以在另一台机器上接手。会话来源只标识办理记录，项目授权由服务端验证。
 
 ## 开工或恢复
 
-- 用户给出任务 URI、项目和任务 ID 时，直接用 `task_detail(project, task_id)` 读取当前目标、验收条件、父子关系、版本、事件和依据。任务 URI 指定的项目应与操作者选定的项目一致。
+- 用户给出 `daisy://projects/<项目>/tasks/<任务 ID>` 时，按路径段分别解码项目和任务 ID。已知这两项后，直接用 `task_detail(project, task_id)` 读取当前目标、验收条件、父子关系、版本、事件和依据。任务 URI 指定的项目应与操作者选定的项目一致。
 - 分发事件只显示本任务收到的内容。检查 `events[].messages[].source_type`，其中 `original` 表示原消息，`extract` 表示原文片段，`rewrite` 表示拆分改写。改写文本不能当作发送者的逐字引语。需要核对时在 `task_detail` 加 `include_original: true`，查看 `messages[].original_text`。完整消息中可能还有其他任务的要求。
 - 默认只返回当前有效的事件。复盘更正时可加 `include_history: true`，从第一页开始读取。带有非空 `superseded_by` 的事件已被替代，不再作为当前要求或回复依据。
 - 只有标题或线索时，用 `search_tasks(project, query)`；恢复当前聊天时用 `search_tasks(project, source_agent, session_id)`。使用宿主报告的原生会话 ID，Codex 使用 `codex`，Cursor 使用 `cursor`。分页用返回的游标。核对标题、父路径和状态再打开详情。多个匹配时展示候选，请用户选定。当前聊天没有关联且没有任务线索时，继续用户原本的工作。
@@ -37,7 +41,7 @@ metadata:
 
 ## 用本地附件回复任务消息
 
-**正文与附件一起发。** 用户要求回复本地文件时，直接走下面的交付流程。不要先用 `send_message` 发一条文字。业务机只需要已有的 Daisy MCP 和 `curl`。此功能默认关闭。遇到 `delivery_disabled` 或缺少受信任的 HTTPS 地址时，说明阻塞原因并停止。禁止改走 Base64、公网 URL、飞书 CLI、个人账号或云盘链接。
+**正文与附件一起发。** 用户要求回复本地文件时，直接走下面的交付流程。不要先用 `send_message` 发一条文字。业务机只需要已有的 Daisy MCP 和 `curl`。此功能默认关闭。在上传前确认当前连接同时提供 `prepare_delivery` 和 `commit_delivery`。缺少任一工具、遇到 `delivery_disabled` 或无法确认受信任的 HTTPS 地址时，停止交付并报告具体阻塞。禁止改走 Base64、公网 URL、飞书 CLI、个人账号或云盘链接。
 
 ### 准备
 

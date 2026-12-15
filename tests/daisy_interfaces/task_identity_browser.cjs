@@ -7,19 +7,22 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 const taskId = "task_0123456789abcdef0123456789abcdef";
-const command = "daisy拉取任务 Task " + taskId;
+const skill = "skill://daisy-developer/SKILL.md";
+const specialProject = "demo /#%";
+const specialTask = "T?1! 例";
 const assets = path.resolve(__dirname, "../../daisy_ui");
 const doc = { "/": ["index.html", "text/html"], "/ui/app.css": ["app.css", "text/css"], "/ui/app.js": ["app.js", "text/javascript"] };
 
 function snapshot(project) {
-  const task = { id: taskId, project, title: "验收任务", version: 1, status: "open" };
+  const id = project === specialProject ? specialTask : taskId;
+  const task = { id, project, title: "验收任务", version: 1, status: "open" };
   const senders = [["app-a", "room-1", "ou_test"], ["app-a", "room-1", "cli_test"],
     ["app-a", "room-1", "unknown"], ["app-a", "room-2", "ou_test"], ["app-b", "room-1", "ou_test"]];
   const messages = senders.map(([identity, chat_id, sender], i) => ({
     id: "m" + i, identity, chat_id, sender, text: "消息 " + i, topic_id: "thread", seq: i + 1,
     received: i + 2, platform_ts: i + 2, mentions: i === 0 ? ["cli_test", "unmapped"] : [],
   }));
-  return { permissions: ["read"], messages, tasks: [task], task_history: [{ ...task, task_id: taskId, created: 1, event_id: "seed" }] };
+  return { permissions: ["read"], messages, tasks: [task], task_history: [{ ...task, task_id: id, created: 1, event_id: "seed" }] };
 }
 
 async function main() {
@@ -47,12 +50,12 @@ async function main() {
         return route.fulfill({ contentType, body: await fs.readFile(path.join(assets, asset)) });
       }
       assert.equal(request.headers().authorization, "Bearer fixture");
-      if (pathname === "/api/projects") return route.fulfill({ json: { projects: [{ id: "one" }, { id: "two" }] } });
+      if (pathname === "/api/projects") return route.fulfill({ json: { projects: [{ id: "one" }, { id: "two" }, { id: specialProject }] } });
       const [, , , project, resource] = pathname.split("/");
-      if (resource === "snapshot") return route.fulfill({ json: snapshot(project) });
+      if (resource === "snapshot") return route.fulfill({ json: snapshot(decodeURIComponent(project)) });
       if (resource === "dispatcher") return route.fulfill({ json: { revision: 1, can_write: false } });
       assert.equal(resource, "display-names");
-      if (project === "two") return route.fulfill({ status: 403, json: {} });
+      if (project !== "one") return route.fulfill({ status: 403, json: {} });
       if (++namesRequests === 2) {
         signalOldRequest();
         await new Promise(resolve => { releaseOldRequest = resolve; });
@@ -106,7 +109,12 @@ async function main() {
     assert.ok(await sessions.isVisible());
     assert.match(await sessions.innerText(), /暂无关联会话/);
     await task.locator("#copy-task").click();
-    assert.equal(await page.evaluate(() => window.copiedCommand), command);
+    const command = await page.evaluate(() => window.copiedCommand);
+    assert.match(command, /已连接的 Daisy MCP/);
+    assert.ok(command.includes(skill));
+    assert.ok(command.includes("只读"));
+    assert.ok(command.endsWith("daisy://projects/one/tasks/" + taskId));
+    assert.ok(!command.includes("验收任务") && !command.includes("fixture"));
     await page.evaluate(() => { window.denyClipboard = true; });
     await task.locator("#copy-task").click();
     const manual = task.getByRole("textbox");
@@ -132,6 +140,15 @@ async function main() {
     await (await oldResponse).finished();
     assert.equal(await bubble("m0").textContent(), "ou_test");
     assert.equal(await page.locator("#manual-task-command").count(), 0);
+    // A different project and reserved characters must round-trip through the task URI.
+    await page.locator("#project").selectOption(specialProject);
+    await title.getByText(specialTask, { exact: true }).waitFor();
+    await title.click();
+    await page.evaluate(() => { window.denyClipboard = false; });
+    await task.locator("#copy-task").click();
+    const encoded = "daisy://projects/demo%20%2F%23%25/tasks/T%3F1%21%20%E4%BE%8B";
+    assert.ok((await page.evaluate(() => window.copiedCommand)).endsWith(encoded));
+    await page.keyboard.press("Escape");
     await page.locator("#exit").click();
     assert.equal(await page.locator("[data-person]").count(), 0);
     assert.deepEqual(errors, []);

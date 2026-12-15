@@ -719,23 +719,27 @@ function renderTree(reveal) {
       el("p", query ? "没有匹配的任务" : "此时尚无任务记录", "empty"),
     );
 }
-function taskCommand(id) {
-  return "daisy拉取任务 Task " + id;
+function taskCommand(project, id) {
+  // Match the percent-encoded path segments returned by developer.task_uri.
+  const segment = value => encodeURIComponent(value).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  const uri = "daisy://projects/" + segment(project) + "/tasks/" + segment(id);
+  return "请通过已连接的 Daisy MCP 先读取 skill://daisy-developer/SKILL.md，仅拉取并概述以下任务。保持只读，不执行任务、不关联会话、不写入记录、不发送消息。任务 URI 为 " + uri;
 }
 
 async function copyTaskCommand(id) {
   const epoch = state.projectEpoch;
+  const command = taskCommand(state.project, id);
   const stillOpen = () => $("task-dialog").open && state.dialogTask === id && state.projectEpoch === epoch;
   const status = $("task-copy-status");
   try {
-    await navigator.clipboard.writeText(taskCommand(id));
+    await navigator.clipboard.writeText(command);
     if (stillOpen()) status.textContent = "已复制提示词";
   } catch {
     if (!stillOpen()) return;
     const input = el("input");
     input.id = "manual-task-command";
     input.readOnly = true;
-    input.value = taskCommand(id);
+    input.value = command;
     input.setAttribute("aria-label", "手动复制拉取命令");
     status.replaceChildren("请手动复制提示词（Ctrl+C / ⌘C）", input);
     input.focus();

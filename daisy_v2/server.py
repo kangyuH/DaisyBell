@@ -324,6 +324,7 @@ DEVELOPER_TOOLS = {
         "developer",
         "Reply to a task source with its numeric reply_to and text. Do not supply routing or open IDs. "
         "Only add notify for explicitly requested extra people. Use dry_run to preview. "
+        "For local files use prepare_delivery and commit_delivery together. If unavailable, stop before sending. "
         "New messages and legacy sends require key.",
         "task_id",
     ),
@@ -664,6 +665,8 @@ class Handler(BaseHTTPRequestHandler):
             }
         else:
             return self.rpc_error(req, -32601, "method not found", 404 if modern else 200)
+        if method in ("initialize", "server/discover") and auth["role"] in protocol.INSTRUCTIONS:
+            result["instructions"] = protocol.INSTRUCTIONS[auth["role"]]
         if modern:
             result = protocol.modern_result(method, result)
         return self.reply(200, {"jsonrpc": "2.0", "id": req["id"], "result": result})

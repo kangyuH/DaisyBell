@@ -69,20 +69,22 @@ Decision text belongs to `dispatch_actions` and remains private to the dispatche
 
 A developer credential identifies one operator and its allowed projects. To create a new instance with two operators, add `--developer workstation-a --developer workstation-b` to the instance builder command above. It writes separate private `developer-workstation-a.token` and `developer-workstation-b.token` files. For an existing instance, provision a new random bearer per operator in its private `tokens` map with `role: developer`, a stable `actor` and the intended `projects`. Activate configuration changes during the service rollout. Existing daemon, dispatcher, human and ingress credentials keep their original scopes.
 
-From the Daisy checkout on each client machine, install into the **agent's working project** using Python 3.11+. Use an HTTPS service address or forward a local loopback port over SSH. Load the private bearer into the environment of the actual agent process.
+Register the HTTPS MCP endpoint and a developer credential in the host. The host needs no checkout, local Daisy skill, directory mapping or startup hook. For example, in Codex configuration:
 
-```bash
-export DAISY_DEVELOPER_TOKEN="$(cat /private/developer-workstation-a.token)"
-python3 -m deployment.install_developer_client --client codex \
-  --workspace /path/to/working-project --url http://127.0.0.1:8090/mcp --project sample
+```toml
+[mcp_servers.daisy]
+url = "https://example.invalid/mcp"
+bearer_token_env_var = "DAISY_DEVELOPER_TOKEN"
 ```
 
-For Cursor, use `--client cursor` and that operator's own bearer. On Windows, set `$env:DAISY_DEVELOPER_TOKEN = (Get-Content -Raw 'C:\private\developer-workstation-a.token').Trim()` before launching the host. Trust the project and approve its Daisy server and startup hook in the native client. Codex exposes hook review under `/hooks`. A headless Codex run must also have permission to call the intended Daisy tools. For isolated unattended acceptance, approval can be scoped to this server with `-c 'mcp_servers.daisy_developer.default_tools_approval_mode="approve"'`. The installer keeps authorization decisions with the operator.
+Use the operator's existing authentication method and retain host approval policies. To discover all tools assigned to the role, omit a fixed `enabled_tools` list. An empty list blocks every tool. Review the actual tool list after reconnecting. The service checks the current role and project on each call.
 
-- **Starting or resuming.** Set `DAISY_TASK_ID` for a specific launch, or identify the task in the first message. The startup hook uses an explicit task ID or searches by the current native session. One match loads the task. Multiple matches require selection. A disconnected start keeps the read pending until the first task action. For a different task, change or clear the launch variable.
+- **Starting on demand.** Paste the workbench's copy prompt into the agent. It asks the host to read `skill://daisy-developer/SKILL.md` from Daisy and open a project-qualified task URI read-only. A resource read provides guidance even when the host lacks native skill activation. No task is attached or updated just by reading it. If an old prompt supplies only an ID and the project is unknown, ask for the project. Searches use the selected project. Keep unrelated conversations independent.
+- **Optional installer.** Where the setup package is available, use `python3 -m deployment.install_developer_client --client codex --workspace /path/to/project --url https://example.invalid/mcp` or choose `cursor`. It configures the connection. Adding `--project sample` explicitly selects the legacy local skill and session hook. Review those hooks before enabling them. For migration, first verify the remote prompt in an isolated profile, then retire only the redundant Daisy instructions, local skill and hook. Preserve other integrations and credentials.
+- **Upgrading.** Reconnect or start a fresh session to refresh the tool catalog. Read the current workflow on demand. If the host cannot read the resource or lacks a required delivery tool, stop and report the missing prerequisite. Never replace a local-file reply with a partial text reply or an independent platform send.
 - **Working on a task.** `search_tasks` and `task_detail` read the authorized project. `attach_task_source` records the current host session on the chosen task. `append_task_event` records progress and evidence. `create_subtask` saves a child, its goal and acceptance criteria, creation event and source together. Reuse the same `request_key` and arguments after a transport failure. Include `expected_version` for a status change. A version conflict includes the current task version for a new decision.
 - **Handing off.** Pass the returned `daisy://projects/{project}/tasks/{task_id}` to the next operator. The resource and tool expose the same task with its parent, children, recent events, evidence and registered sources. A native conversation ID is stored with its agent name as a task attribute. In the workbench, select a task in the tree to see its full timeline. The sessions tab lists its registered conversations, and the copy button copies the task prompt. Earlier tasks without recorded goals or acceptance criteria return null for those fields.
-- **Skill distribution.** Clients implementing the 2026-07-28 MCP protocol can discover `io.modelcontextprotocol/skills` with `server/discover`, fetch the manifest with `skills/list` and `skills/get`, and fetch its listed file using `resources/read`. Check `frontmatter.metadata.version`, size and SHA-256 against the returned bytes before loading. The installer supplies the same skill and a host startup hook for Codex and Cursor. A tools-only client can call `task_detail` directly.
+- **Skill distribution.** Clients implementing the 2026-07-28 MCP protocol can discover `io.modelcontextprotocol/skills` with `server/discover`, fetch the manifest with `skills/list` and `skills/get`, and fetch its listed file using `resources/read`. Check `frontmatter.metadata.version`, size and SHA-256 against the returned bytes before loading. A tools-only client can call `task_detail` directly with the project and task ID. It cannot load the workflow without resource support.
 
 ## Run a dispatcher on an agent machine
 
@@ -101,7 +103,7 @@ A registry is a private JSON file owned by the daemon user or root. Protect its 
 ```
 
 - Follow the [Pi installation and profile guide](daisy_agent/pi/README.md). The pinned SDK runs outside Core.
-- Install `cursor_entry.py` beside `cursor_hook.py`. The private launch command wraps the authenticated Cursor CLI, selects its account and model, and passes through all arguments. Preserve the temporary `HOME`, `CURSOR_CONFIG_DIR`, `CURSOR_LOGIN_SHELL=0` and scoped `DAISY_SESSION_TOKEN`. Set any required native login directory inside the wrapper.
+- Install `cursor_entry.py`, `cursor_hook.py` and the sibling `mcp.py` together. The v2 launcher must accept a prompt over standard input. The private launch command wraps the authenticated Cursor CLI, selects its account and model, and passes through all arguments. Preserve the temporary `HOME`, `CURSOR_CONFIG_DIR`, `CURSOR_LOGIN_SHELL=0` and scoped `DAISY_SESSION_TOKEN`. Set any required native login directory inside the wrapper.
 - Register only trusted programs. A fresh home, workspace, process group and minimal environment limit accidental credential transfer. Programs under the same OS account can still access that account's files.
 
 ```bash
@@ -113,6 +115,19 @@ python3 deployment/install_unit.py dispatcher --project sample --env-file "$HOME
 ```
 
 The check verifies the registry structure, executable paths and local skill without launching an agent, polling or changing units. Test each agent on a synthetic ledger before use. Removing `--check` from the installer writes, enables and restarts one user unit named `daisy-v2-dispatcher.service`. Use distinct units for additional projects. Check the user service manager's lifetime with `loginctl show-user "$USER" -p Linger`.
+
+### Remote workflow and entry protocol v2
+
+Use `--remote-skill` on the daemon or the dispatcher installer when **every** registered entry supports v2. A local check validates the registry without connecting to Core or requiring a local workflow. Run the synthetic test with each entry before switching a worker:
+
+```bash
+python3 -m daisy_agent.daemon --project sample --registry "$registry" --remote-skill --check
+PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry "$registry" --remote-skill --case create
+```
+
+After checking for a durable receipt, the daemon uses the leased session to read the manifest for `skill://dispatcher/SKILL.md`. Request version 2 replaces `skill_file` with `skill_uri` and `skill_size` (1 to 1048576 bytes), retains `skill_sha256` and keeps the v1 output format. Each entry reads the resource with the same scoped credential, verifies its URI, byte length and SHA-256, and supplies its text only to this invocation. Pi consumes it in memory. Cursor receives it on stdin. No local workflow file is installed. A mismatch stops startup. The digest is recorded for the current attempt. A retry can read a newer revision.
+
+Deploy the role-specific resources and v2-capable adapters before enabling the flag. Keep the old registry and local skill for rollback. Drain active work, restore the compatible tool catalog and switch workers back to v1 before reverting Core. Do not replay a committed batch.
 
 ### Entry protocol v1
 

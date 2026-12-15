@@ -19,6 +19,7 @@ COPY daisy_v2/ daisy_v2/
 COPY daisy_ui/ daisy_ui/
 COPY daisy_lark/__init__.py daisy_lark/gateway.py daisy_lark/outbound.py daisy_lark/diagnostics.py daisy_lark/stream_upload.py daisy_lark/
 COPY daisy_agent/skills/daisy-developer/SKILL.md daisy_agent/skills/daisy-developer/SKILL.md
+COPY daisy_agent/skills/dispatcher/SKILL.md daisy_agent/skills/dispatcher/SKILL.md
 
 USER 65532:65532
 EXPOSE 8090

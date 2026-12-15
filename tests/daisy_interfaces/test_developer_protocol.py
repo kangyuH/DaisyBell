@@ -1,4 +1,4 @@
-"""Exercise developer discovery and authorization over the real HTTP transport."""
+"""Exercise role-scoped skill discovery and developer authorization over HTTP."""
 
 import base64
 import hashlib
@@ -26,6 +26,8 @@ class DeveloperProtocolTests(unittest.TestCase):
                          for proj in ["permitted", "other"]},
             "tokens": {"developer": {"role": "developer", "projects": ["permitted"], "actor": "engineer"},
                        "daemon": {"role": "daemon", "projects": ["permitted"]},
+                       "ingress": {"role": "ingress", "projects": ["permitted"]},
+                       "sender": {"role": "sender", "projects": ["permitted"]},
                        "human": {"role": "human", "projects": ["permitted"]}},
         })
         thread = threading.Thread(target=self.http.serve_forever, kwargs={"poll_interval": .02})
@@ -73,7 +75,7 @@ class DeveloperProtocolTests(unittest.TestCase):
         file, = skill["resources"]
         content, = self.result("resources/read", {"uri": file["uri"]})["contents"]
         raw = content["text"].encode("utf-8")
-        self.assertEqual(raw, protocol.SKILL_PATH.read_bytes())
+        self.assertEqual(raw, (protocol.SKILL_ROOT / "daisy-developer" / "SKILL.md").read_bytes())
         self.assertEqual(file["digest"], "sha256:" + hashlib.sha256(raw).hexdigest())
         self.assertEqual(file["size"], len(raw))
         release = skill["frontmatter"]["metadata"]["version"]
@@ -87,6 +89,71 @@ class DeveloperProtocolTests(unittest.TestCase):
                      "--upload-file", "--header @-", "/delivery/upload", "size_bytes", "sha256"):
             self.assertIn(term, content["text"])
         self.assertEqual(self.rpc("skills/get", {"uri": "skill://other/SKILL.md"})[1]["error"]["code"], -32602)
+
+    def test_skill_discovery_uses_the_request_identity_and_live_lease(self):
+        store = self.http.app.store
+        trigger = store.ingest(dict(identity="bot", chat_id="permitted", topic_id="review", message_id="new",
+                                    sender="member", text="Review the draft", mentions=["bot"]), ["permitted"])
+        claim = store.queue("queue_claim", dict(project="permitted", run_id=trigger["run_id"], owner="fixture"),
+                            "daemon")
+        session = claim["session_token"]
+        for token, name, hidden in [(session, "dispatcher", "daisy-developer"),
+                                    ("developer", "daisy-developer", "dispatcher")]:
+            uri = f"skill://{name}/SKILL.md"
+            other = f"skill://{hidden}/SKILL.md"
+            data = (protocol.SKILL_ROOT / name / "SKILL.md").read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            entry, = self.result("skills/list", token=token)["skills"]
+            self.assertEqual(entry["uri"], uri)
+            self.assertEqual(entry["frontmatter"]["name"], name)
+            self.assertRegex(entry["frontmatter"]["metadata"]["version"], r"^\d+\.\d+\.\d+")
+            self.assertEqual(entry["resources"], [{"uri": uri, "digest": "sha256:" + digest, "size": len(data)}])
+            self.assertEqual(self.result("skills/get", {"uri": uri}, token=token)["skill"], entry)
+            self.assertEqual(self.rpc("skills/get", {"uri": other}, token=token)[1]["error"]["code"], -32602)
+            for version in protocol.VERSIONS:
+                with self.subTest(name=name, version=version):
+                    kwargs = dict(token=token, version=version)
+                    if version == protocol.MODERN:
+                        handshake = self.result("server/discover", **kwargs)
+                        self.assertIn(protocol.SKILLS, handshake["capabilities"]["extensions"])
+                    else:
+                        handshake = self.result("initialize", {"protocolVersion": version}, **kwargs)
+                        self.assertEqual(handshake["protocolVersion"], version)
+                        self.assertNotIn("extensions", handshake["capabilities"])
+                    self.assertIn("resources", handshake["capabilities"])
+                    self.assertIn(uri, handshake["instructions"])
+                    self.assertNotIn(other, handshake["instructions"])
+                    listed, = self.result("resources/list", **kwargs)["resources"]
+                    self.assertEqual(listed["uri"], uri)
+                    self.assertEqual(listed["_meta"], {"daisy_sha256": digest, "daisy_size": len(data)})
+                    item, = self.result("resources/read", {"uri": uri}, **kwargs)["contents"]
+                    self.assertEqual(item["text"].encode("utf-8"), data)
+                    self.assertEqual(self.rpc("resources/read", {"uri": other}, **kwargs)[1]["error"]["code"], -32602)
+                    if name == "dispatcher":
+                        self.assertFalse(self.result("resources/templates/list", **kwargs)["resourceTemplates"])
+                        task = {"uri": "daisy://projects/permitted/tasks/T-42"}
+                        self.assertEqual(self.rpc("resources/read", task, **kwargs)[1]["error"]["code"], -32602)
+
+        store.clock = lambda: claim["expires_at"] + 1
+        self.assertEqual(self.rpc("resources/list", token=session)[0], 401)
+        self.assertEqual(self.rpc("resources/read", {"uri": "skill://dispatcher/SKILL.md"}, token=session)[0], 401)
+
+    def test_non_agent_roles_have_no_skill_access(self):
+        for token in ("daemon", "sender", "ingress", "human"):
+            for version in (protocol.MODERN, "2025-03-26"):
+                with self.subTest(role=token, version=version):
+                    kwargs = dict(token=token, version=version)
+                    method = "server/discover" if version == protocol.MODERN else "initialize"
+                    handshake = self.result(method, **kwargs)
+                    self.assertNotIn("instructions", handshake)
+                    self.assertNotIn("resources", handshake["capabilities"])
+                    self.assertNotIn("extensions", handshake["capabilities"])
+                    methods = ["resources/list", "resources/templates/list", "resources/read"]
+                    if version == protocol.MODERN:
+                        methods.extend(["skills/list", "skills/get"])
+                    for method in methods:
+                        args = {} if method.endswith("/list") else {"uri": "skill://dispatcher/SKILL.md"}
+                        self.assertEqual(self.rpc(method, args, **kwargs)[1]["error"]["code"], -32601)
 
     def test_same_authorized_task_through_resource_and_tool(self):
         task = {"project": "permitted", "task_id": "T-42"}

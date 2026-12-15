@@ -10,6 +10,8 @@ import tempfile
 import time
 import uuid
 
+from .mcp import DISPATCHER_SKILL_URI
+
 SKILL = Path(__file__).resolve().parent / "skills" / "dispatcher" / "SKILL.md"
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 MAX_REPORT = 8192
@@ -87,8 +89,12 @@ class Product:
     def __init__(self, runtime, argv, cfg, claim, skill_hash):
         self.runtime = runtime
         payload = {key: claim.get(key) for key in ("batch_id", "run_id", "reason", "instruction")}
-        payload.update(instruction=payload["instruction"] or "", version=1, project=cfg.project, session_token=claim["session_token"],
-                       mcp_url=cfg.url, skill_file=str(SKILL), skill_sha256=skill_hash)
+        payload.update(instruction=payload["instruction"] or "", project=cfg.project,
+                       session_token=claim["session_token"], mcp_url=cfg.url, skill_sha256=skill_hash)
+        if cfg.remote_skill:
+            payload.update(version=2, skill_uri=DISPATCHER_SKILL_URI, skill_size=claim["skill_size"])
+        else:
+            payload.update(version=1, skill_file=str(SKILL))
         self.input = memoryview(json.dumps(payload, ensure_ascii=False).encode())
         self.output = bytearray()
         self.temp = tempfile.TemporaryDirectory(dir=cfg.temp_root, prefix="dispatch-")

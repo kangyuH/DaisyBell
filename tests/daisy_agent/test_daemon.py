@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from daisy_agent.cursor_hook import decision
-from daisy_agent.daemon import parser, Runner
+from daisy_agent.daemon import main, parser, Runner
 from daisy_agent.mcp import Client, MCPError
 from daisy_agent.products import registry, parse_report
 
@@ -75,6 +75,54 @@ class DispatcherTest(unittest.TestCase):
             self.fail("started another product")
         self.assertEqual(Runner(self.cfg,q,self.stop,unwanted).once(),"completed")
         self.assertEqual(q.calls[-1],("queue_finish",{"project":"demo","run_id":"r","lease_token":"lease"}))
+
+    def test_remote_check_needs_neither_bundled_skill_nor_connection(self):
+        args = ["daisy", "--project", "demo", "--check", "--remote-skill", "--registry", str(self.path)]
+        output = io.StringIO()
+        with patch.object(sys, "argv", args), patch("daisy_agent.daemon.SKILL", self.root / "missing"), \
+                patch("daisy_agent.daemon.Client") as client, redirect_stdout(output):
+            self.assertEqual(main(), 0)
+        client.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["skill_uri"], "skill://dispatcher/SKILL.md")
+
+    def test_remote_recovered_commit_skips_manifest_and_entry(self):
+        q = Queue([{"run": "r"}])
+        self.cfg.remote_skill = True
+        with patch("daisy_agent.daemon.SKILL", self.root / "missing"), patch("daisy_agent.daemon.Client") as client:
+            self.assertEqual(Runner(self.cfg, q, self.stop, lambda *a: self.fail("launched")).once(), "completed")
+        client.assert_not_called()
+        self.assertNotIn("skill_version", q.calls[1][1])
+        self.assertEqual(q.calls[-1][0], "queue_finish")
+
+    def test_remote_manifest_validated_and_only_scoped_metadata_requested(self):
+        self.cfg.remote_skill = True
+        self.cfg.renew_interval = 3
+        valid = {"uri": "skill://dispatcher/SKILL.md", "_meta": {"daisy_sha256": "a"*64, "daisy_size": 789}}
+        for bad in [None, {}, {"resources": [valid, valid]}, {"resources": [dict(valid, uri="file:///tmp/x")]},
+                    {"resources": [dict(valid, _meta={})]},
+                    *({"resources": [dict(valid, _meta=dict(valid["_meta"], daisy_size=x))]}
+                      for x in (0, True, 2**20 + 1)),
+                    {"resources": [dict(valid, _meta=dict(valid["_meta"], daisy_sha256="x"*64))]}]:
+            q = Queue([None, None])
+            with self.subTest(listing=bad), patch.object(Client, "connect"), \
+                    patch.object(Client, "rpc", autospec=True, return_value=bad) as rpc:
+                self.assertEqual(Runner(self.cfg, q, self.stop, lambda *a: self.fail("launched")).once(), "released")
+                client, method, params = rpc.call_args.args
+                rpc.assert_called_once()
+                self.assertEqual((client.token, client.url), ("scoped", self.cfg.url))
+                self.assertLessEqual(client.timeout, 1)
+                self.assertEqual((method, params), ("resources/list", {}))
+                self.assertEqual(q.calls[-1][1]["error"], "startup_failed")
+                self.assertEqual(q.calls[-2][1]["outcome"], "startup_failed")
+
+    def test_remote_manifest_transport_error_checks_receipt_before_releasing(self):
+        q = Queue([None, {"run": "r"}])
+        self.cfg.remote_skill = True
+        output = io.StringIO()
+        with patch.object(Client, "connect", side_effect=MCPError("transport", "private")), redirect_stdout(output):
+            self.assertEqual(Runner(self.cfg, q, self.stop, lambda *a: self.fail("launched")).once(), "completed")
+        self.assertEqual(q.calls[-1][0], "queue_finish")
+        self.assertNotIn("private", output.getvalue())
 
     def test_process_error_after_commit_confirms_durable_receipt(self):
         q=Queue([None,{"run":"r"}])

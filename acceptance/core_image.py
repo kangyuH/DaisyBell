@@ -1,6 +1,7 @@
 """Exercise the packaged core through its normal HTTP and CLI entry points."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,24 @@ def ready(container):
     raise RuntimeError("Core did not become healthy")
 
 
+def check_skill(url, token, name):
+    def rpc(method, **params):
+        return request(url, "/mcp", token, {
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        })["result"]
+
+    uri = f"skill://{name}/SKILL.md"
+    handshake = rpc("initialize", protocolVersion="2025-03-26")
+    assert uri in handshake["instructions"]
+    resource, = rpc("resources/list")["resources"]
+    assert resource["uri"] == uri
+    content, = rpc("resources/read", uri=uri)["contents"]
+    data = content["text"].encode("utf-8")
+    skill = Path(__file__).resolve().parents[1] / "daisy_agent" / "skills" / name / "SKILL.md"
+    assert data == skill.read_bytes()
+    assert resource["_meta"] == {"daisy_sha256": hashlib.sha256(data).hexdigest(), "daisy_size": len(data)}
+
+
 def dispatch_deadline(url, run_id, message):
     def call(token, name, **fields):
         result = request(url, "/mcp", token, {
@@ -52,6 +71,7 @@ def dispatch_deadline(url, run_id, message):
 
     claim = call("worker", "queue_claim", run_id=run_id, owner="image-check")
     session = claim["session_token"]
+    check_skill(url, session, "dispatcher")
     call(session, "batch_context", batch_id=claim["batch_id"])
     mid = message["message_id"]
     actions = [
@@ -162,8 +182,7 @@ def exercise(image, root):
         for path in ("/", "/ui/app.js", "/ui/app.css"):
             assert request(url, path)
         assert [p["id"] for p in request(url, "/api/projects", "operator")["projects"]] == [project]
-        resource = mcp("resources/read", {"uri": "skill://daisy-developer/SKILL.md"})
-        assert "name: daisy-developer" in resource["contents"][0]["text"]
+        check_skill(url, "developer", "daisy-developer")
         event = {"identity": "example-bot", "chat_id": "room", "topic_id": "topic",
                  "sender": "ou_writer", "message_id": "example-parent", "text": "A and B are due Friday", "mentions": ["example-bot"]}
         run_id = request(url, "/api/events", "ingress", event)["run_id"]

@@ -20,7 +20,7 @@ class CursorEntryTest(unittest.TestCase):
         self.home.mkdir()
         source = Path(__file__).resolve().parents[2] / "daisy_agent"
         # The entry and hook must run outside an installed Daisy package.
-        for name in ("cursor_entry.py", "cursor_hook.py"):
+        for name in ("cursor_entry.py", "cursor_hook.py", "mcp.py"):
             shutil.copyfile(source / name, self.root / name)
         self.executable = self.root / "local cursor"
         self.skill = self.root / "SKILL.md"

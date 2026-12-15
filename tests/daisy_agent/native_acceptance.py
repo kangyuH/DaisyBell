@@ -213,6 +213,7 @@ def run(args):
                 runtime, _ = products.registry(registry, check=True)
                 cfg=daemon_parser().parse_args(["--url",url,"--project",PROJECT,"--registry",str(registry),
                     "--session-timeout",str(args.timeout),"--renew-interval","5","--once"])
+                cfg.remote_skill = getattr(args, "remote_skill", False)
                 cfg.temp_root=work
                 mcp=Client(url,token)
                 mcp.connect()
@@ -252,6 +253,7 @@ if __name__=="__main__":
     p.add_argument("--gateway",action="store_true")
     p.add_argument("--max-tokens",type=int,default=4096)
     p.add_argument("--case",choices=["create","split","rewrite","negative","confirm"],default="create")
+    p.add_argument("--remote-skill", action="store_true")
     p.add_argument("--timeout",type=float,default=160)
     args=p.parse_args()
     if args.controlled_model and not (args.node and args.pi_prefix):
