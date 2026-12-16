@@ -35,7 +35,13 @@ Open the configured loopback address (default port 8090). Sign into the WebUI wi
 
 The WebUI opens on **任务**. Choose a task in the project tree to read its event history, goal, acceptance criteria, notes and linked sessions. **复制提示词** copies a project-qualified read-only handoff prompt. The reader follows the latest ledger, with no separate task status workflow.
 
+Each branch shows its most recent update, including changes to the parent itself, descendants, notes, session links and event reassignments. Select a parent to show just its immediate children. A deep path folds into one row. Select a name to return to that level, or expand the path temporarily to see the other branches.
+
 **消息** lists the project's recorded originals, including messages without a task. Filter by source and topic, or press Ctrl+K (Command+K on macOS) to search tasks, speakers and originals. A source uses the recorded identity and chat ID. Open a linked task from a message or expand **查看原文** on a task entry to trace it back to the conversation.
+
+Events and messages run from oldest to newest. Originals use their message time even if registered later. The reader opens at the bottom and follows updates until you scroll up. Use **查看更早的消息** above the first 100 recent messages to reveal earlier items from the same snapshot.
+
+Drag the short divider to resize either view, or focus it and use the arrow keys. Double-click or press Enter to reset it. **更多工具 → 黑夜模式** switches to a black background. The browser remembers the theme and each view’s split independently.
 
 Use **更多工具 → 复核与调试** for the replay cursor, historical task tree, corrections and dispatcher controls. **返回工作台** restores the reading position. The two views use the same API, project, grants and refresh schedule.
 

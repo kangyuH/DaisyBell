@@ -162,7 +162,8 @@ async function main() {
     assert.equal(await $("#feed script").count(), 0);
     assert.equal(await $("#sourceList .room").count(), 3);
     assert.equal(await $("#feed .post").count(), 100);
-    await click("more");
+    // A jump to the oldest original opens a bounded window around it.
+    await click("newer");
     assert.equal(await $("#feed .post").count(), 121);
     await fits();
 
