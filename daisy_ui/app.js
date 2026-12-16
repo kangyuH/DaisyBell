@@ -1,5 +1,110 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
+// Only appearance preferences are shared between projects on this browser.
+const appearance = (() => {
+  function read(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+  function save(key, value) {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, String(value));
+    } catch {
+      // Storage may be blocked. Keep the setting for this tab.
+    }
+  }
+
+  const root = document.documentElement;
+  const isDark = () => root.dataset.theme === "dark";
+  root.dataset.theme = read("daisy.theme") === "dark" ? "dark" : "light";
+  function toggleTheme() {
+    root.dataset.theme = isDark() ? "light" : "dark";
+    save("daisy.theme", root.dataset.theme);
+  }
+  function themeLabel() {
+    const dark = isDark();
+    const icon = dark
+      ? '<circle cx="12" cy="12" r="4.5"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1m0-15.6-2.1 2.1M6.3 17.7l-2.1 2.1"/>'
+      : '<path d="M20.9 14.1A9.3 9.3 0 0 1 9.9 3.1a9.1 9.1 0 1 0 11 11Z"/>';
+    return '<svg viewBox="0 0 24 24" aria-hidden="true">' + icon + "</svg>" +
+      (dark ? "日间模式" : "黑夜模式");
+  }
+
+  // Remember a proportion rather than a pixel width so resizing the window
+  // doesn't lose the user's preferred split.
+  function splitter(id, initial) {
+    const container = $(id), grip = $(id + "-split");
+    const key = "daisy.width." + id;
+    const saved = Number(read(key));
+    let fraction = saved > 0 && saved <= 0.47 ? saved : initial;
+    let drag = null;
+    function resize(requested) {
+      const width = container.clientWidth;
+      if (!width || !grip.offsetWidth) return;
+      const min = 300;
+      // Keep 520px for the reader when possible. Compact desktops can use
+      // the existing narrow reader layout down to the mobile breakpoint.
+      const max = Math.floor(Math.min(width * 0.47, Math.max(width * 0.44, width - grip.offsetWidth - 520)));
+      const left = Math.max(min, Math.min(max, Math.round(requested ?? width * fraction)));
+      if (requested != null) fraction = left / width;
+      container.style.setProperty("--pane-width", left + "px");
+      grip.setAttribute("aria-valuemax", max);
+      grip.setAttribute("aria-valuenow", left);
+      grip.setAttribute("aria-valuetext", left + " 像素");
+    }
+    function reset() {
+      fraction = initial;
+      save(key, null);
+      resize();
+    }
+    grip.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0 || drag) return;
+      drag = { id: e.pointerId, x: e.clientX, start: container.firstElementChild.offsetWidth, fraction };
+      grip.setPointerCapture(e.pointerId);
+      grip.classList.add("dragging");
+    });
+    grip.addEventListener("pointermove", (e) => {
+      if (drag?.id === e.pointerId) resize(drag.start + e.clientX - drag.x);
+    });
+    grip.addEventListener("lostpointercapture", (e) => {
+      if (drag?.id !== e.pointerId) return;
+      if (fraction !== drag.fraction) save(key, fraction);
+      drag = null;
+      grip.classList.remove("dragging");
+    });
+    grip.addEventListener("pointercancel", (e) => {
+      if (drag?.id === e.pointerId) {
+        fraction = drag.fraction;
+        resize();
+      }
+    });
+    grip.addEventListener("dblclick", reset);
+    grip.addEventListener("keydown", (e) => {
+      if (e.altKey || e.metaKey || e.ctrlKey) return;
+      if (e.key === "Enter") reset();
+      else {
+        const current = container.firstElementChild.offsetWidth;
+        const next = { ArrowLeft: current - 16, ArrowRight: current + 16, Home: 0, End: Infinity };
+        if (!Object.hasOwn(next, e.key)) return;
+        resize(next[e.key]);
+        save(key, fraction);
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    const observer = new ResizeObserver(() => resize());
+    observer.observe(grip);
+    observer.observe(container);
+  }
+  splitter("board", 0.35);
+  splitter("mailbox", 0.31);
+  return { toggleTheme, themeLabel };
+})();
+
 const all = (key) => state.data?.[key] || [];
 const state = {
   token: "",
@@ -1933,6 +2038,59 @@ const reader = (() => {
     }
     return result;
   }
+  // Rank the ledger writes, independently of the timestamps in the reading pane.
+  // Keep both sides of a reassignment active even if the old event is now hidden.
+  function rankTasks(snapshot, tasks, map, descendants, byId) {
+    function mark(id, value, reason) {
+      const t = map.get(id);
+      const ms = timestamp(value)?.getTime();
+      if (!t || !ms || ms < t.own) return;
+      t.own = ms;
+      t.activity = reason;
+    }
+    for (const t of tasks) {
+      t.own = 0;
+      t.activity = "";
+      for (const link of t.agent_sources || []) mark(t.id, link.created, "关联会话");
+    }
+    // History is in ledger order. Moving a child also changes its former branch.
+    const parents = new Map();
+    for (const row of snapshot.task_history || []) {
+      const before = parents.get(row.task_id);
+      if (before && before !== row.parent_id) mark(before, row.created, "移出子任务");
+      parents.set(row.task_id, row.parent_id);
+      mark(row.task_id, row.created, row.version === 1 ? "创建任务" : "任务变更");
+    }
+    for (const e of snapshot.events || []) {
+      const prior = index.events.get(e.supersedes);
+      if (prior && prior.task_id !== e.task_id) mark(prior.task_id, e.created, "移出记录");
+      mark(e.task_id, e.created, prior ? "更正归属" : label[e.origin] || "任务变更");
+    }
+    for (const note of snapshot.notes || []) {
+      const { kind, target_id: id, created } = note;
+      if (kind === "task") mark(id, created, "任务备注");
+      if (kind === "event") mark(index.events.get(id)?.task_id, created, "事件备注");
+      if (kind === "message") {
+        for (const row of byId.get(id)?.entries || []) mark(row.owner, created, "原文备注");
+      }
+    }
+    function rank(nodes) {
+      for (const t of nodes) {
+        const children = descendants.get(t.id) || [];
+        rank(children);
+        const newest = children[0]?.recent > t.own ? children[0] : t;
+        t.recent = newest === t ? t.own : newest.recent;
+        t.recentBy = newest === t ? t.id : newest.recentBy;
+        t.activity = newest.activity;
+      }
+      // Equal timestamps (e.g. a batch) retain their original ledger order.
+      nodes.sort((a, b) => b.recent - a.recent);
+    }
+    const roots = descendants.get(null) || [];
+    rank(roots);
+    return roots[0]?.recentBy;
+  }
+
   function start(p) {
     // All joins use IDs from this project's snapshot. Original messages exist independently of tasks.
     const people = state.displayNames;
@@ -1989,8 +2147,8 @@ const reader = (() => {
     const grouped = indexBy(p.events || [], (e) => e.task_id);
     const eventIndex = new Map();
     for (const task of tasks) {
-      // Match the existing event timeline, including replacement visibility, time and ordering.
-      task.events = timelineRows(task.id, null, grouped.get(task.id) || []).map(
+      // Use the same visible rows and clocks as replay, in chronological order.
+      task.events = timelineRows(task.id, null, grouped.get(task.id) || []).reverse().map(
         ({ event, message, time }) => {
           const m = byId.get(message?.id);
           const parts = m ? messageFragments(event.id, m.id) : [];
@@ -2000,7 +2158,6 @@ const reader = (() => {
             type: m ? (parts.some((a) => a.mode === "rewrite") ? "rewrite" : "message") : event.origin,
             by: m ? m.by : event.actor || "未知记录者",
             time: when(time),
-            ms: time?.getTime() || 0,
             text: m
               ? parts.length
                 ? parts.map((a) => a.text).join("\n")
@@ -2008,6 +2165,7 @@ const reader = (() => {
               : event.body || "未找到原文",
             message: m,
             original: m?.text,
+            registered: when(event.created),
             parts,
             event,
           };
@@ -2025,21 +2183,9 @@ const reader = (() => {
         },
       );
     }
-    const order = (nodes) => {
-      for (const t of nodes) {
-        const children = descendants.get(t.id) || [];
-        order(children);
-        t.recent = Math.max(t.events[0]?.ms || 0, children[0]?.recent || 0);
-      }
-      nodes.sort((a, b) => b.recent - a.recent);
-    };
-    order(descendants.get(null) || []);
-    const latest = tasks.reduce(
-      (best, t) => ((t.events[0]?.ms || 0) > (best?.events[0]?.ms || 0) ? t : best),
-      null,
-    );
+    const latest = rankTasks(p, tasks, map, descendants, byId);
     return {
-      task: latest?.id || descendants.get(null)?.[0]?.id,
+      task: latest,
       map,
       tasks,
       descendants,
@@ -2059,7 +2205,7 @@ const reader = (() => {
       channel: 0,
       topics: new Map(),
       positions: new Map(),
-      limits: new Map(),
+      windows: new Map(),
       feedFocus: null,
       from: null,
     };
@@ -2070,9 +2216,10 @@ const reader = (() => {
   const kids = (t) => s.descendants.get(t.id) || [];
   const roots = () => s.descendants.get(null) || [];
   const parents = () => s.tasks.filter((t) => kids(t).length);
-  const first = (t) => t.events[0];
+  const latestEvent = (t) => t.events.at(-1);
   const eventOf = (key) => s.eventIndex.get(key);
   function clear() {
+    unbindFlow();
     dismiss();
     hideMenu();
     clearTimeout(toastTimer);
@@ -2102,6 +2249,7 @@ const reader = (() => {
   }
   function openReview(id) {
     remember();
+    unbindFlow();
     dismiss();
     hideMenu();
     daily.hidden = true;
@@ -2111,9 +2259,137 @@ const reader = (() => {
     if (id) openMessage(id);
     else $("back-reader").focus();
   }
-  // Retain the first visible record if newer rows arrive above the reading position.
+  // A reading position identifies a row and its pixel offset. The end is a live
+  // position: when already there, follow arriving rows rather than restoring pixels.
+  let flow = null;
+  const pageSize = 100;
+  const atEnd = (box) => box.scrollHeight - box.clientHeight - box.scrollTop <= 6;
+  const paperKey = () => JSON.stringify([s.task, s.tab]);
+  const serial = (item) => item.event?.seq ?? item.seq ?? 0;
+
+  // The visible rows are in vertical order. Avoid walking the entire history
+  // on every scroll or while dragging the divider.
+  function readingAnchor(box, rows) {
+    const top = box.getBoundingClientRect().top;
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (rows[mid].getBoundingClientRect().bottom > top) hi = mid;
+      else lo = mid + 1;
+    }
+    const row = rows[lo];
+    return row && { id: row.id, y: row.getBoundingClientRect().top - top };
+  }
+
+  function rememberFlow() {
+    if (!flow) return;
+    const { box, positions, key, rows, lastPage, highest, width, height } = flow;
+    // A resize may dispatch scroll before ResizeObserver runs. Keep the old
+    // anchor until the new layout has been applied.
+    if (!height || height !== box.clientHeight || width !== box.clientWidth) return;
+    const end = lastPage && atEnd(box);
+    if (end) {
+      flow.seen = highest;
+      flow.button?.remove();
+      flow.button = null;
+    }
+    positions.set(key, {
+      end, top: box.scrollTop,
+      anchor: end ? null : readingAnchor(box, rows),
+      seen: flow.seen,
+    });
+  }
+
+  function unbindFlow() {
+    if (!flow) return;
+    flow.observer.disconnect();
+    flow.box.removeEventListener("scroll", rememberFlow);
+    flow.button?.remove();
+    flow = null;
+  }
+
+  function bindFlow(box, items, lastPage = true) {
+    unbindFlow();
+    const feed = box.id === "feed";
+    const positions = feed ? s.positions : s.scroll;
+    const key = feed ? positionKey() : paperKey();
+    const rows = box.querySelectorAll(feed ? ".post" : ".entry");
+    const saved = positions.get(key);
+    const highest = items.reduce((n, item) => Math.max(n, serial(item)), 0);
+    const follow = lastPage && (!saved || saved.end);
+    const seen = follow ? highest : saved?.seen ?? highest;
+    const pending = items.filter((item) => serial(item) > seen).length;
+    flow = { box, positions, key, rows, lastPage, highest, seen };
+    if (pending || !lastPage) {
+      const text = pending ? pending + " 条新记录" : "回到最新";
+      box.insertAdjacentHTML("afterend", btn("latest", icon("down") + text, "to-latest"));
+      flow.button = box.nextElementSibling;
+    }
+    function place() {
+      if (flow?.box !== box || !box.clientHeight) return;
+      if (flow.width === box.clientWidth && flow.height === box.clientHeight) return;
+      flow.width = box.clientWidth;
+      flow.height = box.clientHeight;
+      const position = positions.get(key);
+      if (lastPage && (!position || position.end)) box.scrollTop = box.scrollHeight;
+      else {
+        box.scrollTop = position?.top || 0;
+        restore(box, position?.anchor);
+      }
+      rememberFlow();
+    }
+    place();
+    box.addEventListener("scroll", rememberFlow, { passive: true });
+    flow.observer = new ResizeObserver(place);
+    flow.observer.observe(box);
+  }
+
+  function toLatest() {
+    if (!flow) return;
+    if (!flow.lastPage) {
+      s.positions.delete(positionKey());
+      s.windows.delete(positionKey());
+      s.feedFocus = null;
+      drawMessages();
+    } else {
+      flow.box.scrollTop = flow.box.scrollHeight;
+      rememberFlow();
+    }
+  }
+
+  // The snapshot is already available. Keep initial DOM size bounded, including
+  // jumps to distant search results. Retain the window by ID when a feed grows.
+  function feedWindow(list, key, target) {
+    const saved = s.positions.get(key);
+    const prev = s.windows.get(key);
+    let end = list.length;
+    let start = Math.max(0, end - pageSize);
+    if (target != null) {
+      const hit = list.findIndex((m) => m.id === target);
+      if (hit >= 0) {
+        start = Math.max(0, Math.min(start, hit - Math.floor(pageSize / 2)));
+        end = Math.min(list.length, start + pageSize);
+      }
+      s.positions.delete(key);
+    } else if (prev && list.length > pageSize) {
+      const i = list.findIndex((m) => m.id === prev.first);
+      const j = prev.last == null ? -1 : list.findIndex((m) => m.id === prev.last);
+      if (j >= 0) end = j + 1;
+      start = !saved?.end && i >= 0 && i < end ? i : Math.max(0, end - prev.size);
+      if (prev.more) start = Math.max(0, start - pageSize);
+      if (prev.newer) end = Math.min(list.length, end + pageSize);
+    }
+    s.windows.set(key, {
+      first: list[start]?.id,
+      last: end < list.length ? list[end - 1]?.id : null,
+      size: Math.max(pageSize, end - start),
+    });
+    return { start, end };
+  }
+
+  // Align by stable row ID, including when the first loaded message is visible.
   function anchor(box, selector) {
-    if (!box?.scrollTop) return null;
+    if (!box?.clientHeight) return null;
     const top = box.getBoundingClientRect().top;
     for (const node of box.querySelectorAll(selector)) {
       const rect = node.getBoundingClientRect();
@@ -2130,11 +2406,10 @@ const reader = (() => {
     const next = start(state.data);
     const reading = s && !daily.hidden;
     const focus = reading && document.activeElement.dataset.act;
-    let position, treePosition;
+    let treePosition;
     if (reading) {
       remember();
-      position = s.view === "messages" ? anchor($("feed"), ".post") : anchor($("paper"), ".entry");
-      treePosition = anchor($("outline"), "[id]");
+      if ($("outline").scrollTop) treePosition = anchor($("outline"), "[id]");
     }
     if (s && project.id === state.project) {
       for (const key of [
@@ -2151,7 +2426,7 @@ const reader = (() => {
         "sourceY",
         "feedFocus",
         "from",
-        "limits",
+        "windows",
       ])
         next[key] = s[key];
       if (next.map.has(s.task)) next.task = s.task;
@@ -2169,6 +2444,7 @@ const reader = (() => {
         if (topic) next.topics.set(r.index, r.threads.findIndex((t) => t.tid === topic.tid) + 1);
       }
     }
+    setupTree(next);
     s = next;
     project = { id: state.project, name: $("project").selectedOptions[0]?.text };
     today = when(Date.now()).slice(0, 10);
@@ -2177,7 +2453,6 @@ const reader = (() => {
       const menuAction = menuTrigger?.dataset.act;
       hideMenu();
       show();
-      restore(s.view === "messages" ? $("feed") : $("paper"), position);
       restore($("outline"), treePosition);
       if (menuAction) daily.querySelector('[data-act="' + escId(menuAction) + '"]')?.click();
       if ($("sheet").open && $("query")) hits();
@@ -2201,27 +2476,27 @@ const reader = (() => {
     ${btn("find", icon("find") + "<span>搜索</span><kbd>Ctrl K</kbd>", "flat find", 'aria-label="搜索任务和原文" aria-keyshortcuts="Control+k Meta+k"')}
     ${ib("tools", "more", "更多工具", "more")}`;
   }
-  function draw() {
+  function draw(target) {
     header();
     for (const [id, v] of [
       ["board", "tasks"],
       ["mailbox", "messages"],
     ])
       $(id).hidden = s.view !== v;
-    if (s.view === "messages") drawMessages();
+    if (s.view === "messages") drawMessages(target);
     else {
       drawTree();
       drawReader();
     }
   }
   function remember() {
+    rememberFlow();
     if (s.view === "messages" && $("feed")) {
-      s.positions.set(positionKey(), $("feed").scrollTop);
       s.sourceY = $("sourceList")?.scrollTop || 0;
     }
     if (s.view !== "tasks") return;
     if ($("outline").offsetHeight) s.treeY = $("outline").scrollTop;
-    if ($("paper")?.offsetHeight) s.scroll.set(s.task + "/" + s.tab, $("paper").scrollTop);
+    if (!flow && $("paper")?.offsetHeight) s.scroll.set(paperKey(), { top: $("paper").scrollTop });
   }
   function setLayout() {
     $("board").className = [
@@ -2229,41 +2504,175 @@ const reader = (() => {
       s.list ? "mobile-list" : "",
     ].join(" ");
   }
+  // At rest show the roots and their children, plus the path to the initial selection.
+  // A refresh must not reopen a branch that the reader deliberately collapsed.
+  function setupTree(next) {
+    next.treePreview = next.descendants.has(s?.treePreview) ? s.treePreview : null;
+    for (const t of next.tasks) {
+      if (!next.descendants.has(t.id) || s?.descendants.has(t.id)) continue;
+      if (t.parent) next.folded.add(t.id);
+    }
+    if (!s) {
+      for (const id of taskPath(next, next.task)) next.folded.delete(id);
+    }
+  }
+
+  function taskPath(view, id) {
+    const path = new Set();
+    for (let t = view.map.get(id); t && !path.has(t.id); t = view.map.get(t.parent))
+      path.add(t.id);
+    return path;
+  }
+
+  // Selecting a parent shows just its direct children. Do not touch other branches.
+  // Arrow-key browsing walks the visible rows without changing their expansion.
+  function prepareTree(id, browsing) {
+    if (browsing) return;
+    s.treePreview = null;
+    const selected = s.map.get(id);
+    for (const ancestor of taskPath(s, id)) s.folded.delete(ancestor);
+    if (kids(selected).length) {
+      const stack = [...kids(selected)], seen = new Set([id]);
+      while (stack.length) {
+        const child = stack.pop();
+        if (!kids(child).length || seen.has(child.id)) continue;
+        seen.add(child.id);
+        s.folded.add(child.id);
+        stack.push(...kids(child));
+      }
+    }
+  }
+
+  const expanded = (t) => kids(t).length && !s.folded.has(t.id);
+  // Compress a single open chain. Never hide an open sibling or the selected
+  // branch. The deepest open task and its children stay as regular task rows.
+  function compactChain(t, selection) {
+    const chain = [];
+    while (expanded(t)) {
+      const next = kids(t).filter(expanded);
+      if (!next.length) break;
+      chain.push(t);
+      if (next.length > 1 || kids(t).some((k) => k !== next[0] && selection.has(k.id))) break;
+      t = next[0];
+    }
+    return chain.length > 1 ? chain : null;
+  }
+
+  function treeActivityHint(t) {
+    const source = s.map.get(t.recentBy);
+    const own = t.own ? when(new Date(t.own)) : "暂无记录";
+    if (!source || source === t) return ["自身更新 " + own, t.activity].filter(Boolean).join(" · ");
+    return `自身更新 ${own} · 分支更新 ${when(new Date(t.recent))} · ${source.title} · ${t.activity}`;
+  }
+  const treeStamp = (t) =>
+    `<span class="stamp" title="${html(treeActivityHint(t))}">${stamp(t.recent ? when(new Date(t.recent)) : "")}</span>`;
+
+  function taskButton(t, isPath) {
+    const selected = !s.overview && s.task === t.id;
+    const attrs = `id="node-${html(t.id)}" aria-pressed="${selected}"`;
+    if (isPath)
+      return btn("pick:" + t.id, html(t.title), "ancestor" + (selected ? " chosen" : ""),
+        attrs + ` title="${html(t.title + " · " + treeActivityHint(t))}"`);
+    const count = kids(t).length;
+    const name = `<span class="name">${html(t.title)}${count ? mono(count) : ""}</span>`;
+    const e = latestEvent(t);
+    const kind = e ? `<span class="source-type">${html(label[e.type] || "工作记录")}</span>` : "";
+    const peek = `<span class="peek">${kind}${html(e?.text?.slice(0, 180) || "暂无记录")}</span>`;
+    return btn("pick:" + t.id, name + peek + treeStamp(t), "task-pick" + (count ? " parent" : " leaf"), attrs);
+  }
+
+  function pathRow(chain) {
+    const top = chain[0];
+    // Count hidden sidebar branches, not the tasks within each one.
+    const others = chain.slice(0, -1).reduce((sum, t) => sum + kids(t).length - 1, 0);
+    const reveal = "reveal-path:" + top.id;
+    const title = 'aria-label="临时展开上级任务" title="临时展开上级任务"';
+    const crumbs = [];
+    let skipped = false;
+    for (const t of chain) {
+      if (chain.length > 3 && t !== top && t !== chain.at(-1) && t.id !== s.task) {
+        if (!skipped) crumbs.push(btn(reveal, "…", "path-more", title));
+        skipped = true;
+      } else {
+        crumbs.push(taskButton(t, true));
+        skipped = false;
+      }
+    }
+    const names = crumbs.join('<span aria-hidden="true">/</span>');
+    return `<div class="task-path">
+      ${btn(reveal, icon("unfold"), "tree-toggle", title)}
+      <div class="ancestors">${names}</div>
+      ${others ? btn(reveal, "另 " + others + " 项", "path-more", 'title="临时查看其他任务"') : ""}
+      ${treeStamp(top)}</div>`;
+  }
+
   function drawTree() {
     setLayout();
-
     const groups = parents();
     const closed = groups.every((t) => s.folded.has(t.id));
     $("treeHead").innerHTML =
-      `<h1>项目任务</h1><span class="num mono">${s.tasks.length}</span><span class="fill"></span>
-    ${groups.length ? btn("fold-all", icon(closed ? "unfold" : "fold") + (closed ? "全部展开" : "全部折叠"), "text-btn") : ""}`;
-    function branch(t, depth) {
-      const rows = kids(t),
-        fold = s.folded.has(t.id),
-        selected = !s.overview && s.task === t.id;
-      const attrs = `id="node-${html(t.id)}" aria-pressed="${selected}"`;
-      const e = first(t);
-      if (!rows.length)
-        return btn(
-          "pick:" + t.id,
-          `<span class="name">${html(t.title)}</span>
-      <span class="peek">${e ? '<span class="source-type">' + html(label[e.type] || "工作记录") + "</span>" : ""}${html(e?.text?.slice(0, 180) || "暂无记录")}</span><span class="stamp" title="${e ? "最近记录 " + e.time : "暂无记录"}">${stamp(e?.time)}</span>`,
-          "leaf" + (selected ? " chosen" : ""),
-          attrs,
-        );
-      const row = `<div class="branch ${selected ? "chosen" : ""}">${btn("fold:" + t.id, icon(fold ? "right" : "down"), "fold", `aria-expanded="${!fold}" aria-label="${fold ? "展开" : "折叠"}${html(t.title)}"`)}
-      ${btn("pick:" + t.id, `<span class="name">${html(t.title)}</span>${mono(rows.length)}`, "parent", attrs)}</div>`;
-      if (fold) return row;
-      const children = rows.map((child) => branch(child, depth + 1)).join("");
-      return row + (depth > 0 && depth < 5 ? `<div class="indent">${children}</div>` : children);
+      `<h1>项目任务</h1><span class="num mono">${s.tasks.length}</span><span class="fill"></span>` +
+      (s.treePreview
+        ? btn("repack", icon("fold") + "收纳上级", "text-btn")
+        : groups.length
+          ? btn("fold-all", icon(closed ? "unfold" : "fold") + (closed ? "全部展开" : "全部折叠"), "text-btn")
+          : "");
+    const selection = taskPath(s, s.task);
+    function branch(t, depth, preview) {
+      const full = preview || s.treePreview === t.id;
+      const chain = full ? null : compactChain(t, selection);
+      const base = chain ? chain.at(-1) : t;
+      const row = chain ? pathRow(chain) : taskRow(t);
+      if (!expanded(base)) return row;
+      const children = kids(base).map((k) => branch(k, depth + 1, full)).join("");
+      // Even a temporary preview or several open forks must leave room for the title.
+      return row + (depth < 4 ? `<div class="task-children" role="group">${children}</div>` : children);
     }
-    $("outline").innerHTML =
-      roots()
-        .map((t) => branch(t, 0))
-        .join("") || '<p class="blank">暂无任务</p>';
+    function taskRow(t) {
+      const selected = !s.overview && s.task === t.id;
+      const open = !s.folded.has(t.id);
+      const handle = kids(t).length
+        ? btn("fold:" + t.id, icon(open ? "down" : "right"), "tree-toggle",
+          `aria-expanded="${open}" aria-label="${open ? "折叠" : "展开"}${html(t.title)}"`)
+        : '<span class="tree-toggle"></span>';
+      return `<div class="task-row${selected ? " chosen" : ""}">${handle}${taskButton(t, false)}</div>`;
+    }
+    $("outline").innerHTML = roots().map((t) => branch(t, 0, false)).join("") || '<p class="blank">暂无任务</p>';
     $("outline").scrollTop = s.treeY;
   }
-  function openTask(id, evKey, tabName = "events", setFocus = false) {
+
+  function changeTree(op, id) {
+    remember();
+    const target = op === "repack" ? s.treePreview : id;
+    const node = $("node-" + target);
+    const top = node?.getBoundingClientRect().top;
+    s.treePreview = op === "reveal-path" ? id : null;
+    if (op === "fold-all") {
+      const groups = parents();
+      s.folded = groups.every((t) => s.folded.has(t.id))
+        ? new Set()
+        : new Set(groups.map((t) => t.id));
+    } else if (op === "fold") {
+      if (s.folded.has(id)) s.folded.delete(id);
+      else s.folded.add(id);
+    }
+    drawTree();
+    const after = $("node-" + target);
+    if (after && node) {
+      $("outline").scrollTop += after.getBoundingClientRect().top - top;
+      const dy = top - after.getBoundingClientRect().top;
+      if (dy && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        after.closest(".task-row, .task-path")?.animate(
+          [{ transform: `translateY(${dy}px)` }, { transform: "none" }], { duration: 160, easing: "ease-out" },
+        );
+      }
+    }
+    if (op === "reveal-path") $("treeHead").querySelector('[data-act="repack"]')?.focus({ preventScroll: true });
+    if (op === "repack") after?.focus({ preventScroll: true });
+  }
+
+
+  function openTask(id, evKey, tabName = "events", setFocus = false, browsing = false) {
     if (!s.map.has(id)) return;
     remember();
     const changedView = s.view !== "tasks";
@@ -2273,11 +2682,7 @@ const reader = (() => {
     s.tab = tabName;
     s.overview = false;
     s.list = false;
-    const ancestors = new Set();
-    for (let p = current().parent; p && !ancestors.has(p); p = s.map.get(p)?.parent) {
-      ancestors.add(p);
-      s.folded.delete(p);
-    }
+    prepareTree(id, browsing);
     if (evKey && source(eventOf(evKey))) s.open.add(evKey);
     if (changedView) draw();
     else {
@@ -2337,7 +2742,7 @@ const reader = (() => {
     s.channel = m.room.index;
     s.topics.set(s.channel, topicOf(m));
     s.feedFocus = m.id;
-    draw();
+    draw(id);
     const card = $("msg-" + id);
     if (card) card.scrollIntoView({ block: "center" });
     const selected = $("sourceList").querySelector(".chosen");
@@ -2365,16 +2770,15 @@ const reader = (() => {
     <div class="post-links">${links.map((e) => btn("jump:" + e.key, icon("turn") + html(s.map.get(e.owner).title), "text-btn related")).join("")}${threadBtn}</div>
   </article>`;
   }
-  function drawMessages() {
+  function drawMessages(target) {
+    unbindFlow();
     const room = activeRoom(),
       topics = room?.threads || [],
       n = s.topics.get(s.channel) || 0;
     const thread = topics[n - 1],
-      list = thread?.lines || room?.items || s.messages;
+      list = thread?.lines || (room?.items || s.messages).slice().reverse();
     const rooms = [...s.rooms.values()];
-    const key = positionKey();
-    const limit = Math.max(s.limits.get(key) || 100, list.findIndex((m) => m.id === s.feedFocus) + 1);
-    s.limits.set(key, limit);
+    const { start, end } = feedWindow(list, positionKey(), target);
     $("channels").innerHTML = `<div class="sources-head"><h1>消息来源</h1></div>
     <nav id="sourceList" class="scroller" aria-label="按群筛选">
     ${btn("channel:0", icon("chat") + "全部消息" + mono(s.messages.length), "all-sources" + (room ? "" : " chosen"), `aria-pressed="${!room}"`)}
@@ -2406,13 +2810,12 @@ const reader = (() => {
     <div class="row feed-options"><span class="meta">${list.length} 条原文</span>${room ? `<span class="desktop meta group-code">${html(room.id)}</span>` : ""}${selectTopic}
       ${thread ? btn("alltopics", icon("close"), "icon", 'aria-label="退出当前话题" title="退出当前话题"') : ""}
     </div></div>
-    <div id="feed" class="scroller" aria-label="消息原文">${
-      list
-        .slice(0, limit)
-        .map((m) => post(m, room, thread))
-        .join("") || '<p class="blank">暂无消息记录</p>'
-    }${list.length > limit ? btn("more", "继续加载", "flat load") : ""}</div>`;
-    $("feed").scrollTop = s.positions.get(positionKey()) || 0;
+    <div id="feed" class="scroller" aria-label="消息原文">
+      ${start ? btn("more", "查看更早的消息", "flat load") : ""}
+      ${list.slice(start, end).map((m) => post(m, room, thread)).join("") || '<p class="blank">暂无消息记录</p>'}
+      ${end < list.length ? btn("newer", "查看后续消息", "flat load") : ""}
+    </div>`;
+    bindFlow($("feed"), list, end === list.length);
   }
   function showOriginal(e) {
     const chars = Array.from(e.original || e.text || "");
@@ -2467,6 +2870,7 @@ const reader = (() => {
       ${isMsg ? btn("source:" + e.key, (open ? "收起原文" : "查看原文") + icon(open ? "up" : "down"), "text-btn", `aria-expanded="${open}" aria-controls="src-${e.key}"`) : ""}
       </div></div>
       <p class="entry-text">${html(e.text || "（无文本）")}</p>
+      ${isMsg && e.registered && e.time !== e.registered ? `<p class="meta registered">登记于 ${e.registered}</p>` : ""}
       ${e.event.supersedes ? `<p class="meta">更正自 ${html(e.event.supersedes)}</p>` : ""}
       ${isMsg ? "" : evidence(e)}
       ${
@@ -2499,7 +2903,9 @@ const reader = (() => {
             )
             .join("")
         : '<div class="blank">暂无关联会话</div>';
-    return `<div class="info">${t.goal ? `<section><h3>任务目标</h3><p>${html(t.goal)}</p></section>` : ""}
+    return `<div class="info">
+    <section><h3>任务编号</h3><div class="row"><code>${html(t.id)}</code>${ib("task-id", "copy", "复制任务编号")}</div></section>
+    ${t.goal ? `<section><h3>任务目标</h3><p>${html(t.goal)}</p></section>` : ""}
     ${t.acceptance ? `<section><h3>验收条件</h3><p>${html(t.acceptance)}</p></section>` : ""}
     ${t.parent ? `<section><h3>上级任务</h3>${btn("pick:" + t.parent, html(s.map.get(t.parent).title) + icon("arrow"), "link")}</section>` : ""}
     ${childrenHtml(t)}
@@ -2508,16 +2914,22 @@ const reader = (() => {
   }
   const command = () => taskCommand(state.project, s.task);
   function drawReader() {
+    unbindFlow();
     const t = current();
     if (!t) {
       $("reader").innerHTML = '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
       return;
     }
-    const path = t.parent
-      ? btn("pick:" + t.parent, html(s.map.get(t.parent).title), "crumb link")
-      : "顶层任务";
+    const ancestors = [...taskPath(s, t.id)].slice(1).reverse();
+    const crumbs = ancestors.map((id) =>
+      btn("pick:" + id, html(s.map.get(id).title), "link", `title="${html(s.map.get(id).title)}"`)
+    );
+    if (crumbs.length > 3) crumbs.splice(1, crumbs.length - 2, btn("ancestors", "…", "link", 'aria-label="所有上级任务"'));
+    const path = crumbs.join('<span class="slash">/</span>') || "顶层任务";
     $("reader").innerHTML = `<div class="reader-heading">
-    <div class="trail">${ib("close", "back", "返回任务列表", "mobile back")}${s.from === "messages" ? btn("view:messages", icon("back") + "返回消息", "text-btn to-feed") : path}<span class="slash">/</span>${mono(t.id)}
+    <div class="trail">${ib("close", "back", "返回任务列表", "mobile back")}
+      ${s.from === "messages" ? btn("view:messages", icon("back") + "返回消息", "text-btn to-feed") : ""}
+      <nav class="breadcrumbs" aria-label="上级任务">${path}</nav>
       <div class="row push desktop">${ib("wide", s.wide ? "shrink" : "expand", s.wide ? "恢复目录" : "展开阅读")}${ib("close", "close", "收起详情")}</div></div>
     <h2>${html(t.title)}</h2><div class="tabs" aria-label="任务详情">
       ${tab("tab:events", "事件记录", t.events.length, s.tab === "events")}
@@ -2526,7 +2938,8 @@ const reader = (() => {
       ${btn("copy", icon("copy") + '<span class="copylabel">复制提示词</span>', "flat copy-task", 'title="复制提示词" aria-label="复制提示词"')}
     </div></div><div class="scroller" id="paper">${paper(t)}</div>`;
     if ($("reader-notes")) notes($("reader-notes"), "task", t.id);
-    $("paper").scrollTop = s.scroll.get(t.id + "/" + s.tab) || 0;
+    if (s.tab === "events" && t.events.length) bindFlow($("paper"), t.events);
+    else $("paper").scrollTop = s.scroll.get(paperKey())?.top || 0;
   }
   function toggleSource(key, b) {
     const open = !s.open.has(key);
@@ -2677,17 +3090,22 @@ const reader = (() => {
     lastMenuFocus = $("pop").contains(b) ? menuTrigger : null;
     const [op, ...tail] = b.dataset.act.split(":");
     const id = tail.join(":");
-    if (!["project", "tools"].includes(op)) hideMenu();
+    if (!["project", "tools", "ancestors"].includes(op)) hideMenu();
     switch (op) {
       case "tools":
         menu(
           b,
-          btn("review", icon("review") + "复核与调试") +
+          btn("theme", appearance.themeLabel()) +
+            btn("review", icon("review") + "复核与调试") +
             btn("notes", icon("note") + "已存备注") +
             btn("sync", "刷新项目") +
             btn("exit", "退出登录"),
           keyboard,
         );
+        break;
+      case "theme":
+        appearance.toggleTheme();
+        lastMenuFocus?.focus({ preventScroll: true });
         break;
       case "sync":
       case "exit":
@@ -2716,9 +3134,13 @@ const reader = (() => {
           $("project").dispatchEvent(new Event("change"));
         }
         break;
+      case "latest":
+        toLatest();
+        break;
       case "more":
+      case "newer":
         remember();
-        s.limits.set(positionKey(), s.limits.get(positionKey()) + 100);
+        s.windows.get(positionKey())[op] = true;
         drawMessages();
         break;
       case "results": {
@@ -2757,17 +3179,11 @@ const reader = (() => {
         openTask(eventOf(id).owner, id);
         break;
       case "fold-all":
-      case "fold": {
-        remember();
-        if (op === "fold-all")
-          s.folded = parents().every((t) => s.folded.has(t.id))
-            ? new Set()
-            : new Set(parents().map((t) => t.id));
-        else if (s.folded.has(id)) s.folded.delete(id);
-        else s.folded.add(id);
-        drawTree();
+      case "fold":
+      case "reveal-path":
+      case "repack":
+        changeTree(op, id);
         break;
-      }
       case "close":
         goList();
         break;
@@ -2785,6 +3201,13 @@ const reader = (() => {
         break;
       case "source":
         toggleSource(id, b);
+        break;
+      case "ancestors":
+        menu(b, [...taskPath(s, s.task)].slice(1).reverse()
+          .map((key) => btn("pick:" + key, html(s.map.get(key).title))).join(""), keyboard);
+        break;
+      case "task-id":
+        copy(s.task, "已复制任务编号");
         break;
       case "copy":
         copy(command(), "已复制任务提示词");
@@ -2899,6 +3322,10 @@ const reader = (() => {
       return;
     }
     if (key === "Escape") {
+      if (s.view === "tasks" && s.treePreview && !s.wide) {
+        changeTree("repack");
+        return;
+      }
       if (s.view === "messages") {
         if (s.topics.get(s.channel)) changeSource(s.channel, 0);
         else switchView("tasks");
@@ -2922,18 +3349,14 @@ const reader = (() => {
     if (key === "ArrowUp" || key === "ArrowDown") {
       if (ev.target !== document.body && !$("outline").contains(ev.target)) return;
       const rows = Array.from($("outline").querySelectorAll('[data-act^="pick:"]'));
-      const active = ev.target.dataset.act;
-      const anchor =
-        active?.startsWith("pick:") || active?.startsWith("fold:")
-          ? active.slice(5)
-          : s.folded.has(current()?.parent)
-            ? current().parent
-            : s.task;
-      const index = rows.findIndex((a) => a.dataset.act === "pick:" + anchor);
+      const action = ev.target.dataset.act || "";
+      const selected = action.startsWith("pick:") || action.startsWith("fold:") ? action.slice(5) : s.task;
+      const visible = [...taskPath(s, selected)].find((id) => $("node-" + id));
+      const index = rows.findIndex((row) => row.dataset.act === "pick:" + visible);
       const next = rows[index + (key === "ArrowDown" ? 1 : -1)];
       if (next) {
         ev.preventDefault();
-        openTask(next.dataset.act.slice(5), null, "events", true);
+        openTask(next.dataset.act.slice(5), null, "events", true, true);
       }
     }
   });

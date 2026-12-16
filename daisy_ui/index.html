@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
     <title>Daisy · 项目工作台</title>
     <link rel="stylesheet" href="/ui/app.css" />
     <script defer src="/ui/app.js"></script>
@@ -47,10 +47,18 @@
             <div id="treeHead"></div>
             <nav id="outline" class="scroller" aria-label="任务目录"></nav>
           </aside>
+          <div id="board-split" class="pane-split" role="separator" tabindex="0"
+            aria-controls="catalog" aria-label="调整任务目录宽度" aria-orientation="vertical"
+            aria-valuemin="300" aria-valuenow="300" aria-valuemax="300"
+            title="拖动或按左右键调整宽度，双击或回车恢复默认"></div>
           <main id="reader" aria-label="阅读任务"></main>
         </div>
         <div id="mailbox" hidden>
           <aside id="channels" aria-label="消息来源"></aside>
+          <div id="mailbox-split" class="pane-split" role="separator" tabindex="0"
+            aria-controls="channels" aria-label="调整消息来源宽度" aria-orientation="vertical"
+            aria-valuemin="300" aria-valuenow="300" aria-valuemax="300"
+            title="拖动或按左右键调整宽度，双击或回车恢复默认"></div>
           <main id="inbox" aria-label="消息原文"></main>
         </div>
       </div>
