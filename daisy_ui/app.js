@@ -244,15 +244,12 @@ async function loadDisplayNames() {
 
 async function refresh({ observedDispatcher = null, followLatest = false, loadNames = false } = {}) {
   const stamp = ++state.clock;
-  // Read the revision first so changes committed during the snapshot are
-  // observed again on the next poll. On first login permissions come from the snapshot.
-  let dispatcher = observedDispatcher;
-  if (!dispatcher && state.dispatcher) dispatcher = await api(url("/dispatcher"));
-  if (stamp !== state.clock) return;
-  const revision = dispatcher?.revision ?? null;
   const data = await api(url("/snapshot"));
   if (stamp !== state.clock) return;
-  if (!dispatcher && data.permissions?.includes("read")) dispatcher = await api(url("/dispatcher"));
+  // Older servers omit the paired status. Only a pre-snapshot poll is a safe
+  // fallback revision, even if we need a later request to render the controls.
+  const paired = data.dispatcher ?? observedDispatcher;
+  const dispatcher = paired ?? (data.permissions?.includes("read") ? await api(url("/dispatcher")) : null);
   if (stamp !== state.clock) return;
   const enteringProject = !state.data;
   const oldSteps = steps();
@@ -261,7 +258,7 @@ async function refresh({ observedDispatcher = null, followLatest = false, loadNa
   state.data = data;
   if (Array.isArray(data.display_names)) state.displayNames = displayNameMap(data.display_names);
   state.dispatcher = dispatcher;
-  state.snapshotRevision = revision;
+  state.snapshotRevision = paired?.revision ?? null;
   renderDispatcher();
   rebuildIndex();
   if (enteringProject) $("tree-time").value = "latest";
@@ -1076,8 +1073,11 @@ function render(reveal = false) {
     : "消息 #" + sourceMessage(state.cursor)?.seq;
   const focused = document.activeElement;
   const focusedDialog = focused?.closest(".detail-dialog");
-  renderTree(reveal);
-  renderMessages(reveal);
+  // Opening the review workspace renders both panes with the current cursor.
+  if (!$("workspace").hidden) {
+    renderTree(reveal);
+    renderMessages(reveal);
+  }
   if ($("message-dialog").open) renderMessageDialog();
   if ($("task-dialog").open) renderTaskDialog();
   if (focusedDialog?.open && !focused.isConnected)
@@ -1751,7 +1751,10 @@ $("exit").onclick = () => {
 $("project").onchange = () => {
   state.project = $("project").value;
   resetView();
-  refresh({ loadNames: true }).catch((e) => notice(e.message, true));
+  const epoch = state.projectEpoch;
+  refresh({ loadNames: true }).catch((e) => {
+    if (epoch === state.projectEpoch) notice(e.message, true);
+  });
 };
 $("filter").oninput = () => renderTree(false);
 $("tree-time").onchange = () => {

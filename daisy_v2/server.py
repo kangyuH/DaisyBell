@@ -1,6 +1,7 @@
 """Daisy HTTP service. External agents use stateless Streamable HTTP MCP."""
 
 import argparse
+import gzip
 import hmac
 import json
 import logging
@@ -520,19 +521,24 @@ class Application:
             return self.store.human_write(resource, project, a, auth["actor"])
         if method != "GET" or "read" not in permissions:
             fail("forbidden", "read permission required", 403)
-        if len(parts) == 3 and resource == "dispatcher":
-            status = self.store.dispatcher(project)
+
+        def visible_dispatcher(status):
             status["can_write"] = "dispatcher" in permissions
             if not status["can_write"]:
                 status.pop("entries")
                 status.pop("runtime")
             return status
+
+        if len(parts) == 3 and resource == "dispatcher":
+            return visible_dispatcher(self.store.dispatcher(project))
+        if len(parts) == 3 and resource == "snapshot":
+            data = self.store.snapshot(project, include_dispatcher=True)
+            data["dispatcher"] = visible_dispatcher(data["dispatcher"])
+            return dict(data, permissions=permissions)
         if len(parts) == 3 and resource == "display-names":
             with self.store.connection() as db:
                 return {"entries": self.store.display_name_entries(db, project)}
         data = self.store.snapshot(project)
-        if len(parts) == 3 and resource == "snapshot":
-            return dict(data, permissions=permissions)
         if resource not in {"tasks", "messages", "batches", "runs", "events", "notes"}:
             fail("not_found", "unknown resource", 404)
         if len(parts) == 3:
@@ -569,6 +575,16 @@ class Application:
         fail("not_found", "resource not found", 404)
 
 
+def accepts_gzip(encodings):
+    for item in encodings.split(","):
+        match = re.fullmatch(
+            r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I
+        )
+        if match:
+            return match[1] is None or float(match[1]) > 0
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Daisy/2"
     protocol_version = "HTTP/1.1"
@@ -577,14 +593,23 @@ class Handler(BaseHTTPRequestHandler):
         # Do not log paths, bearer tokens, operator text or platform payloads.
         pass
 
-    def reply(self, status, body=None, ctype="application/json; charset=utf-8"):
+    def reply(self, status, body=None, ctype="application/json; charset=utf-8", *, compress=False):
         if body is None:
             raw = b""
         elif isinstance(body, bytes):
             raw = body
         else:
             raw = packed(body).encode()
+        use_gzip = compress and len(raw) >= 4096 and accepts_gzip(
+            ",".join(self.headers.get_all("Accept-Encoding", []))
+        )
+        if use_gzip:
+            raw = gzip.compress(raw, compresslevel=1)
         self.send_response(status)
+        if compress:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         self.send_header("Content-Type", ctype)
@@ -774,9 +799,10 @@ class Handler(BaseHTTPRequestHandler):
                 fail("invalid_input", "expected JSON object")
         if path == "/mcp":
             return self.mcp(auth, token, req)
-        return self.reply(
-            200, app.api(self.command, path[5:].strip("/").split("/"), auth, req)
-        )
+        parts = path[5:].strip("/").split("/")
+        result = app.api(self.command, parts, auth, req)
+        snapshot = self.command == "GET" and len(parts) == 3 and parts[2] == "snapshot"
+        return self.reply(200, result, compress=snapshot)
 
     def handle_method(self):
         try:
