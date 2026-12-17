@@ -1180,16 +1180,20 @@ class Store:
             now = self.clock()
             for action in actions:
                 ref, kind = action["ref"], action.get("kind")
-                if kind in {"reuse", "correct"}:
+                transfer = "supersedes" in action
+                if transfer and (kind != "create" or "event_id" in action or "parent_ref" in action):
+                    fail("invalid_action", "supersedes requires create with parent_id and no event_id or parent_ref")
+                if transfer or kind in {"reuse", "correct"}:
                     if run["reason"] != "rerun":
-                        fail("invalid_action", "reuse/correct requires a rerun")
+                        fail("invalid_action", "reusing or replacing an event requires a rerun")
+                    field = "supersedes" if transfer else "event_id"
                     prior = one(
                         db,
                         """SELECT e.* FROM events e
                         JOIN dispatch_actions a ON a.event_id=e.id AND a.kind!='reuse'
                         JOIN runs r ON r.id=a.run_id
                         WHERE e.id=? AND r.project=? AND r.batch_id=?""",
-                        (need(action.get("event_id"), "event_id"), project, bid),
+                        (need(action.get(field), field), project, bid),
                         "prior batch event",
                     )
                     if prior["id"] in prior_ids:
@@ -1199,7 +1203,9 @@ class Store:
                         "SELECT 1 FROM events WHERE supersedes=?", (prior["id"],)
                     ).fetchone():
                         fail("conflict", "event already superseded", 409)
-                    if kind == "reuse":
+                    if transfer and action.get("parent_id") != prior["task_id"]:
+                        fail("invalid_parent", "parent_id must own the superseded event")
+                    if transfer or kind == "reuse":
                         linked = {
                             s[0]
                             for s in db.execute(
@@ -1208,7 +1214,10 @@ class Store:
                             )
                         }
                         if linked != set(source_ids[ref]):
+                            if transfer:
+                                fail("invalid_sources", "superseded event sources differ")
                             fail("invalid_sources", "reused event sources differ")
+                    if kind == "reuse":
                         db.execute(
                             "INSERT INTO dispatch_actions VALUES(?,?,?,?,?,NULL)",
                             (project, rid, ref, kind, prior["id"]),
@@ -1272,8 +1281,10 @@ class Store:
                     "dispatch",
                     "dispatcher",
                     now,
-                    prior["id"] if kind == "correct" else None,
+                    prior["id"] if transfer or kind == "correct" else None,
                 )
+                if transfer:
+                    fragments.inherit(db, project, prior["id"], eid, tid, source_ids[ref])
                 db.execute(
                     "INSERT INTO dispatch_actions VALUES(?,?,?,?,?,?)",
                     (project, rid, ref, kind, eid, body),

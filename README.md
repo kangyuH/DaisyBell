@@ -71,6 +71,23 @@ Each action in `apply_decision` takes a `sources` array. Choose the first applic
 
 For repeated text, supply `start` as the zero-based Unicode code point offset of the excerpt or shared original. Each member's disposition lists all action refs that used it, once each. The service verifies exact matches and checks the resulting active ranges in the same transaction as the task changes. Only outputs of one rewrite group may share a range. Use distinct targets and submit all outputs together, including any exact excerpt within the group. If all outputs are exact excerpts, submit them separately with `extract`. Use `reuse` with the original event ID and unique source IDs to preserve existing fragments on a rerun. Work evidence can cite the same messages independently.
 
+On a rerun, move a misplaced request into a new child with one `create` action. Read the active event and its sources from the parent's `task_detail`. For example, if the event links a checklist and an instruction, submit both together in the decision.
+
+```json
+{
+  "actions": [
+    {"ref": "check", "kind": "create", "parent_id": "release", "supersedes": "event_1",
+     "title": "Check broken links", "body": "Report findings for each link.", "sources": ["m1", "m2"]}
+  ],
+  "dispositions": [
+    {"message_id": "m1", "actions": ["check"]},
+    {"message_id": "m2", "actions": ["check"]}
+  ]
+}
+```
+
+`supersedes` must identify an active dispatch event from this batch on `parent_id`. Supply its complete set of message IDs once each. The child inherits the event's exact ranges and shared rewrite groups. The original remains in the parent's history. Use `correct` with a task ID and version for an existing destination.
+
 The workbench's **拆分改写** view groups derived outputs with their original passage, targets and correction history. The service compares the outputs to the passage to identify actual rewrites. Simple excerpts stay out of the review list. Inspect conditions, negations and uncertainty when reviewing a split. Text matching alone cannot establish whether a split preserved the meaning.
 
 ### Reading a task timeline
@@ -286,7 +303,7 @@ Set `DAISY_CORE_PORT` to choose the host loopback port. For Feishu operations, u
 
 ```bash
 python3 -B -m unittest discover
-for scenario in create split rewrite negative confirm; do
+for scenario in create split rewrite negative confirm review; do
   PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --pi-prefix /opt/pi/deps --controlled-model --case "$scenario" || exit 1
 done
 PYTHONPATH=. python3 tests/daisy_agent/pi_profile_acceptance.py --node /opt/node/bin/node --pi-prefix /opt/pi/deps
@@ -297,7 +314,9 @@ PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --registry /private/
 python3 acceptance/replay_reference.py /path/to/private/reference-input
 ```
 
-The controlled Pi cases exercise the real SDK, MCP and SQLite with deterministic model responses. They cover creation, exact excerpts, a shared deadline with uncertainty, a reference and ambiguous follow-up, and three confirmations of one result. The checks compare task versions, evidence, assignment ranges and Developer MCP text. Run the same cases with a live registry to test model judgement with a live account.
+The controlled Pi cases exercise the real SDK, MCP and SQLite with deterministic model responses. They cover creation, exact excerpts, a shared deadline with uncertainty, a reference and ambiguous follow-up, and three confirmations of one result. The checks compare task versions, evidence, assignment ranges and Developer MCP text.
+
+The `review` case runs two batches in the same topic. A checklist link and a request for findings must create one child under the existing release task. A later progress report must update only that child. The check reads both original messages and the progress report through Developer MCP. Use `--registry /private/pi-default.json --case review` in place of the controlled model options to test how a live model classifies both batches.
 
 Older V3 ledgers remain readable with their original whole-message links. When replaying decisions as new submissions, replace overlapping whole-message claims in a separate reviewed input with the corresponding fragments. Keep the original projection intact.
 

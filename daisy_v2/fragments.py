@@ -83,11 +83,13 @@ class Attribution:
                ON b.message_id=m.id AND b.project=m.project WHERE b.batch_id=? AND m.project=?""",
             (batch, project)))
         self.groups = {}
+        self.touched = set()
 
     def add(self, action):
         ref, sources = action["ref"], action.get("sources")
         if not isinstance(sources, list) or not sources:
             invalid("each action needs a nonempty sources array")
+        reuse = action.get("kind") == "reuse"
         ids = {}
         for source in sources:
             if isinstance(source, str):
@@ -97,12 +99,15 @@ class Attribution:
             mid, mode = source.get("message_id"), source.get("mode")
             if not isinstance(mid, str) or mid not in self.messages:
                 invalid("source must be a member of this batch")
-            if action.get("kind") == "reuse":
+            if reuse or "supersedes" in action:
                 if set(source) != {"message_id", "mode"} or mode != "original" or mid in ids:
-                    invalid("reuse needs just the original unique message IDs")
+                    invalid("reuse and transfer need just the original unique message IDs")
             else:
                 self._part(ref, mid, mode, source)
             ids[mid] = None
+        # Include transfers even though they inherit groups instead of adding new ones.
+        if not reuse:
+            self.touched.update(ids)
         return list(ids)
 
     def _part(self, ref, mid, mode, source):
@@ -139,7 +144,6 @@ class Attribution:
 
     def save(self, db, results):
         targets = {row["ref"]: row for row in results}
-        touched = set()
         for label, parts in self.groups.items():
             first = parts[0]
             if isinstance(label, str):
@@ -157,8 +161,7 @@ class Attribution:
             db.executemany("INSERT INTO dispatch_fragments VALUES(?,?,?,?,?)", (
                 (targets[p.ref]["event_id"], gid, p.original_start, p.original_end, p.rewritten)
                 for p in parts))
-            touched.add(first.mid)
-        for mid in touched:
+        for mid in self.touched:
             self._check_active(db, mid)
 
     def _check_active(self, db, mid):
@@ -187,7 +190,7 @@ class Attribution:
 
 
 def inherit(db, project, prior, eid, tid, sources):
-    """Manual reassignment carries the exact same evidence, including shared ranges."""
+    """Reassignment carries the exact same evidence, including shared ranges."""
     fragments = read_fragments(db, project, prior)
     if not fragments:
         return sources

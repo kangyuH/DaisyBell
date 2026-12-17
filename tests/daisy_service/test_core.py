@@ -378,6 +378,39 @@ class DomainTest(unittest.TestCase):
             self.s.apply_decision(dec, c["session_token"])
         self.assertEqual([], self.s.snapshot("example")["tasks"])
 
+    def test_transfer_requires_rerun_and_complete_sources_even_for_legacy_events(self):
+        self.msg("m1")
+        batch = self.msg("m2", True)
+        first = self.claim(batch["run_id"])
+        self.read(first)
+        decision = self.decision(first)
+        create, = decision["actions"]
+        create["sources"] = ["m1", "m2"]
+        decision["dispositions"] = [dict(message_id=mid, actions=["a"]) for mid in create["sources"]]
+        with self.assertRaisesRegex(Problem, "requires a rerun"):
+            self.s.apply_decision(dict(decision, actions=[dict(create, supersedes="event")]), first["session_token"])
+        original, = self.s.apply_decision(decision, first["session_token"])["receipt"]["actions"]
+        with self.s.connection(True) as db:
+            # Simulate a pre-fragment ledger. Only the source links record ownership.
+            db.execute("DELETE FROM dispatch_fragments")
+            db.execute("DELETE FROM dispatch_source_groups")
+        rerun = self.s.rerun("example", dict(batch_id=batch["batch_id"], key="move",
+                                             instruction="Move the whole request"), "reviewer")
+        claim = self.claim(rerun["run_id"])
+        self.read(claim)
+        child = dict(create, parent_id=original["task_id"], supersedes=original["event_id"], title="Check")
+        partial = self.decision(claim, extra="m1")
+        partial["actions"] = [dict(child, sources=["m2"])]
+        before = self.s.snapshot("example")
+        with self.assertRaisesRegex(Problem, "sources differ"):
+            self.s.apply_decision(partial, claim["session_token"])
+        self.assertEqual(before, self.s.snapshot("example"))
+        full = dict(decision, run_id=claim["run_id"], actions=[child])
+        moved, = self.s.apply_decision(full, claim["session_token"])["receipt"]["actions"]
+        detail = self.s.read_session("task_detail", dict(project="example", task_id=moved["task_id"]),
+                                     claim["session_token"])
+        self.assertEqual(set(detail["events"][0]["sources"]), {"m1", "m2"})
+
     def test_rerun_and_human_correction(self):
         self.msg("m1")
         r = self.msg("m2", True)

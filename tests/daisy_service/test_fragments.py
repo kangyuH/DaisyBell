@@ -129,6 +129,43 @@ class FragmentTest(unittest.TestCase):
         self.assertEqual("A明天交", snap["fragments"][-1]["text"])
         self.assertEqual(5, len(snap["events"]))
 
+    def test_transfer_keeps_shared_group_and_exact_excerpts(self):
+        original = self.commit(follow("A", rewrite("A明天交"), extract("再核对", start=self.message.rindex("再核对"))),
+                               follow("B", rewrite("B明天交")))
+        a, b = [item["event_id"] for item in original["actions"]]
+        self.rerun()
+        move = dict(kind="create", ref="child", parent_id="A", supersedes=a,
+                    title="Review", body="Check again", sources=["m"])
+        keep = dict(kind="reuse", ref="keep", event_id=b, sources=["m"])
+        before = self.snapshot()
+        for actions, reason in (
+            ([dict(move, parent_id="B")], "parent_id"),
+            ([dict(move, parent_ref="keep")], "parent_ref"),
+            ([dict(move, event_id=b)], "event_id"),
+            ([dict(follow("C", "m"), supersedes=a)], "requires create"),
+            ([dict(move, sources=[extract("A")])], "unique message IDs"),
+            ([dict(move, sources=["m", "m"])], "unique message IDs"),
+            ([move, dict(keep, event_id=a)], "only once"),
+            ([move, keep, follow("C", extract("明天交"))], "overlapping"),
+        ):
+            with self.subTest(actions=actions), self.assertRaisesRegex(Problem, reason):
+                self.commit(*actions)
+            self.assertEqual(before, self.snapshot())
+
+        receipt = self.commit(move, keep)
+        child, reused = receipt["actions"]
+        self.assertEqual(reused["event_id"], b)
+        parts = self.snapshot()["fragments"]
+        inherited = [part for part in parts if part["event_id"] == child["event_id"]]
+        self.assertEqual(inherited, [dict(part, event_id=child["event_id"])
+                                     for part in before["fragments"] if part["event_id"] == a])
+        self.assertEqual(len(inherited), 2)
+        self.rerun()
+        with self.assertRaisesRegex(Problem, "already superseded"):
+            self.commit(move, keep)
+        with self.assertRaisesRegex(Problem, "overlapping"):
+            self.commit(follow("C", "m"))
+
     def test_legacy_whole_message_ownership_and_work_evidence(self):
         receipt = self.commit(follow("A", "m"))
         eid = receipt["actions"][0]["event_id"]
