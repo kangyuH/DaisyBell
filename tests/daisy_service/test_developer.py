@@ -134,13 +134,15 @@ class DeveloperTest(unittest.TestCase):
             original(db, project, snapshot)
         # Inject a real commit after snapshot has read tasks/events but before it reads their metadata.
         with patch.object(developer, "enrich_snapshot", side_effect=interleave):
-            older = self.store.snapshot("one")
+            older = self.store.snapshot("one", include_dispatcher=True)
+        self.assertEqual(older["dispatcher"]["revision"], before)
         after = self.store.dispatcher("one")["revision"]
         self.assertGreater(after, before)
         tid = writes[0]["task_id"]
         self.assertNotIn(tid, [t["id"] for t in older["tasks"]])
         self.assertFalse(older["events"])
-        current = self.store.snapshot("one")
+        current = self.store.snapshot("one", include_dispatcher=True)
+        self.assertEqual(current["dispatcher"]["revision"], after)
         child = next(t for t in current["tasks"] if t["id"] == tid)
         self.assertEqual(child["agent_sources"][0]["actor"], "alice")
         self.assertEqual(current["events"][0]["id"], writes[0]["event_id"])

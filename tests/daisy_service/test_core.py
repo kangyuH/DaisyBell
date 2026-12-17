@@ -1,6 +1,7 @@
 """Service contracts exercised with synthetic messages and ephemeral databases."""
 
 import concurrent.futures
+import gzip
 import json
 import tempfile
 import threading
@@ -697,12 +698,40 @@ class HttpTest(unittest.TestCase):
         reader = self.req(path, "human-for-test")
         self.assertNotIn("entries", reader)
         self.assertNotIn("runtime", reader)
+        for token in ("human-for-test", operator):
+            data = self.req("/api/projects/example/snapshot", token)
+            self.assertEqual(data["dispatcher"], self.req(path, token))
+            self.assertEqual(data["dispatcher"]["revision"], 0)
         message = {"chat_id": "room-a", "identity": "bot-a", "message_id": "test",
                    "text": "Request", "mentions": ["bot-a"]}
         rid = self.req("/api/events", "ingress-for-test", message)["run_id"]
         claim = self.daemon("queue_claim", entries=entries, product="primary", owner="worker", run_id=rid)
         self.assertEqual("review", claim["runtime"])
         self.assertIsNone(self.req(path, operator, {"runtime": None})["runtime"])
+
+    def test_snapshot_gzip_negotiation(self):
+        path = "/api/projects/example/snapshot"
+        token = "human-for-test"
+        self.req("/api/events", "ingress-for-test", {
+            "chat_id": "room-a", "identity": "bot-a", "message_id": "large",
+            "text": "History " * 1024,
+        })
+        expected = self.req(path, token)
+        for accept, compressed in [
+            ("br, gzip", True), ("GZip;q=0.5", True),
+            ("gzip;q=0, br", False), ("identity", False),
+        ]:
+            with self.subTest(accept=accept):
+                request = urllib.request.Request(self.base + path, headers={
+                    "Authorization": "Bearer " + token, "Accept-Encoding": accept,
+                })
+                with urllib.request.urlopen(request) as resp:
+                    self.assertEqual(resp.headers["Vary"], "Accept-Encoding")
+                    self.assertEqual(resp.headers["Cache-Control"], "no-store")
+                    self.assertEqual(resp.headers["Content-Encoding"], "gzip" if compressed else None)
+                    body = resp.read()
+                    self.assertEqual(len(body), int(resp.headers["Content-Length"]))
+                    self.assertEqual(json.loads(gzip.decompress(body) if compressed else body), expected)
 
     def test_dispatcher_settings_require_human_project_permission_and_debug(self):
         path = "/api/projects/example/dispatcher"

@@ -1528,7 +1528,7 @@ class Store:
             )
             return response
 
-    def snapshot(self, project):
+    def snapshot(self, project, *, include_dispatcher=False):
         from .developer import enrich_snapshot
 
         tables = (
@@ -1536,7 +1536,6 @@ class Store:
             "sources",
             "batches",
             "members",
-            "messages",
             "runs",
             "receipts",
             "notes",
@@ -1572,6 +1571,10 @@ class Store:
             data["fragments"] = fragments.read_fragments(db, project)
             data["events"] = snapshot_events(db, project)
             enrich_snapshot(db, project, data)
+            if include_dispatcher:
+                # Pin the polling revision to the same SQLite read view as the ledger.
+                settings = self.dispatcher_settings(db, project)
+                data["dispatcher"] = self.dispatcher_status(db, project, settings)
             return dict(data, project=project)
 
     def topic_args(self, project, token, bid):
