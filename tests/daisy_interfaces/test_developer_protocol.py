@@ -273,6 +273,70 @@ class DeveloperProtocolTests(unittest.TestCase):
         self.assertFalse(result["isError"], result)
         return result["structuredContent"]
 
+    def test_rerun_moves_the_whole_request_to_one_new_child(self):
+        project, parent = "permitted", "T-42"
+
+        def post(token, resource, **data):
+            req = Request(f"http://127.0.0.1:{self.http.server_port}/api/{resource}",
+                          data=json.dumps(data).encode(),
+                          headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            with urlopen(req, timeout=5) as response:
+                return json.load(response)
+
+        def call(token, name, **args):
+            result = self.result("tools/call", dict(name=name, arguments=dict(project=project, **args)), token=token)
+            self.assertFalse(result["isError"], result)
+            return result["structuredContent"]
+
+        def dispatch(batch, sources, **action):
+            rid = batch["run_id"]
+            claim = call("daemon", "queue_claim", run_id=rid, owner="test")
+            token = claim["session_token"]
+            if "supersedes" in action:
+                tools = self.result("tools/list", token=token)["tools"]
+                apply = next(t for t in tools if t["name"] == "apply_decision")
+                item = apply["inputSchema"]["properties"]["actions"]["items"]
+                self.assertEqual(item["properties"]["supersedes"]["type"], "string")
+            call(token, "batch_context", batch_id=batch["batch_id"])
+            decision = dict(run_id=rid, key="submit", actions=[dict(ref="a", sources=sources, **action)],
+                            dispositions=[dict(message_id=mid, actions=["a"]) for mid in sources])
+            receipt = call(token, "apply_decision", **decision)["receipt"]
+            self.assertEqual(call(token, "apply_decision", **decision)["receipt"], receipt)
+            call("daemon", "queue_finish", run_id=rid, lease_token=claim["lease_token"])
+            return receipt["actions"][0]
+
+        topic = dict(identity="bot", chat_id=project, topic_id="links", sender="member")
+        texts = ["https://example.org/broken-links", "请逐项核查清单里的失效链接，反馈核查结果。"]
+        post("ingress", "events", **topic, message_id="m1", text=texts[0])
+        batch = post("ingress", "events", **topic, message_id="m2", text=texts[1], mentions=["bot"])
+        mids = ["m1", "m2"]
+        old = dispatch(batch, mids, kind="follow", task_id=parent, version=1, body="Parent progress")
+        rerun = post("human", f"projects/{project}/reruns", batch_id=batch["batch_id"], key="reassign",
+                     instruction="新建子任务，转入清单和指令。")
+        moved = dispatch(rerun, mids, kind="create", parent_id=parent, title="失效链接核查",
+                         supersedes=old["event_id"], body="Separate review")
+        child = moved["task_id"]
+        snapshot = self.human("snapshot")
+        self.assertEqual([t["id"] for t in snapshot["tasks"] if t["parent_id"] == parent], [child])
+        links = [s["message_id"] for s in snapshot["sources"] if s["event_id"] == moved["event_id"]]
+        self.assertEqual(links, mids)
+        for view in (self.human(f"tasks/{child}"), self.detail(child)):
+            self.assertEqual(view["parent_id"], parent)
+            event, = view["events"]
+            self.assertEqual((event["id"], event["supersedes"]), (moved["event_id"], old["event_id"]))
+            self.assertEqual(event["sources"], mids)
+            self.assertEqual([m["text"] for m in event["messages"]], texts)
+
+        progress = post("ingress", "events", **topic, message_id="m3", text="已核查一半", mentions=["bot"])
+        dispatch(progress, ["m3"], kind="follow", task_id=child, version=1, body="Review in progress")
+        self.assertCountEqual([e["sources"] for e in self.detail(child)["events"]], [mids, ["m3"]])
+        for view in (self.human(f"tasks/{parent}"), self.detail(parent)):
+            self.assertEqual(view["events"], [])
+        prior, = self.detail(parent, include_history=True)["events"]
+        self.assertEqual(prior["sources"], mids)
+        self.assertEqual(prior["superseded_by"], moved["event_id"])
+        self.assertEqual(self.human("events/" + old["event_id"])["superseded_by"], moved["event_id"])
+
     def test_split_outputs_keep_one_reply_target_and_only_show_selected_text(self):
         raw = "A 今天提交，B 明天复核，A 交两份"
         a, b = self.split(raw, [dict(mode="extract", text="A 交两份"), dict(mode="extract", text="A 今天提交")],

@@ -24,6 +24,12 @@ PROJECT = "synthetic"
 
 
 def scenario(case):
+    if case == "review":
+        tasks = [{"id": "release", "title": "发布示例站点"}]
+        knowledge = "本话题讨论示例站点发布前的准备工作。"
+        messages = [("m1", "失效链接清单 https://example.org/checklist"),
+                    ("m2", "请逐项核查清单里的失效链接，反馈核查结果。")]
+        return tasks, knowledge, messages
     if case != "create":
         tasks = [
             {"id":"periods","title":"各期盘点交付"},
@@ -73,7 +79,15 @@ def expected_sources(case, messages):
     return {}
 
 
-def controlled_decision(case, messages):
+def controlled_decision(case, messages, child_id=None):
+    if case == "review":
+        action = dict(ref="review", sources=[mid for mid, _ in messages])
+        if child_id:
+            action.update(kind="follow", task_id=child_id, version=1, body="已核查一半。")
+        else:
+            action.update(kind="create", parent_id="release", title="失效链接核查",
+                          body="逐项核查清单中的失效链接并反馈结果。")
+        return dict(actions=[action], dispositions=[dict(message_id=mid, actions=["review"]) for mid, _ in messages])
     if case == "create":
         return dict(actions=[dict(ref="check", kind="create", title="清点样品盒", body="需要完成样品盒清点。",
                                   sources=["synthetic-source"])],
@@ -97,11 +111,18 @@ def controlled_decision(case, messages):
     return dict(actions=actions, dispositions=dispositions)
 
 
-def verify(case, db, snapshot, receipt, messages, developer):
+def verify(case, db, snapshot, receipt, messages, developer, child_id=None):
     actions = receipt["actions"]
     expected = expected_sources(case, messages)
     versions = {task["id"]: task["version"] for task in snapshot["tasks"]}
-    if expected:
+    if case == "review":
+        action, = actions
+        assert action["kind"] == ("follow" if child_id else "create"), actions
+        child = child_id or action["task_id"]
+        assert action["task_id"] == child and child != "release", actions
+        assert versions == {"release": 1, child: 2 if child_id else 1}, versions
+        assert next(t for t in snapshot["tasks"] if t["id"] == child)["parent_id"] == "release"
+    elif expected:
         assert len(actions) == len(expected) and {a["task_id"] for a in actions} == set(expected), actions
         assert all(a["kind"] == "follow" for a in actions), actions
         assert versions == {tid: 1 + (tid in expected) for tid in ("periods", "standards", "p6", "form")}, versions
@@ -122,13 +143,15 @@ def verify(case, db, snapshot, receipt, messages, developer):
         if case == "split":
             assert {"p6": "托盘", "form": "复核人"}[tid] in owner["body"], owner["body"]
         detail = developer.call("task_detail", project=PROJECT, task_id=tid)
-        event, = detail["events"]
-        assert event["id"] == eid
+        assert len(detail["events"]) == (2 if child_id else 1)
+        event, = (e for e in detail["events"] if e["id"] == eid)
         shown = {msg["id"]: msg["text"] for msg in event["messages"]}
         assert event["body"] == "\n".join(shown.values())
         assert all("original_text" not in msg for msg in event["messages"])
         assert set(event["sources"]) == set(shown) == set(expected.get(tid, originals)), event
         assert {link["message_id"] for link in snapshot["sources"] if link["event_id"] == eid} == set(shown)
+        if case == "review":
+            assert shown == originals and all(m["source_type"] == "original" for m in event["messages"]), event
         if expected and case != "rewrite":
             for mid, text in expected[tid].items():
                 # A model may include edge punctuation or the introductory request.
@@ -169,6 +192,8 @@ def run(args):
     case, controlled = args.case, args.controlled_model
     tasks, knowledge, messages = scenario(case)
     initial = {"seed_tasks":tasks,"knowledge":knowledge,"messages":messages}
+    if case == "review":
+        initial["progress"] = [("m3", "已核查一半。")]
     digest = hashlib.sha256(json.dumps(initial,sort_keys=True).encode()).hexdigest()
     ingress,token,reader = (secrets.token_urlsafe(24) for _ in range(3))
     with tempfile.TemporaryDirectory(prefix="daisy-native-test-") as work:
@@ -189,7 +214,9 @@ def run(args):
                 tools.append(name)
                 return response
             http.app.call=audit
-            try:
+
+            def dispatch(messages, child_id=None):
+                tools.clear()
                 for i,(mid,text) in enumerate(messages):
                     event={"identity":"fixture","chat_id":"test-chat","topic_id":"topic",
                         "message_id":mid,"mentions":["test-bot"] if i==len(messages)-1 else [],"text":text}
@@ -202,7 +229,7 @@ def run(args):
                 if controlled:
                     registry = Path(work) / "registry.json"
                     fixture = Path(work) / "profile.json"
-                    fixture.write_text(json.dumps({"decision":controlled_decision(case, messages),
+                    fixture.write_text(json.dumps({"decision":controlled_decision(case, messages, child_id),
                                                    "gateway":args.gateway,"maxTokens":args.max_tokens}))
                     command = [str(Path(args.node).resolve()),
                                str(products.SKILL.parents[2]/"pi"/"session.mjs"),
@@ -226,7 +253,7 @@ def run(args):
                 developer.connect()
                 snapshot = http.app.store.snapshot(PROJECT)
                 with http.app.store.connection() as db:
-                    evidence = verify(case, db, snapshot, receipt, messages, developer)
+                    evidence = verify(case, db, snapshot, receipt, messages, developer, child_id)
                 attempts=[a for a in snapshot["attempts"] if a["run_id"]==run_id]
                 assert len(attempts)==1
                 attempt=attempts[0]
@@ -238,6 +265,12 @@ def run(args):
                     "case":case,"initial_state_sha256":digest,"result":"passed","events":len(evidence),
                     "sources":sum(len(a["sources"]) for a in evidence),"dispositions":len(receipt["dispositions"]),
                     "evidence":evidence,"run_id":run_id,"session_id":attempt["session_id"],"tools":tools},ensure_ascii=False))
+                return receipt
+
+            try:
+                receipt = dispatch(messages)
+                if case == "review":
+                    dispatch(initial["progress"], receipt["actions"][0]["task_id"])
             finally:
                 http.shutdown()
                 thread.join()
@@ -252,7 +285,7 @@ if __name__=="__main__":
     p.add_argument("--pi-prefix",type=Path)
     p.add_argument("--gateway",action="store_true")
     p.add_argument("--max-tokens",type=int,default=4096)
-    p.add_argument("--case",choices=["create","split","rewrite","negative","confirm"],default="create")
+    p.add_argument("--case",choices=["create","split","rewrite","negative","confirm","review"],default="create")
     p.add_argument("--remote-skill", action="store_true")
     p.add_argument("--timeout",type=float,default=160)
     args=p.parse_args()

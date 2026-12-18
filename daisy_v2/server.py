@@ -33,7 +33,7 @@ SOURCE_START = {
 }
 DISPATCH_SOURCE = {
     "oneOf": [
-        {**STRING, "description": "A whole member ID, or an existing source ID for reuse."},
+        {**STRING, "description": "A whole member ID, or an existing source ID for reuse or transfer."},
         {
             "type": "object", "additionalProperties": False,
             "properties": {"message_id": STRING, "mode": {"enum": ["original"]}},
@@ -67,6 +67,10 @@ ACTION = {
         "status": STRING,
         "parent_ref": STRING,
         "event_id": STRING,
+        "supersedes": {
+            **STRING,
+            "description": "Rerun create only. Active batch event ID on parent_id to move intact to this new child.",
+        },
     },
     "required": ["ref", "kind", "sources"],
 }
@@ -262,6 +266,8 @@ TOOLS = {
         "a shared instruction. Give each output the same local group and exact original plus its own text. "
         "For create supply title and optional parent_id/parent_ref. For follow supply task_id and version. "
         "On rerun, reuse an existing event with event_id or correct it using target task_id/version and original event_id. "
+        "To move an entire event into a new child on rerun, use one create with parent_id, supersedes "
+        "and all original source IDs exactly once. It inherits the existing ranges and rewrites. "
         "Each member must declare its linked refs or a nonempty noop reason.",
         "run_id key actions dispositions",
         run_id=STRING,
