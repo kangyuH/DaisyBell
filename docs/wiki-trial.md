@@ -42,7 +42,13 @@ In S03, A read a request for the third column's allowed values as consultation b
 
 S07 illustrates a limit of using only the current evidence. The goal arrived after the implementation requests. It explained their purpose without assigning a new result. The guide did not recover a three-level hierarchy. The alert was tentative and its trigger remained open, so both placements were allowed by the review criteria.
 
-This public report covers fictional inputs only. The private evaluation uses a separate review record. Keep the general Skill as the default. A claim about grouping on unseen conversations requires independent evidence from those conversations.
+## Held-out decision
+
+The separate blind evaluation stopped at its first pair. Both arms created an extra task before a condition for help was met under the criteria fixed before the run. The operator completed that pair, kept both outcomes and stopped without changing instructions or rerunning the case. No eligible grouping comparison on unseen work was established. The general Skill remains the default and has the same known failure mode. The [supplement](../acceptance/periodic.md) is available for experiments only.
+
+A **fictional illustration** of the ambiguity is “Please look at improving the print preview. The designer owns the change. Just help if the designer asks.” The first sentence can sound like a request for a separate investigation. Under the last sentence, the editor has no current obligation to produce a plan. A concrete second request such as “Send the designer the two failed proofs today” would give the editor an immediate result of their own. A future frozen comparison can separate these readings.
+
+All examples and the detailed measurements here are synthetic. Original held-out messages, Wiki pages, receipts, separate counts and the reviewer's reasoning remain private.
 
 ## Trial setup
 
