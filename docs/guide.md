@@ -17,7 +17,7 @@ Daisy receives Feishu events, seals pending messages into batches and maintains 
 | `daisy_ui` | Task tree, linked sources, run history, annotations, corrections and reruns | Corrections append to the ledger. Reruns keep the original batch and create another request. |
 | `daisy_agent.daemon` | Polling the designated project queue, local capacity, renewals, retries and confirmation | If a process dies after committing, the next owner reads the receipt and completes the queue item. |
 | Native adapters | Start the chosen native product with a scoped workspace, skill and remote tools | Cursor CLI uses its own account. Pi uses its pinned SDK and a private agent profile. The product owns its model/tool loop. |
-| Dispatcher skill and project knowledge | Common processing procedure and independently supplied versioned business rules | The agent reads the full batch and current task tree, submits source-backed actions or a reason for each no-op. |
+| Dispatcher skill and project knowledge | Common processing procedure and independently supplied project knowledge | Read all batch messages. Use the pinned Wiki and task candidates when bound, or the existing knowledge and full tree. Submit sourced actions or a reason for each no-op. |
 
 The historical exporter and isolated reference store in `tools/` support offline verification. Live service requests run through `daisy_v2/`.
 
@@ -62,6 +62,8 @@ The converter checks event attribution, receipt coverage, source links, task his
 Start the new service on the verified V3 file. Check reads and permissions before resuming writes. Keep old binaries away from the new ledger, including during recovery drills. Before resuming writes, recovery can use the old service with its own ledger. After writes resume, preserve the V3 ledger and recover with a compatible version.
 
 ### Dispatching a message to tasks
+
+See [Dispatch from a reviewed Wiki release](wiki-dispatch.md) to configure the represented user, bind a publication and find the same task by delivery period or domain.
 
 Identify each independent change in the current batch before choosing a task. A reference to an earlier plan does not change the task that produced it. Combine confirmations of one result in a single action with multiple sources. When a change remains unclear, record the reason in that member's `noop`.
 

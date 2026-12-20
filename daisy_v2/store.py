@@ -11,8 +11,8 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from . import fragments
-from .events import DISPATCHER_EVENTS, EVENT_SCHEMA, snapshot_events
+from . import classification, fragments, wiki
+from .events import DISPATCHER_EVENTS, DISPATCHER_HISTORY, EVENT_SCHEMA, snapshot_events
 
 
 class Problem(Exception):
@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,project TEXT NOT NULL,batch_
  state TEXT NOT NULL DEFAULT 'ready',owner TEXT,daemon TEXT,lease_hash TEXT,session_hash TEXT,
  expires_at REAL,attempts INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL,updated REAL NOT NULL,error TEXT,
  knowledge TEXT,knowledge_version TEXT,started REAL,UNIQUE(project,request_key));
+CREATE TABLE IF NOT EXISTS run_users(
+ run_id TEXT PRIMARY KEY REFERENCES runs(id), user_id TEXT NOT NULL, name TEXT);
 CREATE INDEX IF NOT EXISTS candidate ON runs(project,queue,state);
 CREATE INDEX IF NOT EXISTS session_key ON runs(session_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS first_run ON runs(batch_id) WHERE reason='mention';
@@ -166,7 +168,7 @@ CREATE TABLE IF NOT EXISTS delivery_files(
  PRIMARY KEY(delivery_id,slot));
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
-""" + fragments.SCHEMA + OUTBOX_SCHEMA + "\nPRAGMA user_version=3;\n"
+""" + fragments.SCHEMA + OUTBOX_SCHEMA + wiki.SCHEMA + classification.SCHEMA + "\nPRAGMA user_version=3;\n"
 
 
 # The workbench polls this per-project counter. Update it in the same transaction
@@ -217,10 +219,21 @@ class Store:
             raise ValueError("invalid lease_seconds")
         # Advisory UI cache only. Each claim must supply its own capabilities.
         self._entry_reports = {}
+        self.wiki_releases = {}
+        self.represented_users = {}
         self._entry_lock = threading.Lock()
         self._entry_ttl = max(30, 2 * self.lease_seconds)
         bindings = []
         for project, config in projects.items():
+            if "wiki" in config and "represented_user" not in config:
+                raise ValueError("Wiki dispatch requires a represented_user")
+            if "represented_user" in config:
+                user = config["represented_user"]
+                if (not isinstance(user, dict) or "id" not in user or user.keys() - {"id", "name"}
+                        or not all(isinstance(v, str) and v.strip() and v == v.strip()
+                                   and v.isprintable() and len(v) <= 256 for v in user.values())):
+                    raise ValueError("represented_user needs an id and optional display name")
+                self.represented_users[project] = dict(user)
             for b in config.get("bindings", [config]):
                 bindings.append((b["identity"], b["chat_id"], project, b))
         if len({x[:2] for x in bindings}) != len(bindings):
@@ -246,6 +259,9 @@ class Store:
             db.execute("""INSERT OR IGNORE INTO platform_messages(project,identity,platform_id,canonical_id)
                 SELECT project,identity,id,id FROM messages ORDER BY seq""")
             for project, config in projects.items():
+                if "wiki" in config:
+                    wiki.check_time_zone(config.get("time_zone", "UTC"))
+                    self.wiki_releases[project] = wiki.install(db, project, config["wiki"])
                 if db.execute(
                     "SELECT 1 FROM seed_init WHERE project=?", (project,)
                 ).fetchone():
@@ -811,6 +827,17 @@ class Store:
                 )
                 lease, session = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 config = self.projects[project]
+                context = config.get("knowledge", "")
+                version = str(config.get("knowledge_version", "1"))
+                # Neither retries nor a changed trigger binding can change the person represented.
+                if run["knowledge"] is None and project in self.represented_users:
+                    user = self.represented_users[project]
+                    db.execute("INSERT INTO run_users VALUES(?,?,?)", (rid, user["id"], user.get("name")))
+                if project in self.wiki_releases and run["knowledge"] is None:
+                    library, number = self.wiki_releases[project]
+                    db.execute("INSERT INTO run_wiki VALUES(?,?,?,?)", (rid, project, library, number))
+                    context = {"time_zone": config.get("time_zone", "UTC")}
+                    version = f"{library}@{number}"
                 db.execute(
                     """UPDATE runs SET state='leased',owner=?,daemon=?,lease_hash=?,session_hash=?,
                  expires_at=?,attempts=attempts+1,updated=?,started=coalesce(started,?),knowledge=coalesce(knowledge,?),knowledge_version=coalesce(knowledge_version,?)
@@ -823,8 +850,8 @@ class Store:
                         now + self.lease_seconds,
                         now,
                         now,
-                        packed(config.get("knowledge", "")),
-                        str(config.get("knowledge_version", "1")),
+                        packed(context),
+                        version,
                         rid,
                     ),
                 )
@@ -912,7 +939,8 @@ class Store:
     def find_session(self, token):
         with self.connection() as db:
             row = db.execute(
-                "SELECT project,id FROM runs WHERE session_hash=? AND state='leased' AND expires_at>?",
+                """SELECT project,id,EXISTS(SELECT 1 FROM run_wiki WHERE run_id=runs.id) AS has_wiki
+                   FROM runs WHERE session_hash=? AND state='leased' AND expires_at>?""",
                 (digest(token), self.clock()),
             ).fetchone()
             return dict(row) if row else None
@@ -965,6 +993,29 @@ class Store:
                     row["reply_to_task_id"] = reply_tasks[row["id"]]
         return messages
 
+    @staticmethod
+    def enrich_runs(db, project, runs):
+        targets = {r["id"]: r for r in runs}
+        if not targets:
+            return
+        sql = """SELECT r.id,u.user_id,u.name,w.library,w.version
+                 FROM runs r LEFT JOIN run_users u ON u.run_id=r.id
+                 LEFT JOIN run_wiki w ON w.run_id=r.id WHERE r.project=?"""
+        params = [project]
+        if len(runs) == 1:
+            sql += " AND r.id=?"
+            params.append(runs[0]["id"])
+        for rid, user_id, name, library, version in db.execute(sql, params):
+            run = targets.get(rid)
+            if run is None:
+                continue
+            if user_id:
+                run["represented_user"] = {"id": user_id}
+                if name:
+                    run["represented_user"]["name"] = name
+            if library:
+                run["wiki"] = dict(library=library, version=version)
+
     def read_session(self, name, a, token):
         project = a["project"]
         with self.connection(name == "batch_context") as db:
@@ -973,14 +1024,26 @@ class Store:
             if a.get("batch_id", bid) != bid or a.get("run_id", rid) != rid:
                 fail("forbidden", "outside assigned batch or run", 403)
             if name == "project_context":
-                return {
+                context = {
                     "project": project,
                     "knowledge": json.loads(run["knowledge"]),
                     "knowledge_version": run["knowledge_version"],
                 }
+                if wiki.pinned(db, project, rid):
+                    context["wiki"] = wiki.lookup(db, project, rid)
+                    hints = classification.candidates(db, project, run, {"limit": 8})
+                    context["candidates"] = dict(hints, complete=hints["next_offset"] is None)
+                return context
+            if name == "wiki_lookup":
+                return wiki.lookup(db, project, rid, node_id=a.get("node_id"),
+                                   query=a.get("query"), offset=a.get("offset", 0))
+            if name == "task_candidates":
+                return classification.candidates(db, project, run, a)
             if name == "run_context":
+                public = self.public_run(run)
+                self.enrich_runs(db, project, [public])
                 return dict(
-                    self.public_run(run),
+                    public,
                     run_id=rid,
                     previous_receipt=self.receipt(db, run["previous_run_id"]),
                 )
@@ -1005,9 +1068,12 @@ class Store:
                     "INSERT OR IGNORE INTO read_members VALUES(?,?)",
                     ((digest(token), m["id"]) for m in rows[:limit]),
                 )
+                messages = self.enrich_messages(db, rows[:limit])
+                if wiki.pinned(db, project, rid):
+                    wiki.add_sent_at(messages, json.loads(run["knowledge"])["time_zone"])
                 return {
                     "batch_id": bid,
-                    "messages": self.enrich_messages(db, rows[:limit]),
+                    "messages": messages,
                     "next_offset": offset + limit if len(rows) > limit else None,
                 }
             if name == "task_tree":
@@ -1019,7 +1085,7 @@ class Store:
                     )
                 }
             if name == "task_detail":
-                return self.task_detail(db, project, need(a.get("task_id"), "task_id"))
+                return self.task_detail(db, project, need(a.get("task_id"), "task_id"), a.get("limit"))
             if name == "message_context":
                 batch = one(
                     db,
@@ -1075,15 +1141,19 @@ class Store:
             fail("unknown_tool", "unknown session tool", 404)
 
     @staticmethod
-    def task_detail(db, project, tid):
+    def task_detail(db, project, tid, limit=None):
         task = one(
             db, "SELECT * FROM tasks WHERE project=? AND id=?", (project, tid), "task"
         )
-        events = allrows(
-            db,
-            DISPATCHER_EVENTS,
-            (project, tid),
-        )
+        if limit is None:
+            events = allrows(db, DISPATCHER_EVENTS, (project, tid))
+        else:
+            if type(limit) is not int or not 1 <= limit <= 50:
+                fail("invalid_input", "use a task event limit between 1 and 50")
+            rows = allrows(db, DISPATCHER_HISTORY + " ORDER BY e.seq DESC LIMIT ?",
+                           (project, tid, limit + 1))
+            events = list(reversed(rows[:limit]))
+            task["has_earlier_events"] = len(rows) > limit
         for ev in events:
             if not ev["superseded_by"]:
                 del ev["superseded_by"]
@@ -1100,6 +1170,7 @@ class Store:
                     "SELECT message_id FROM sources WHERE event_id=?", (ev["id"],)
                 )
             ]
+        classification.enrich(db, project, [task])
         return dict(task, events=events)
 
     def apply_decision(self, a, token):
@@ -1298,6 +1369,7 @@ class Store:
                     {"ref": ref, "kind": kind, "task_id": tid, "event_id": eid}
                 )
             attribution.save(db, resulting)
+            classification.save(db, project, rid, actions, resulting)
             if run["expires_at"] <= self.clock():
                 fail("lease_lost", "lease expired during this submission", 409)
             receipt = {
@@ -1579,14 +1651,23 @@ class Store:
             )
             data["receipts"] = [json.loads(r["payload"]) for r in data["receipts"]]
             data["runs"] = [self.public_run(r) for r in data["runs"]]
+            self.enrich_runs(db, project, data["runs"])
             data["fragments"] = fragments.read_fragments(db, project)
             data["events"] = snapshot_events(db, project)
             enrich_snapshot(db, project, data)
+            classification.enrich(db, project, data["tasks"])
+            pages = classification.referenced_pages(db, project)
+            if pages:
+                data["knowledge_pages"] = pages
             if include_dispatcher:
                 # Pin the polling revision to the same SQLite read view as the ledger.
                 settings = self.dispatcher_settings(db, project)
                 data["dispatcher"] = self.dispatcher_status(db, project, settings)
             return dict(data, project=project)
+
+    def historical_wiki(self, project, rid, node_id=None, offset=0):
+        with self.connection() as db:
+            return wiki.lookup(db, project, rid, node_id=node_id, offset=offset)
 
     def topic_args(self, project, token, bid):
         with self.connection() as db:

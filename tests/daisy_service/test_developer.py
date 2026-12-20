@@ -4,10 +4,11 @@ import concurrent.futures
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from daisy_v2 import developer
+from daisy_v2 import classification, developer, wiki
 from daisy_v2.store import SCHEMA, Problem, Store
 
 
@@ -48,7 +49,7 @@ class DeveloperTest(unittest.TestCase):
 
     def test_opening_pre_v3_database_requires_offline_migration(self):
         old = self.path.parent / "before-developer.sqlite3"
-        with sqlite3.connect(old) as db:
+        with closing(sqlite3.connect(old)) as db:
             db.executescript("""
                 CREATE TABLE tasks(id TEXT,project TEXT,title TEXT,parent_id TEXT,version INTEGER,status TEXT,
                     PRIMARY KEY(project,id));
@@ -64,6 +65,18 @@ class DeveloperTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "migrat"):
             Store(old, self.projects)
         self.assertEqual(old.read_bytes(), original)
+
+    def test_pre_wiki_v3_search_retains_existing_unclassified_tasks(self):
+        path = self.path.parent / "existing-v3.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(SCHEMA.replace(wiki.SCHEMA, "").replace(classification.SCHEMA, ""))
+            db.execute("INSERT INTO tasks VALUES('untagged','one','Earlier work',NULL,1,'open')")
+            db.commit()
+        self.store = Store(path, self.projects)
+        rows = self.call("search_tasks", {"query": "Earlier"})["tasks"]
+        self.assertEqual([row["id"] for row in rows], ["untagged"])
+        self.assertNotIn("knowledge_nodes", rows[0])
+        self.assertEqual(self.call("search_tasks", {"library": "atlas", "node_id": "read"})["tasks"], [])
 
     def test_work_records_preserve_kind_body_session_and_message_evidence(self):
         self.store.ingest(dict(chat_id="room-one", identity="bot-one", message_id="m1", text="Count the trays"), ["one"])

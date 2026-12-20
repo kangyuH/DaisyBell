@@ -66,6 +66,13 @@ ACTION = {
         "parent_id": {"type": ["string", "null"]},
         "status": STRING,
         "parent_ref": STRING,
+        "knowledge_ids": {**STRINGS, "maxItems": 12, "uniqueItems": True,
+                          "description": "Pages describing the actual domains of this result."},
+        "wiki_refs": {**STRINGS, "maxItems": 12, "uniqueItems": True,
+                      "description": "Pages in this Wiki release used as evidence for the decision."},
+        "delivery_period": {**STRING, "description": "Business period or edition only. Omit when absent. A deadline alone is insufficient."},
+        "basis": {**STRING, "description": "Brief factual scope and acceptance criterion for review."},
+        "knowledge_gap": {**STRING, "description": "Unresolved term or boundary for human review."},
         "event_id": STRING,
         "supersedes": {
             **STRING,
@@ -227,23 +234,36 @@ TOOLS = {
     ),
     "run_context": spec(
         "dispatcher",
-        "Read invocation, operator request and previous receipt.",
+        "Read invocation, represented user if configured, operator request and previous receipt.",
         "run_id",
         run_id=STRING,
     ),
     "project_context": spec(
         "dispatcher",
-        "Read the versioned project knowledge for this processing request.",
+        "Read versioned project knowledge or a pinned Wiki directory and initial task candidates.",
         "",
+    ),
+    "wiki_lookup": spec(
+        "dispatcher",
+        "Search this run's pinned Wiki by term or alias (query), read a page (node_id), "
+        "or page through its directory. Follow next_offset when needed.",
+        "", query=STRING, node_id=STRING, offset=INTEGER,
+    ),
+    "task_candidates": spec(
+        "dispatcher",
+        "Find candidate tasks in a Wiki project. Optional filters intersect: title or event text "
+        "(query), knowledge node (node_id), delivery period or edition (delivery_period). "
+        "Reply then topic matches first. Follow next_offset. At most 20.",
+        "", query=STRING, node_id=STRING, delivery_period=STRING, limit=INTEGER, offset=INTEGER,
     ),
     "task_tree": spec(
         "dispatcher", "Read tasks, hierarchy and optimistic concurrency versions.", ""
     ),
     "task_detail": spec(
         "dispatcher",
-        "Read task, event history and supporting message source IDs.",
+        "Read task and supporting source IDs. Optional limit returns the last 1–50 events.",
         "task_id",
-        task_id=STRING,
+        task_id=STRING, limit=INTEGER,
     ),
     "message_context": spec(
         "dispatcher",
@@ -299,8 +319,9 @@ EVIDENCE = {
 }
 DEVELOPER_TOOLS = {
     "search_tasks": spec(
-        "developer", "Find project tasks by title or by native source agent and session.", "",
+        "developer", "Find tasks by title, library + node_id, delivery_period, or native source and session.", "",
         query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
+        library=STRING, node_id=STRING, delivery_period=STRING,
     ),
     "task_detail": spec(
         "developer", "Read current task events. Dispatch messages show task-specific text. "
@@ -413,6 +434,7 @@ class Application:
             "role": "dispatcher",
             "actor": "dispatcher",
             "projects": [sess["project"]],
+            "has_wiki": bool(sess["has_wiki"]),
         }
 
     @staticmethod
@@ -490,6 +512,8 @@ class Application:
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
         if name == "topic_history":
+            if not self.config.get("platform_history", True):
+                fail("integration_unavailable", "platform history disabled", 403)
             data = self.store.topic_args(project, token, args["batch_id"])
             return self.gateway_call(
                 "history", dict(**data, page_token=args.get("page_token"))
@@ -535,6 +559,12 @@ class Application:
                 status.pop("runtime")
             return status
 
+        if resource == "runs" and len(parts) in (5, 6, 7) and parts[4] == "wiki":
+            node = parts[5] if len(parts) > 5 and parts[5] != "$directory" else None
+            if len(parts) == 7 and (len(parts[6]) > 10 or not parts[6].isdecimal()):
+                fail("invalid_input", "invalid Wiki page offset")
+            offset = int(parts[6]) if len(parts) == 7 else 0
+            return self.store.historical_wiki(project, parts[3], node, offset)
         if len(parts) == 3 and resource == "dispatcher":
             return visible_dispatcher(self.store.dispatcher(project))
         if len(parts) == 3 and resource == "snapshot":
@@ -673,6 +703,9 @@ class Handler(BaseHTTPRequestHandler):
                     dict(name=n, **tool)
                     for n, (roles, tool) in tools_for(auth["role"]).items()
                     if auth["role"] in roles
+                    and (n not in {"wiki_lookup", "task_candidates"} or auth.get("has_wiki"))
+                    and (n != "task_tree" or not auth.get("has_wiki"))
+                    and (n != "topic_history" or self.server.app.config.get("platform_history", True))
                 ]
             }
         elif method == "tools/call":

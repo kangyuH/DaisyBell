@@ -45,11 +45,12 @@ PUBLIC_EVENTS = """
 
 # Only the leased dispatcher's task_detail may read decision text. Expose
 # replacement IDs even when the new owner belongs to a different task.
-DISPATCHER_EVENTS = """
+DISPATCHER_HISTORY = """
  SELECT e.id,e.project,e.task_id,a.run_id,coalesce(a.kind,w.kind,e.origin) AS kind,
         coalesce(a.body,w.body,t.goal,c.body) AS body,e.actor,e.created,e.supersedes,
         (SELECT id FROM events newer WHERE newer.supersedes=e.id) AS superseded_by
-""" + _EVENT_JOINS + " WHERE e.project=? AND e.task_id=? ORDER BY e.seq"
+""" + _EVENT_JOINS + " WHERE e.project=? AND e.task_id=?"
+DISPATCHER_EVENTS = DISPATCHER_HISTORY + " ORDER BY e.seq"
 
 
 def snapshot_events(db, project):
