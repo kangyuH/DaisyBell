@@ -44,11 +44,17 @@ S07 illustrates a limit of using only the current evidence. The goal arrived aft
 
 ## Held-out decision
 
-The separate blind evaluation stopped at its first pair. Both arms created an extra task before a condition for help was met under the criteria fixed before the run. The operator completed that pair, kept both outcomes and stopped without changing instructions or rerunning the case. No eligible grouping comparison on unseen work was established. The general Skill remains the default and has the same known failure mode. The [supplement](../acceptance/periodic.md) is available for experiments only.
+A request in the first pair had two defensible readings. The original rubric counted one extra task in each arm. The run paused after that pair. The reviewer preferred skipping the task but considered a separate investigation acceptable. We kept the original scores and recorded this exception separately for that one decision. Neither reading favors an arm.
 
-A **fictional illustration** of the ambiguity is “Please look at improving the print preview. The designer owns the change. Just help if the designer asks.” The first sentence can sound like a request for a separate investigation. Under the last sentence, the editor has no current obligation to produce a plan. A concrete second request such as “Send the designer the two failed proofs today” would give the editor an immediate result of their own. A future frozen comparison can separate these readings.
+We then finished the remaining preselected pairs for diagnosis. We did not change the inputs, Skill, model, Wiki or previous ledger entries. No case was rerun. The first window had already been unblinded, so it counts as a continuation even though we concealed the display order again. The other windows started from independent empty ledgers and were reviewed before revealing the assignments.
 
-All examples and the detailed measurements here are synthetic. Original held-out messages, Wiki pages, receipts, separate counts and the reviewer's reasoning remain private.
+In one case, the redacted view hid a request immediately following a link. Checking the frozen text and both receipts resolved the discrepancy. We kept the original expectation, flagged the affected window and checked the conclusion again without it. We excluded both arms of any pair with a failed read, even when the final actions agreed. A referenced message can be outside the [current topic’s read scope](wiki-dispatch.md#read-and-record-evidence).
+
+The continuation showed one useful difference. B created a separately verifiable child task and later followed it. A put the requirement in its parent's event log and missed the subsequent update. We counted the omission once and tracked the missed update separately. The difference persisted when we excluded the window with the preview error. Among valid pairs in the fully blind windows, none required a parent link or showed a grouping advantage. This supports keeping the [supplement](../acceptance/periodic.md) available for further trials. The general Skill remains the default.
+
+A **fictional illustration** of the ambiguity is “Please look at improving the print preview. The designer owns the change. Just help if the designer asks.” An editor could reasonably wait for a request or record an investigation. “Send the designer the two failed proofs today” gives that editor a clear deliverable.
+
+All examples and detailed measurements in this report use fictional material. Original conversations, identities, knowledge pages, receipts, per-case judgments and separate held-out counts remain private.
 
 ## Trial setup
 
