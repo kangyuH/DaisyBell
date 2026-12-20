@@ -45,6 +45,7 @@
         <div id="board">
           <aside id="catalog" aria-label="项目任务">
             <div id="treeHead"></div>
+            <div id="task-facets" hidden></div>
             <nav id="outline" class="scroller" aria-label="任务目录"></nav>
           </aside>
           <div id="board-split" class="pane-split" role="separator" tabindex="0"
@@ -203,6 +204,13 @@
         <output id="rewrite-count" class="meta"></output>
       </div>
       <div id="rewrite-content" class="scroll" tabindex="0"></div>
+    </dialog>
+    <dialog class="detail-dialog" id="wiki-dialog" aria-labelledby="wiki-heading">
+      <div class="bar">
+        <h2 id="wiki-heading"></h2>
+        <button type="button" id="wiki-close">关闭</button>
+      </div>
+      <div id="wiki-content" class="scroll" tabindex="0"></div>
     </dialog>
     <dialog id="notes-dialog">
       <div class="bar">

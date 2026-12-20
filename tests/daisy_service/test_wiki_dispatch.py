@@ -496,6 +496,20 @@ class WikiDispatchTests(unittest.TestCase):
         self.assertEqual(old["wiki"], dict(library="atlas", version=1))
         self.assertNotIn("knowledge", old)
 
+    def test_wiki_binding_requires_explicit_identity_even_with_a_mention_trigger(self):
+        self.project.pop("represented_user")
+        with self.assertRaisesRegex(ValueError, "represented_user"):
+            self.start()
+        self.project.pop("wiki")
+        self.start()
+        self.lease(1)
+        self.assertNotIn("represented_user", self.call("run_context", run_id=self.run_id))
+        self.queue("release", lease_token=self.lease_token)
+        self.project["represented_user"] = {"id": "editor"}
+        self.start()
+        self.lease()
+        self.assertNotIn("represented_user", self.call("run_context", run_id=self.run_id))
+
     def test_legacy_project_keeps_its_context_and_can_configure_a_user(self):
         self.project.pop("wiki")
         self.project["represented_user"] = {"id": "writer"}

@@ -106,6 +106,17 @@ def enrich(db, project, tasks):
             t["delivery_periods"].append(period)
 
 
+def referenced_pages(db, project):
+    """Human labels come from the release actually cited, including replaced events."""
+    from .store import allrows
+
+    return allrows(db, """SELECT DISTINCT e.library,e.version,e.node_id,n.title
+                          FROM event_topics e JOIN wiki_nodes n
+                            ON n.project=e.project AND n.library=e.library
+                            AND n.version=e.version AND n.id=e.node_id
+                          WHERE e.project=? ORDER BY e.library,e.version,e.node_id""", (project,))
+
+
 def filters(args, params):
     """Apply each facet at task scope. They can be evidenced by different active events."""
     from .store import fail

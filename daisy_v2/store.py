@@ -225,6 +225,8 @@ class Store:
         self._entry_ttl = max(30, 2 * self.lease_seconds)
         bindings = []
         for project, config in projects.items():
+            if "wiki" in config and "represented_user" not in config:
+                raise ValueError("Wiki dispatch requires a represented_user")
             if "represented_user" in config:
                 user = config["represented_user"]
                 if (not isinstance(user, dict) or "id" not in user or user.keys() - {"id", "name"}
@@ -1654,6 +1656,9 @@ class Store:
             data["events"] = snapshot_events(db, project)
             enrich_snapshot(db, project, data)
             classification.enrich(db, project, data["tasks"])
+            pages = classification.referenced_pages(db, project)
+            if pages:
+                data["knowledge_pages"] = pages
             if include_dispatcher:
                 # Pin the polling revision to the same SQLite read view as the ledger.
                 settings = self.dispatcher_settings(db, project)
