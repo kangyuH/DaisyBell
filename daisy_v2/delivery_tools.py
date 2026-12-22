@@ -12,21 +12,15 @@ def _list(item, description):
     }
 
 
-def _mode(required, excluded):
-    return {
-        "required": required,
-        "not": {"anyOf": [{"required": [field]} for field in excluded]},
-    }
-
-
 def delivery_tools(spec):
-    """Keep new deliveries and replacement tickets mutually exclusive."""
+    """Expose all fields to clients. Deliveries enforces mutually exclusive modes."""
     prepare = spec(
         "developer",
-        "Preview or prepare one reply with local files. Use the original task message seq, "
-        "text and ordered filenames. Daisy selects routing and mentions. After authorization, "
-        "upload each file with curl as described in skill://daisy-developer/SKILL.md. "
-        "Check task_detail.deliveries before replacing lost tickets with delivery_id and retry_slots.",
+        "Preview a file reply with project, task_id, numeric reply_to, text, ordered files and "
+        "dry_run=true. Daisy selects routing and mentions. After authorization omit dry_run "
+        "to issue upload tickets. See skill://daisy-developer/SKILL.md for upload instructions. "
+        "For replacement tickets check task_detail.deliveries and supply only project, task_id, "
+        "delivery_id and retry_slots. Never retry incomplete arguments.",
         "task_id",
         task_id=_TEXT,
         reply_to={"type": "integer", "minimum": 1, "description": "Original events[].messages[].seq."},
@@ -41,12 +35,6 @@ def delivery_tools(spec):
                              "One-based positions to re-upload. Invalidates their old tickets and receipts."),
                      "uniqueItems": True},
     )
-    new = ["reply_to", "text", "files"]
-    retry = ["delivery_id", "retry_slots"]
-    prepare[1]["inputSchema"]["oneOf"] = [
-        _mode(new, retry),
-        _mode(retry, [*new, "notify", "markdown", "dry_run"]),
-    ]
     commit = spec(
         "developer",
         "Send the prepared reply once all upload receipts are available. "

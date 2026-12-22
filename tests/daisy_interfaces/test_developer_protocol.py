@@ -409,12 +409,13 @@ class DeveloperProtocolTests(unittest.TestCase):
             self.assertEqual(set(schema["required"]), {"project", "task_id"})
             self.assertIn("notify", schema["properties"])
             self.assertIn("integer", schema["properties"]["reply_to"]["type"])
-            self.assertEqual(schema["anyOf"][0]["required"], ["key"])
-            self.assertEqual(schema["oneOf"], [
-                {"required": ["text"]},
-                {"required": ["msg_type", "content"]},
-                {"required": ["msg_type", "media"]},
-            ])
+            self.assertFalse({"anyOf", "oneOf"} & schema.keys())
+            for field in ("media", "video_cover"):
+                media = schema["properties"][field]
+                self.assertFalse({"anyOf", "oneOf"} & media.keys())
+                self.assertEqual(set(media["properties"]), {"key", "url", "filename", "data_base64"})
+            self.assertIn("key", send_tool["description"])
+            self.assertIn("dry_run", send_tool["description"])
             self.assertTrue({
                 "markdown", "mention_open_ids", "msg_type", "content", "media", "video_cover",
                 "attachment_keys", "reply_in_thread", "dry_run",
@@ -442,8 +443,10 @@ class DeveloperProtocolTests(unittest.TestCase):
             schemas = {t["name"]: t["inputSchema"] for t in self.result("tools/list", version=version)["tools"]}
             prepare = schemas["prepare_delivery"]
             self.assertEqual(set(prepare["required"]), {"project", "task_id"})
-            self.assertEqual({tuple(mode["required"]) for mode in prepare["oneOf"]}, {
-                ("reply_to", "text", "files"), ("delivery_id", "retry_slots"),
+            self.assertFalse({"anyOf", "oneOf"} & prepare.keys())
+            self.assertEqual(set(prepare["properties"]), {
+                "project", "task_id", "reply_to", "text", "files", "delivery_id",
+                "retry_slots", "notify", "markdown", "dry_run",
             })
             self.assertEqual(prepare["properties"]["reply_to"]["type"], "integer")
             self.assertTrue(prepare["properties"]["retry_slots"]["uniqueItems"])
