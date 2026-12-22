@@ -109,6 +109,7 @@ const all = (key) => state.data?.[key] || [];
 const state = {
   token: "",
   project: "",
+  libraries: new Map(),
   data: null,
   mode: "batch",
   cursor: null,
@@ -416,6 +417,22 @@ async function pollDispatcher() {
 setInterval(pollDispatcher, 3000);
 document.addEventListener("visibilitychange", pollDispatcher);
 
+function wikiRoute() {
+  if (!location.hash.startsWith("#wiki/")) return null;
+  try {
+    const [project, library, raw, page, section, ...extra] =
+      location.hash.slice(6).split("/").map(decodeURIComponent);
+    if (!project || !library || extra.length ||
+        !(raw === "draft" || (/^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw))))) throw new Error();
+    return { project, library, version: raw === "draft" ? raw : Number(raw), page, section };
+  } catch {
+    return { invalid: true };
+  }
+}
+window.addEventListener("popstate", () => {
+  if (state.data) reader.route(wikiRoute());
+});
+
 async function signIn(event) {
   event.preventDefault();
   state.token = $("token").value.trim();
@@ -425,6 +442,10 @@ async function signIn(event) {
     $("project").replaceChildren();
     for (const item of projects)
       $("project").append(new Option(label(item), item.id));
+    state.libraries = new Map(projects.filter(p => p.wiki_workspace).map(p => [p.id, p.wiki_workspace]));
+    const target = wikiRoute();
+    if (target && !target.invalid && state.libraries.get(target.project) === target.library)
+      $("project").value = target.project;
     state.project = $("project").value;
     await refresh({ loadNames: true });
     $("token").value = "";
@@ -432,6 +453,7 @@ async function signIn(event) {
     $("tools").hidden = false;
     reader.show();
     notice("");
+    if (target) reader.route(target);
   } catch (err) {
     state.token = "";
     notice(err.message, true);
@@ -1738,8 +1760,10 @@ function resetView() {
     if ($(id).open) $(id).close();
 }
 $("exit").onclick = () => {
+  if (!reader.leaveWiki()) return;
   state.clock++;
   state.token = "";
+  state.libraries.clear();
   resetView();
   $("workspace").hidden = true;
   $("tools").hidden = true;
@@ -1749,10 +1773,18 @@ $("exit").onclick = () => {
   notice("");
 };
 $("project").onchange = () => {
+  const inWiki = !$("project-wiki").hidden && !$("daily").hidden;
+  if (!reader.leaveWiki()) {
+    $("project").value = state.project;
+    return;
+  }
   state.project = $("project").value;
   resetView();
   const epoch = state.projectEpoch;
-  refresh({ loadNames: true }).catch((e) => {
+  refresh({ loadNames: true }).then(() => {
+    if (epoch === state.projectEpoch && inWiki && state.libraries.has(state.project))
+      reader.route({ project: state.project, library: state.libraries.get(state.project) });
+  }).catch((e) => {
     if (epoch === state.projectEpoch) notice(e.message, true);
   });
 };
@@ -2222,6 +2254,7 @@ const reader = (() => {
   const latestEvent = (t) => t.events.at(-1);
   const eventOf = (key) => s.eventIndex.get(key);
   function clear() {
+    dropWiki();
     unbindFlow();
     dismiss();
     hideMenu();
@@ -2474,9 +2507,10 @@ const reader = (() => {
     ${btn("project", html(project.name) + icon("down"), "flat project", 'aria-haspopup="true" aria-label="切换项目，当前为' + html(project.name) + '"')}
     <nav id="nav" aria-label="工作台视图">
       ${tab("view:tasks", "任务", null, s.view === "tasks")}${tab("view:messages", "消息", null, s.view === "messages")}
+      ${state.libraries.has(project.id) ? tab("view:wiki", "知识库", null, s.view === "wiki") : ""}
     </nav>
     <span class="fill"></span>
-    ${btn("find", icon("find") + "<span>搜索</span><kbd>Ctrl K</kbd>", "flat find", 'aria-label="搜索任务和原文" aria-keyshortcuts="Control+k Meta+k"')}
+    ${s.view === "wiki" ? "" : btn("find", icon("find") + "<span>搜索</span><kbd>Ctrl K</kbd>", "flat find", 'aria-label="搜索任务和原文" aria-keyshortcuts="Control+k Meta+k"')}
     ${ib("tools", "more", "更多工具", "more")}`;
   }
   function draw(target) {
@@ -2484,8 +2518,14 @@ const reader = (() => {
     for (const [id, v] of [
       ["board", "tasks"],
       ["mailbox", "messages"],
+      ["project-wiki", "wiki"],
     ])
       $(id).hidden = s.view !== v;
+    if (s.view === "wiki") {
+      if (!$("project-wiki").firstChild) mountWiki();
+      return;
+    }
+    if ($("project-wiki").firstChild) dropWiki();
     if (s.view === "messages") drawMessages(target);
     else {
       drawTree();
@@ -2717,7 +2757,7 @@ const reader = (() => {
     k?.scrollIntoView({ block: "nearest" });
   }
   function switchView(view) {
-    if (view === s.view) return;
+    if (view === s.view || (s.view === "wiki" && !leaveWiki())) return;
     remember();
     s.view = view;
     s.from = null;
@@ -3304,6 +3344,7 @@ const reader = (() => {
       }
       return;
     }
+    if (s.view === "wiki" && !menuTrigger) return;
     if ((ev.ctrlKey || ev.metaKey) && key.toLowerCase() === "k") {
       ev.preventDefault();
       find("all");
@@ -3372,5 +3413,65 @@ const reader = (() => {
     true,
   );
   $("back-reader").onclick = show;
-  return { update, clear, show, toast };
+  function leaveWiki() {
+    const frame = $("project-wiki").firstChild?.projectWiki;
+    if (frame?.canLeave?.() !== false) return true;
+    if (frame.currentUrl && frame.currentUrl !== location.href)
+      history.pushState(null, "", frame.currentUrl);
+    return false;
+  }
+  function dropWiki() {
+    $("project-wiki").replaceChildren();
+    $("project-wiki").hidden = true;
+    if (location.hash.startsWith("#wiki/")) history.replaceState(null, "", location.pathname + location.search);
+  }
+  function mountWiki(target = {}) {
+    const library = state.libraries.get(project.id);
+    const epoch = state.projectEpoch;
+    const frame = document.createElement("iframe");
+    const active = () => frame.isConnected && state.projectEpoch === epoch && state.token;
+    const address = (version, id, section) => {
+      const parts = [project.id, library, version, id || ""];
+      if (section) parts.push(section);
+      return location.origin + location.pathname + "#wiki/" + parts.map(encodeURIComponent).join("/");
+    };
+    // The child has no login, bearer value or arbitrary network endpoint.
+    frame.projectWiki = {
+      library, target, address, project: project.id,
+      async request(operation, payload) {
+        if (!active() || !/^[a-z]+$/.test(operation)) throw new DOMException("", "AbortError");
+        const result = await api(url("/wiki/" + operation), "POST", { ...payload, library });
+        if (!active()) throw new DOMException("", "AbortError");
+        return result;
+      },
+      sync(version, id, section, replace) {
+        const next = address(version, id, section);
+        this.currentUrl = next;
+        if (!active() || next === location.href) return;
+        history[replace ? "replaceState" : "pushState"](null, "", next);
+      },
+    };
+    frame.title = "项目知识库";
+    frame.src = "/ui/wiki/index.html";
+    $("project-wiki").replaceChildren(frame);
+  }
+  function route(target) {
+    if (!s) return;
+    if (!target) {
+      if (s.view === "wiki") switchView("tasks");
+      return;
+    }
+    if (target.invalid || target.project !== project.id || target.library !== state.libraries.get(project.id)) {
+      toast("此知识库链接不可用，请核对项目和阅读权限");
+      return;
+    }
+    if (!leaveWiki()) return;
+    remember();
+    unbindFlow();
+    hideMenu();
+    s.view = "wiki";
+    mountWiki(target);
+    show();
+  }
+  return { update, clear, show, toast, route, leaveWiki };
 })();
