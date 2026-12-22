@@ -12,13 +12,14 @@ python3 -m daisy_v2.export_wiki \
   --library atlas --version 1 --output "$PRIVATE_DIR/atlas-1.json"
 ```
 
-The exporter checks the published directory once, requests that same numeric version for each page and refuses redirects, inconsistent versions and existing output paths. The Core needs the exported file at startup. In a container, mount it read-only at the configured path. It does not need a Wiki token or a background synchronizer.
+The exporter checks the published directory, verifies the publication record again on the numeric directory for a historical edition, requests that same numeric version for each page and refuses redirects, inconsistent versions and existing output paths. The Core needs the exported file at startup. In a container, mount it read-only at the configured path. It does not need a Wiki token or a background synchronizer.
 
 Example project configuration for a fictional studio
 
 ```json
 {
-  "bindings": [{"identity": "inbox", "chat_id": "studio", "mentions": ["desk"]}],
+  "bindings": [{"identity": "inbox", "chat_id": "studio", "mentions": ["desk", "editor"],
+                "represented_bot": {"id": "desk", "name": "Desk"}}],
   "represented_user": {"id": "editor", "name": "Editor"},
   "time_zone": "Asia/Shanghai",
   "wiki": {"library": "atlas", "version": 1, "path": "/run/books/atlas-1.json"}
@@ -27,14 +28,16 @@ Example project configuration for a fictional studio
 
 For Wiki dispatch, the project must configure `represented_user.id`. Use the person's Feishu user ID in the same namespace as the source messages. The optional name helps disambiguate the person. Bindings determine which messages trigger a batch. The represented user determines whose obligations the dispatcher should track. The two settings are independent.
 
-Projects without a Wiki can also supply this identity. The first claim pins the identity and publication. A retry retains both, including their absence. A new claim of a previously unclaimed request uses the configuration then active. A manual rerun creates a new request. To adopt another release, select its exported file and version for the next service startup. A different payload for an installed version is rejected. Keep earlier exports for recovery. Historical pages stay in the ledger. A project without `wiki` retains its existing knowledge and task-tree reads.
+Projects without a Wiki can also supply this identity. The first claim pins the identity and publication. A retry retains both, including their absence. A new claim of a previously unclaimed request uses the configuration then active. A manual rerun creates a new request. To adopt another release, select its exported file and version for the next service startup. A different payload for an installed version is rejected. Keep earlier exports for recovery. Historical pages stay in the ledger. For integrated workspaces see [project Wiki](project-wiki.md). Projects without either binding retain their existing knowledge and task-tree reads.
+
+The optional `represented_bot` on a receiving binding identifies a second principal. Each binding on an integrated project with dispatch enabled needs an explicit bot ID. A mention list still controls wake-ups. Include both IDs there to trigger on either one. First claim freezes the chosen bot alongside the user. Neither is inferred from the channel or today's trigger settings. The same assignment addressed to both counts once. Messages matching a successful outbound receipt by project, identity, chat and platform ID remain in history but cannot create new work on bot-aware bindings. A later human reply is independent. If the receipt arrives after sealing, `outbound_echo` signals a required no-op. The commit rechecks delivery proof.
 
 ## Read and record evidence
 
 - Read `run_context`, `project_context` and every page of `batch_context`. The Wiki context contains a short directory and up to eight task candidates. `complete` applies to the candidate list. Interpret platform milliseconds in the project's time zone (UTC by default).
 - `wiki_lookup` accepts a short `query`, a `node_id`, or neither for the directory. Exact labels and aliases rank before partial and body matches. Directory and search pages contain up to 24 entries. A page read returns up to 4,096 characters of original text. Use the returned `next_offset` to continue.
 - `task_candidates` accepts `query`, `delivery_period` and `node_id`. Filters intersect. Replies precede topic matches. Candidates can come from other topics. Inspect a candidate's events and sources with `task_detail`. A positive `limit` up to 50 shows recent events. Omit it for the full history.
-- In a Dispatcher session, `message_context` is limited to the assigned topic or its anchor, in the same chat and identity, up to the batch cutoff. A candidate in another topic or a reply pointing to a root without a topic may identify a message outside that scope. `dispatch_result` accepts only the current run ID. For a manual rerun, check `run_context.previous_receipt` for the earlier decision.
+- In a Dispatcher session, `message_context` is limited to the assigned topic or its anchor, in the same chat and identity, up to the batch cutoff. On Wiki runs, read only current members and references listed by `context_links` on messages or `context_sources` on task events. The latter is a subset of the event's historical sources. A cross-topic candidate, a root without a topic, or a later message may be outside that scope. Use visible task evidence and report missing evidence honestly. These hints do not extend read or attribution rights. `dispatch_result` accepts only the current run ID. For a manual rerun, check `run_context.previous_receipt` for the earlier decision.
 - A new dispatch event can carry `knowledge_ids` for actual domains, `wiki_refs` for evidence, a short `basis` for reviewers, a `delivery_period` in the project's vocabulary and a `knowledge_gap`. Both page lists accept up to 12 unique IDs from the same pinned release. A deadline alone gives no period. A reference alone gives no domain. A reader can check the actual source clauses independently of the model's interpretation.
 - Use `parent_id` for an existing parent or `parent_ref` for one created in this decision. Each parent needs its own accountable result. The general Skill forbids moving existing tasks in ordinary dispatch. The server continues to support existing correction and manual rerun paths.
 - Labels from active events accumulate at task scope. Corrections remove superseded events from the indexes. A corrected dispatch event should state its applicable links again. A reused event keeps its original links and version. A task can match a period and a domain evidenced by separate active events. Developer `search_tasks` accepts `delivery_period` and the pair `library` + `node_id`.

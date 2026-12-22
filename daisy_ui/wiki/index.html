@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Daisy · 项目知识库</title>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'">
+    <link rel="stylesheet" href="./app.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <p id="opening" role="status">正在打开项目知识库…</p>
+    <div id="shell" hidden>
+      <header id="mast">
+        <button
+          id="toggle"
+          class="icon"
+          title="切换知识目录"
+          aria-label="切换知识目录"
+          data-icon="sidebar"
+        ></button>
+        <div class="project">
+          <strong id="project"></strong>
+          <span id="selection" class="meta"></span>
+        </div>
+        <div class="spacer"></div>
+        <button id="find" class="flat" title="搜索" aria-label="搜索">
+          <span data-icon="search"></span><span>搜索</span><kbd>Ctrl K</kbd>
+        </button>
+        <button id="check" class="flat" hidden>审阅与发布</button>
+        <button id="versions" class="flat" aria-label="切换版本"></button>
+        <button id="more" class="icon" title="更多" aria-label="更多" data-icon="more"></button>
+      </header>
+      <div id="board">
+        <aside id="catalog" aria-label="知识目录">
+          <header>
+            <h1>知识目录</h1>
+            <span class="count" id="total"></span><span class="spacer"></span>
+            <button
+              id="fold"
+              class="icon"
+              title="展开全部"
+              aria-label="展开全部"
+              data-icon="fold"
+            ></button>
+            <button
+              id="create"
+              class="icon"
+              title="新建页面"
+              aria-label="新建页面"
+              data-icon="plus"
+            ></button>
+            <button
+              id="close-nav"
+              class="icon"
+              title="收起目录"
+              aria-label="收起目录"
+              data-icon="close"
+            ></button>
+          </header>
+          <nav class="scroll" aria-label="页面" id="outline"></nav>
+          <button class="flat" id="pending">
+            <span data-icon="chat"></span>待处理批注<span class="count" id="pending-count"></span
+            ><span class="spacer"></span><span data-icon="right"></span>
+          </button>
+        </aside>
+        <div
+          id="divide"
+          tabindex="0"
+          role="separator"
+          aria-label="调整目录宽度"
+          aria-controls="catalog"
+          aria-orientation="vertical"
+          title="拖动调整宽度，双击还原"
+        ></div>
+        <main id="reader" class="scroll" aria-label="阅读页面" tabindex="-1">
+          <div id="paper">
+            <header id="tools">
+              <nav id="crumbs" aria-label="当前位置"></nav>
+              <div class="spacer"></div>
+              <button
+                id="edit"
+                class="icon"
+                title="编辑草稿"
+                aria-label="编辑草稿"
+                data-icon="edit"
+              ></button>
+              <button
+                id="copy"
+                class="icon"
+                title="复制链接"
+                aria-label="复制链接"
+                data-icon="link"
+              ></button>
+              <button
+                id="contents"
+                class="icon"
+                title="本文目录与链接"
+                aria-label="本文目录与链接"
+                data-icon="list"
+              ></button>
+              <button id="threads" class="flat" title="批注" aria-label="批注">
+                <span data-icon="chat"></span><span id="thread-count"></span>
+              </button>
+            </header>
+            <h1 id="title"></h1>
+            <div id="byline" class="meta"></div>
+            <article id="body"></article>
+            <footer id="related"></footer>
+          </div>
+        </main>
+        <aside id="side" hidden>
+          <header>
+            <h2 id="aside-title"></h2>
+            <div class="spacer"></div>
+            <button id="dismiss" class="icon" aria-label="关闭侧栏" data-icon="close"></button>
+          </header>
+          <div class="scroll" id="panel"></div>
+        </aside>
+      </div>
+      <button id="shade" hidden aria-label="返回阅读"></button>
+      <button id="annotate" class="primary" hidden>
+        <span data-icon="chat"></span><span>批注</span>
+      </button>
+      <aside id="preview" hidden></aside>
+    </div>
+    <dialog id="sheet" aria-labelledby="sheet-title">
+      <header>
+        <h2 id="sheet-title"></h2>
+        <span class="spacer"></span
+        ><button class="icon" id="cancel" aria-label="关闭" data-icon="close"></button>
+      </header>
+      <div id="sheet-content"></div>
+      <div id="sheet-error" role="alert"></div>
+    </dialog>
+    <output id="toast" role="status" hidden></output>
+  </body>
+</html>

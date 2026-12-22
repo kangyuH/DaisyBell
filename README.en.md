@@ -36,6 +36,10 @@ python3 -m acceptance.developer_handoff wire "$HOME/daisy-demo"
 2. Under **任务** (Tasks), open **Monthly report** and find the test reference `tests/month-boundary`. Open its child **Check month boundary** to see the second person’s verification entry, **Month boundary verified**.
 3. Press `Ctrl+C` in the first terminal to stop the demo. The data and tokens stay on your machine.
 
+## Try the project Wiki
+
+[Edit a fictional atlas](docs/project-wiki.md#try-a-private-example), publish a new edition and compare the evidence and images cited by two tasks. The exercise needs Git and the [Wiki dependencies](daisy_wiki/requirements.txt). It removes the temporary library on exit.
+
 ## Set up Daisy for your team
 
 - [Start the workbench](docs/guide.md#start-a-service) or [run it in a container](docs/guide.md#run-the-core-in-a-container). Daisy stores tasks and messages in a SQLite database you manage.

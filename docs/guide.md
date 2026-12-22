@@ -4,7 +4,7 @@
 
 Run the commands below from the repository root unless a section says otherwise.
 
-Daisy receives Feishu events, seals pending messages into batches and maintains the project task ledger in SQLite. People review the ledger in the WebUI. A separately deployed daemon claims work through remote MCP and starts the configured native dispatcher product. The service itself runs on Python 3.11+ with the standard library and has no model dependency.
+Daisy receives Feishu events, seals pending messages into batches and maintains the project task ledger in SQLite. People review the ledger in the WebUI. A separately deployed daemon claims work through remote MCP and starts the configured native dispatcher product. The base service runs on Python 3.11+ with the standard library and has no model dependency. The optional [project Wiki](project-wiki.md) uses Git, Markdown and YAML libraries. The Core image includes them.
 
 ## Components and contracts
 
@@ -12,6 +12,7 @@ Daisy receives Feishu events, seals pending messages into batches and maintains 
 | --- | --- | --- |
 | `daisy_lark` and event ingress | CLI push subscription, durable input spool, trusted chat/identity binding, frozen batch membership, explicit send and on-demand history | A valid structured mention seals pending same-topic messages and creates the first processing request in one service transaction. |
 | `daisy_v2.store` | Project tasks and versions, append-only events, source links, per-message outcomes and durable business receipts | A submission with a valid lease, matching task versions and complete source coverage commits atomically. |
+| `daisy_wiki` and `daisy_v2.workspaces` | Private versioned pages, discussion, review, publication and project grants | An explicit adoption installs a verified text snapshot in the task ledger for subsequent first claims. |
 | Message queue | Request, predecessor, current lease, attempts and queue state | The daemon picks a candidate. The service grants one current lease. Confirmation requires the durable receipt. |
 | `daisy_v2.server` | Authenticated HTTP MCP and human HTTP API | Separate principals for ingress, daemon, bounded dispatcher sessions, human actions and optional sending. |
 | `daisy_ui` | Task tree, linked sources, run history, annotations, corrections and reruns | Corrections append to the ledger. Reruns keep the original batch and create another request. |
@@ -307,7 +308,10 @@ Set `DAISY_CORE_PORT` to choose the host loopback port. For Feishu operations, u
 2. Exercise ingress, scoped reads/writes, task versions, lease competition, failed/cancelled attempts, manual corrections and reruns through the service contracts. Browsers and agents use the same database-backed domain rules.
 3. Exercise the native runtimes on separate clean ledgers using synthetic input. Verify event sources, per-message receipts and final queue confirmation. For a private frozen projection, the replay driver resubmits recorded decisions and compares the durable result. This tests service parity independently of model judgement.
 
+The full suite needs Git and the Wiki requirements. Use a virtual environment when running outside the Core image.
+
 ```bash
+python3 -m pip install -r daisy_wiki/requirements.txt
 python3 -B -m unittest discover
 for scenario in create split rewrite negative confirm review; do
   PYTHONPATH=. python3 tests/daisy_agent/native_acceptance.py --pi-prefix /opt/pi/deps --controlled-model --case "$scenario" || exit 1
