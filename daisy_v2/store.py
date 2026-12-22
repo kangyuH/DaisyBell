@@ -927,6 +927,31 @@ class Store:
         return dict(row)
 
     @staticmethod
+    def outbound_tasks(db, project, ids, *, replies=False):
+        """Map local message IDs to linked sends, resolving the native ID in the same binding."""
+        target = "m.reply_to" if replies else "m.id"
+        tasks = {}
+        for offset in range(0, len(ids), 500):
+            segment = ids[offset : offset + 500]
+            slots = ",".join("?" for _ in segment)
+            rows = db.execute(
+                f"""SELECT DISTINCT m.id,link.task_id
+                    FROM messages m
+                    LEFT JOIN platform_messages p
+                      ON p.project=m.project AND p.identity=m.identity AND p.canonical_id={target}
+                    JOIN lark_outbox outbox
+                      ON outbox.project=m.project AND outbox.identity=m.identity AND outbox.chat_id=m.chat_id
+                      AND outbox.message_id=coalesce(p.platform_id,{target})
+                    JOIN lark_outbox_tasks link ON link.project=outbox.project AND link.request_key=outbox.request_key
+                    WHERE m.project=? AND m.id IN ({slots}) AND outbox.status='sent'
+                    ORDER BY m.id,link.task_id""",
+                (project, *segment),
+            )
+            for mid, task in rows:
+                tasks.setdefault(mid, []).append(task)
+        return tasks
+
+    @staticmethod
     def enrich_messages(db, messages):
         if not messages:
             return messages
@@ -943,26 +968,18 @@ class Store:
                     params,
                 )
             }
-            reply_tasks = dict(db.execute(
-                f"""SELECT m.id,min(link.task_id)
-                    FROM messages m
-                    LEFT JOIN platform_messages parent
-                      ON parent.project=m.project AND parent.identity=m.identity
-                      AND parent.canonical_id=m.reply_to
-                    JOIN lark_outbox outbox
-                      ON outbox.project=m.project AND outbox.identity=m.identity AND outbox.chat_id=m.chat_id
-                      AND outbox.message_id=coalesce(parent.platform_id,m.reply_to)
-                    JOIN lark_outbox_tasks link ON link.project=outbox.project AND link.request_key=outbox.request_key
-                    WHERE m.project=? AND m.id IN ({slots}) AND outbox.status='sent'
-                    GROUP BY m.id HAVING min(link.task_id)=max(link.task_id)""",
-                params,
-            ))
+            ids = [row["id"] for row in segment]
+            reply_tasks = Store.outbound_tasks(db, project, ids, replies=True)
+            outbound = Store.outbound_tasks(db, project, ids)
             for row in segment:
                 extra = details.get(row["id"])
                 row["mentions"] = json.loads(extra["mentions"]) if extra else []
                 row["root_id"] = extra["root_id"] if extra else None
-                if row["id"] in reply_tasks:
-                    row["reply_to_task_id"] = reply_tasks[row["id"]]
+                if len(reply_tasks.get(row["id"], ())) == 1:
+                    row["reply_to_task_id"] = reply_tasks[row["id"]][0]
+                if row["id"] in outbound:
+                    row["context_only"] = True
+                    row["outbound_task_ids"] = outbound[row["id"]]
         return messages
 
     def read_session(self, name, a, token):
@@ -1175,11 +1192,14 @@ class Store:
                     fail("invalid_coverage", "unaffected members need a noop reason")
             if declared != members:
                 fail("invalid_coverage", "all members need a disposition")
+            # A send can finish between reading the batch and committing the decision.
+            outbound = self.outbound_tasks(db, project, [mid for mid, refs in coverage.items() if refs])
             resulting, task_refs, base_versions = [], {}, {}
             prior_ids = set()
             now = self.clock()
             for action in actions:
                 ref, kind = action["ref"], action.get("kind")
+                echoes = outbound.keys() & set(source_ids[ref])
                 transfer = "supersedes" in action
                 if transfer and (kind != "create" or "event_id" in action or "parent_ref" in action):
                     fail("invalid_action", "supersedes requires create with parent_id and no event_id or parent_ref")
@@ -1205,7 +1225,7 @@ class Store:
                         fail("conflict", "event already superseded", 409)
                     if transfer and action.get("parent_id") != prior["task_id"]:
                         fail("invalid_parent", "parent_id must own the superseded event")
-                    if transfer or kind == "reuse":
+                    if transfer or kind == "reuse" or echoes:
                         linked = {
                             s[0]
                             for s in db.execute(
@@ -1213,7 +1233,9 @@ class Store:
                                 (prior["id"],),
                             )
                         }
-                        if linked != set(source_ids[ref]):
+                        # A rerun can retain historical evidence, but cannot add a new echo.
+                        echoes -= linked
+                        if kind != "correct" and linked != set(source_ids[ref]):
                             if transfer:
                                 fail("invalid_sources", "superseded event sources differ")
                             fail("invalid_sources", "reused event sources differ")
@@ -1232,6 +1254,9 @@ class Store:
                             }
                         )
                         continue
+                if echoes:
+                    fail("invalid_sources", "A context_only outbound message cannot be a new source. "
+                         "Read batch_context again, give it a noop and cite only the new messages.")
                 body = need(action.get("body"), "action.body")
                 if kind == "create":
                     tid = ident("task")

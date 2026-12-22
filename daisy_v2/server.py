@@ -219,7 +219,8 @@ TOOLS = {
     "batch_context": spec(
         "dispatcher",
         "Read all frozen members page by page before deciding. "
-        "Direct replies to registered outbound messages include reply_to_task_id.",
+        "A context_only member is already registered on outbound_task_ids. Use noop for it and "
+        "cite only new messages. Direct replies to registered sends include reply_to_task_id.",
         "batch_id",
         batch_id=STRING,
         offset=INTEGER,
@@ -247,7 +248,8 @@ TOOLS = {
     ),
     "message_context": spec(
         "dispatcher",
-        "Read a visible message and preceding same-topic history, including any reply_to_task_id.",
+        "Read a visible message and preceding same-topic history, including context_only sends "
+        "and any reply_to_task_id.",
         "message_id",
         message_id=STRING,
         before_seq=INTEGER,
@@ -262,6 +264,7 @@ TOOLS = {
     "apply_decision": spec(
         "dispatcher",
         "Atomically commit a complete batch decision. Each action uses local ref, kind, body, sources. "
+        "Never add a context_only member as a new source. "
         "Use original for a whole message, extract for exact non-overlapping text, or rewrite only to split "
         "a shared instruction. Give each output the same local group and exact original plus its own text. "
         "For create supply title and optional parent_id/parent_ref. For follow supply task_id and version. "
