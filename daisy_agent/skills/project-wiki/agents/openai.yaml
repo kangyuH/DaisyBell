@@ -1,0 +1,4 @@
+interface:
+  display_name: "项目知识库三段人审"
+  short_description: "先摸清信息源并确认调查范围，再只读调研，分组关键词、树状图和 Wiki 逐段人审"
+  default_prompt: "请用 $project-wiki 先摸清这个项目有哪些信息源，简要列出拟查范围，等我确认后再只读调研。关键词、树状图和 Wiki 分别等我审阅确认。"
