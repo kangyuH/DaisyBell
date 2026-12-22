@@ -17,14 +17,33 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def published_snapshot(call, library, version):
+    if type(version) is not int or version < 1:
+        raise ValueError("expected a numeric publication")
     overview = call("wiki_overview", library=library, version="published")
-    if overview["version"] != version or overview["published"] != version:
-        raise ValueError("requested release is not the current publication")
+
+    # Standalone DaisyWiki scopes requests by library but does not echo it.
+    # A server that echoes a different library must still fail closed.
+    def listed(view):
+        return (
+            view.get("library", library) == library
+            and type(view.get("published")) is int and view["published"] >= version
+            and any(type(r.get("seq")) is int and r["seq"] == version for r in view.get("releases", []))
+        )
+
+    if (overview.get("library", library) != library or type(overview.get("version")) is not int
+            or type(overview.get("published")) is not int or overview["version"] != overview["published"]):
+        raise ValueError("inconsistent current publication")
+    if overview["version"] != version:
+        if not listed(overview):
+            raise ValueError("requested release has no publication record")
+        overview = call("wiki_overview", library=library, version=version)
+        if not listed(overview) or type(overview.get("version")) is not int or overview["version"] != version:
+            raise ValueError("requested historical release cannot be verified")
     pages = []
     # Nothing below follows 'head' or 'published'. Publication may advance during the export.
     for node in overview["pages"]:
         doc = call("wiki_read", library=library, version=version, page=node["id"])
-        if doc["page"] != node:
+        if doc.get("library", library) != library or doc["page"] != node:
             raise ValueError("Wiki page does not match the published directory")
         page = {
             k: node[k] for k in ("id", "title", "aliases", "refs", "parent", "revision")
@@ -33,7 +52,7 @@ def published_snapshot(call, library, version):
     data = {
         "library": library,
         "version": version,
-        "published": overview["published"],
+        "published": version,
         "pages": pages,
     }
     validate(data, library, version)

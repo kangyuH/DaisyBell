@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import developer_protocol as protocol
+from . import workspaces
 from .deliveries import Deliveries, issue
 from .delivery_tools import delivery_tools
 from .sender_names import SenderNames
@@ -234,7 +235,7 @@ TOOLS = {
     ),
     "run_context": spec(
         "dispatcher",
-        "Read invocation, represented user if configured, operator request and previous receipt.",
+        "Read invocation, pinned represented user and receiving bot when configured, operator request and previous receipt.",
         "run_id",
         run_id=STRING,
     ),
@@ -261,13 +262,13 @@ TOOLS = {
     ),
     "task_detail": spec(
         "dispatcher",
-        "Read task and supporting source IDs. Optional limit returns the last 1–50 events.",
+        "Read task and source IDs. For Wiki runs use only context_sources for message_context. Optional limit returns the last 1–50 events.",
         "task_id",
         task_id=STRING, limit=INTEGER,
     ),
     "message_context": spec(
         "dispatcher",
-        "Read a visible message and preceding same-topic history, including any reply_to_task_id.",
+        "Read a visible message and earlier same-topic history. For Wiki runs use context_sources or context_links, not arbitrary task sources.",
         "message_id",
         message_id=STRING,
         before_seq=INTEGER,
@@ -357,6 +358,14 @@ DEVELOPER_TOOLS = {
         "task_id",
     ),
 }
+# Advertise only scoped ledger reads as read-only. A read receipt for
+# batch_context never marks a task, changes a lease or makes a decision.
+for tool_name in ("run_context", "project_context", "batch_context", "task_tree", "task_detail",
+                  "message_context", "wiki_lookup", "task_candidates", "dispatch_result"):
+    TOOLS[tool_name][1]["annotations"] = {
+        "readOnlyHint": True, "idempotentHint": True, "openWorldHint": False,
+    }
+
 for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
     definition["annotations"] = {
         "readOnlyHint": tool_name in {"search_tasks", "task_detail"},
@@ -368,6 +377,8 @@ DEVELOPER_TOOLS.update(delivery_tools(spec))
 
 
 def tools_for(role):
+    if role in workspaces.AGENTS:
+        return workspaces.tools_for(role)
     return DEVELOPER_TOOLS if role == "developer" else TOOLS
 
 
@@ -405,7 +416,7 @@ class Application:
             not t
             or not isinstance(v, dict)
             or not set(v["projects"]) <= config["projects"].keys()
-            or v["role"] not in {"human", "daemon", "ingress", "sender", "developer"}
+            or v["role"] not in {"human", "daemon", "ingress", "sender", "developer", *workspaces.AGENTS}
             or (
                 v["role"] == "developer"
                 and (
@@ -418,6 +429,7 @@ class Application:
             for t, v in self.tokens.items()
         ):
             raise ValueError("invalid credentials configuration")
+        self.workspaces = workspaces.Workspaces(self.store, self.tokens)
 
     def auth(self, token):
         if not token:
@@ -500,15 +512,20 @@ class Application:
         if not tool or auth["role"] not in tool[0]:
             fail("forbidden", "tool unavailable for this role", 403)
         verify_args(tool[1]["inputSchema"], args)
+        if name == "wiki_libraries":
+            return dict(libraries=[dict(project=p, library=self.workspaces.stores[p].library)
+                                   for p in auth["projects"] if self.workspaces.grants(auth, p)])
         project = args["project"]
         self.project(auth, project)
+        if auth["role"] in workspaces.AGENTS:
+            payload = {k: v for k, v in args.items() if k != "project"}
+            return self.workspaces.invoke(auth, project, name.removeprefix("wiki_"), payload, web=False)
         if name in ("prepare_delivery", "commit_delivery"):
             return self.deliveries.call(auth["actor"], token, name, args)
         if name == "send_message":
             return self.send(project, auth["actor"], args)
         if auth["role"] == "developer":
-            from . import developer
-            return developer.call(self.store, name, args, auth["actor"])
+            return self.workspaces.developer(auth, name, args)
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
         if name == "topic_history":
@@ -530,7 +547,8 @@ class Application:
         if method == "GET" and parts == ["projects"]:
             return {
                 "projects": [
-                    {"id": p, "title": self.config["projects"][p].get("title", p)}
+                    {"id": p, "title": self.config["projects"][p].get("title", p),
+                     **self.workspaces.project_info(auth, p)}
                     for p in auth["projects"]
                 ]
             }
@@ -541,6 +559,8 @@ class Application:
         permissions = auth.get(
             "permissions", ["read", "notes", "reruns", "corrections", "retries"]
         )
+        if method == "POST" and resource == "wiki" and len(parts) == 4:
+            return self.workspaces.invoke(auth, project, parts[3], a, web=True)
         if method == "POST" and len(parts) == 3:
             if resource not in permissions:
                 fail("forbidden", "operation not permitted", 403)
@@ -564,17 +584,17 @@ class Application:
             if len(parts) == 7 and (len(parts[6]) > 10 or not parts[6].isdecimal()):
                 fail("invalid_input", "invalid Wiki page offset")
             offset = int(parts[6]) if len(parts) == 7 else 0
-            return self.store.historical_wiki(project, parts[3], node, offset)
+            return self.workspaces.historical(auth, project, parts[3], node, offset)
         if len(parts) == 3 and resource == "dispatcher":
             return visible_dispatcher(self.store.dispatcher(project))
         if len(parts) == 3 and resource == "snapshot":
-            data = self.store.snapshot(project, include_dispatcher=True)
+            data = self.workspaces.project_snapshot(auth, project, include_dispatcher=True)
             data["dispatcher"] = visible_dispatcher(data["dispatcher"])
             return dict(data, permissions=permissions)
         if len(parts) == 3 and resource == "display-names":
             with self.store.connection() as db:
                 return {"entries": self.store.display_name_entries(db, project)}
-        data = self.store.snapshot(project)
+        data = self.workspaces.project_snapshot(auth, project)
         if resource not in {"tasks", "messages", "batches", "runs", "events", "notes"}:
             fail("not_found", "unknown resource", 404)
         if len(parts) == 3:
@@ -722,10 +742,19 @@ class Handler(BaseHTTPRequestHandler):
                     detail["details"] = ex.details
                 out = {"error": detail}
                 error = True
+            content = []
+            if not error and params.get("name") in ("wiki_image", "wiki_packet") and "data" in out:
+                # Present the actual image to a multimodal client. Avoid a second
+                # base64 copy in textual context or in the structured metadata.
+                path = params["arguments"]["path"]
+                suffix = path.rsplit(".", 1)[1].lower()
+                mime = "image/" + ("jpeg" if suffix == "jpg" else suffix)
+                content.append(dict(type="image", data=out.pop("data"), mimeType=mime))
+                out.update(path=path, mimeType=mime)
             result = {
                 "isError": error,
                 "structuredContent": out,
-                "content": [{"type": "text", "text": packed(out)}],
+                "content": [{"type": "text", "text": packed(out)}, *content],
             }
         else:
             return self.rpc_error(req, -32601, "method not found", 404 if modern else 200)

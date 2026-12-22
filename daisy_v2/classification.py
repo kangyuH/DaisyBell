@@ -87,7 +87,8 @@ def enrich(db, project, tasks):
     sql = """SELECT DISTINCT c.task_id,c.library,c.node_id,c.delivery_period,n.title,n.aliases
              FROM current_classification c LEFT JOIN wiki_nodes n
                ON n.project=c.project AND n.library=c.library AND n.version=c.version AND n.id=c.node_id
-             WHERE c.project=?"""
+             WHERE c.project=? AND NOT EXISTS(
+                SELECT 1 FROM wiki_workspaces w WHERE w.project=c.project AND w.library<>c.library)"""
     args = [project]
     if len(targets) <= 100:
         sql += " AND task_id IN (" + ",".join("?" for _ in targets) + ")"
@@ -114,7 +115,9 @@ def referenced_pages(db, project):
                           FROM event_topics e JOIN wiki_nodes n
                             ON n.project=e.project AND n.library=e.library
                             AND n.version=e.version AND n.id=e.node_id
-                          WHERE e.project=? ORDER BY e.library,e.version,e.node_id""", (project,))
+                          WHERE e.project=? AND NOT EXISTS(
+                            SELECT 1 FROM wiki_workspaces w WHERE w.project=e.project AND w.library<>e.library)
+                          ORDER BY e.library,e.version,e.node_id""", (project,))
 
 
 def filters(args, params):

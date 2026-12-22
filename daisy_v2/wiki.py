@@ -18,10 +18,21 @@ CREATE TABLE IF NOT EXISTS wiki_nodes(
  PRIMARY KEY(project,library,version,id),
  FOREIGN KEY(project,library,version) REFERENCES wiki_releases(project,library,version));
 CREATE INDEX IF NOT EXISTS wiki_directory ON wiki_nodes(project,library,version,position);
+CREATE TABLE IF NOT EXISTS wiki_workspaces(
+ project TEXT PRIMARY KEY, library TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wiki_adoptions(
+ project TEXT, generation INTEGER, library TEXT NOT NULL, version INTEGER NOT NULL,
+ snapshot TEXT NOT NULL, actor TEXT NOT NULL, nonce TEXT NOT NULL, at INTEGER NOT NULL,
+ PRIMARY KEY(project,generation), UNIQUE(project,actor,nonce),
+ FOREIGN KEY(project,library,version) REFERENCES wiki_releases(project,library,version));
 CREATE TABLE IF NOT EXISTS run_wiki(
  run_id TEXT PRIMARY KEY, project TEXT NOT NULL, library TEXT NOT NULL, version INTEGER NOT NULL,
  FOREIGN KEY(project,run_id) REFERENCES runs(project,id),
  FOREIGN KEY(project,library,version) REFERENCES wiki_releases(project,library,version));
+CREATE TABLE IF NOT EXISTS run_wiki_adoptions(
+ run_id TEXT PRIMARY KEY REFERENCES run_wiki(run_id), project TEXT NOT NULL, generation INTEGER NOT NULL,
+ FOREIGN KEY(project,run_id) REFERENCES runs(project,id),
+ FOREIGN KEY(project,generation) REFERENCES wiki_adoptions(project,generation));
 """
 
 DIRECTORY_SIZE = 24
@@ -94,6 +105,7 @@ def validate(data, library, version):
             or node in parents
             or (parent is not None and not key(parent))
             or not positive(page.get("revision"))
+            or page["revision"] > version
             or not strings([page.get("title")])
             or not strings(page.get("aliases"))
             or not strings(page.get("refs"))
@@ -112,10 +124,13 @@ def validate(data, library, version):
 
 
 def install(db, project, binding):
+    data = json.loads(Path(binding["path"]).read_text(encoding="utf-8"))
+    return install_data(db, project, binding["library"], binding["version"], data)
+
+
+def install_data(db, project, library, version, data, *, integrated=False):
     from .store import packed
 
-    library, version = binding["library"], binding["version"]
-    data = json.loads(Path(binding["path"]).read_text(encoding="utf-8"))
     validate(data, library, version)
     fingerprint = hashlib.sha256(packed(data).encode()).hexdigest()
     scope = (project, library, version)
@@ -126,6 +141,8 @@ def install(db, project, binding):
     if old:
         if old[0] != fingerprint:
             raise ValueError("a published Wiki version cannot be replaced")
+        if integrated:
+            check_projection(db, *scope, fingerprint)
     else:
         db.execute("INSERT INTO wiki_releases VALUES(?,?,?,?)", (*scope, fingerprint))
         for i, doc in enumerate(data["pages"]):
@@ -145,6 +162,65 @@ def install(db, project, binding):
                 ),
             )
     return (library, version)
+
+
+def check_projection(db, project, library, version, expected):
+    """Verify a restored dispatch ledger against the exact integrated payload."""
+    from .store import digest, packed
+    nodes = db.execute("""SELECT id,title,parent,aliases,refs,revision,body,position
+                        FROM wiki_nodes WHERE project=? AND library=? AND version=? ORDER BY position""",
+                       (project, library, version))
+    pages = []
+    for row in nodes:
+        if row["position"] != len(pages):
+            raise ValueError("incomplete Wiki directory")
+        page = {key: row[key] for key in ("id", "title", "parent", "revision")}
+        page.update(aliases=json.loads(row["aliases"]), refs=json.loads(row["refs"]))
+        pages.append(dict(page=page, body=row["body"], version=version))
+    if digest(packed(dict(library=library, version=version, published=version, pages=pages))) != expected:
+        raise ValueError("Wiki dispatch copy differs from its publication")
+
+
+def selection(db, project, initial=None):
+    row = db.execute("""SELECT generation,library,version,snapshot FROM wiki_adoptions
+                        WHERE project=? ORDER BY generation DESC LIMIT 1""", (project,)).fetchone()
+    if row:
+        return dict(row)
+    library, version = initial or (None, None)
+    return dict(generation=0, library=library, version=version, snapshot=None)
+
+
+def adopt(db, project, actor, nonce, generation, data, snapshot, now):
+    from .store import fail
+
+    library, version = data["library"], data["version"]
+    result = dict(generation=generation + 1, library=library, version=version, snapshot=snapshot)
+    prior = db.execute("""SELECT generation,library,version,snapshot FROM wiki_adoptions
+                          WHERE project=? AND actor=? AND nonce=?""", (project, actor, nonce)).fetchone()
+    if prior:
+        if dict(prior) != result:
+            fail("conflict", "adoption request ID already used", 409)
+        return result
+    if selection(db, project)["generation"] != generation:
+        fail("conflict", "project selection changed, read it again", 409)
+    if db.execute("""SELECT 1 FROM wiki_adoptions
+                     WHERE project=? AND library=? AND version=? AND snapshot<>?""",
+                  (project, library, version, snapshot)).fetchone():
+        fail("conflict", "cannot replace an adopted edition", 409)
+    try:
+        install_data(db, project, library, version, data, integrated=True)
+    except ValueError as exc:
+        fail("conflict", str(exc), 409)
+    db.execute("INSERT INTO wiki_adoptions VALUES(?,?,?,?,?,?,?,?)",
+               (project, generation + 1, library, version, snapshot, actor, nonce, int(now)))
+    return result
+
+
+def hide_citations(receipt):
+    receipt.pop("knowledge_version", None)
+    for action in receipt.get("actions", []):
+        for field in ("knowledge_ids", "wiki_refs", "basis", "knowledge_gap"):
+            action.pop(field, None)
 
 
 def pinned(db, project, rid):

@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from . import classification, fragments, wiki
+from . import classification, dispatch_context, fragments, wiki
 from .events import DISPATCHER_EVENTS, DISPATCHER_HISTORY, EVENT_SCHEMA, snapshot_events
 
 
@@ -120,6 +120,8 @@ CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,project TEXT NOT NULL,batch_
  knowledge TEXT,knowledge_version TEXT,started REAL,UNIQUE(project,request_key));
 CREATE TABLE IF NOT EXISTS run_users(
  run_id TEXT PRIMARY KEY REFERENCES runs(id), user_id TEXT NOT NULL, name TEXT);
+CREATE TABLE IF NOT EXISTS run_bots(
+ run_id TEXT PRIMARY KEY REFERENCES runs(id), bot_id TEXT NOT NULL, name TEXT);
 CREATE INDEX IF NOT EXISTS candidate ON runs(project,queue,state);
 CREATE INDEX IF NOT EXISTS session_key ON runs(session_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS first_run ON runs(batch_id) WHERE reason='mention';
@@ -220,21 +222,32 @@ class Store:
         # Advisory UI cache only. Each claim must supply its own capabilities.
         self._entry_reports = {}
         self.wiki_releases = {}
+        self.managed_wikis = {}
         self.represented_users = {}
         self._entry_lock = threading.Lock()
         self._entry_ttl = max(30, 2 * self.lease_seconds)
         bindings = []
         for project, config in projects.items():
+            if "wiki_workspace" in config:
+                spec = config["wiki_workspace"]
+                if (not isinstance(spec, dict) or not {"library", "directory"} <= spec.keys()
+                        or spec.keys() - {"library", "directory", "title", "dispatch"}
+                        or not isinstance(spec["directory"], str)
+                        or type(spec.get("dispatch", False)) is not bool):
+                    raise ValueError("invalid project Wiki settings")
             if "wiki" in config and "represented_user" not in config:
                 raise ValueError("Wiki dispatch requires a represented_user")
             if "represented_user" in config:
-                user = config["represented_user"]
-                if (not isinstance(user, dict) or "id" not in user or user.keys() - {"id", "name"}
-                        or not all(isinstance(v, str) and v.strip() and v == v.strip()
-                                   and v.isprintable() and len(v) <= 256 for v in user.values())):
-                    raise ValueError("represented_user needs an id and optional display name")
-                self.represented_users[project] = dict(user)
+                self.represented_users[project] = dispatch_context.principal(
+                    config["represented_user"], "represented_user")
             for b in config.get("bindings", [config]):
+                if "represented_bot" in b:
+                    bot = dispatch_context.principal(b["represented_bot"], "represented_bot")
+                    if bot["id"] == self.represented_users.get(project, {}).get("id"):
+                        raise ValueError("represented user and bot must be distinct")
+                    b = dict(b, represented_bot=bot)
+                elif config.get("wiki_workspace", {}).get("dispatch") is True:
+                    raise ValueError("each dispatch binding requires a represented_bot")
                 bindings.append((b["identity"], b["chat_id"], project, b))
         if len({x[:2] for x in bindings}) != len(bindings):
             raise ValueError("ambiguous project binding")
@@ -259,6 +272,18 @@ class Store:
             db.execute("""INSERT OR IGNORE INTO platform_messages(project,identity,platform_id,canonical_id)
                 SELECT project,identity,id,id FROM messages ORDER BY seq""")
             for project, config in projects.items():
+                workspace = config.get("wiki_workspace")
+                if workspace is not None:
+                    library = workspace["library"]
+                    if not wiki.key(library) or config.get("wiki", {}).get("library", library) != library:
+                        raise ValueError("inconsistent workspace library")
+                    wiki.check_time_zone(config.get("time_zone", "UTC"))
+                    self.managed_wikis[project] = library
+                managed = db.execute("SELECT library FROM wiki_workspaces WHERE project=?", (project,)).fetchone()
+                if managed:
+                    self.managed_wikis[project] = managed[0]
+                    if workspace is not None and library != managed[0]:
+                        raise ValueError("an existing Wiki binding cannot be replaced")
                 if "wiki" in config:
                     wiki.check_time_zone(config.get("time_zone", "UTC"))
                     self.wiki_releases[project] = wiki.install(db, project, config["wiki"])
@@ -432,6 +457,9 @@ class Store:
                     "SELECT id FROM runs WHERE batch_id=? AND reason='mention'",
                     (bid,),
                 )["id"]
+            elif "represented_bot" in binding and dispatch_context.sent(db, project, identity, chat, platform_id):
+                # Keep the observation as history, never wake on our own sent message.
+                bid = rid = None
             elif set(mentions).intersection(binding.get("mentions", [])):
                 seq = one(
                     db,
@@ -467,6 +495,11 @@ class Store:
                     """SELECT m.id FROM messages m WHERE m.project=? AND m.chat_id=?
                     AND m.identity=? AND m.seq<=? AND (m.id=? OR m.topic_id=?) AND m.received>=?
                     AND NOT EXISTS(SELECT 1 FROM members b WHERE b.project=m.project AND b.message_id=m.id)
+                    AND (?=0 OR NOT EXISTS(
+                      SELECT 1 FROM platform_messages p JOIN lark_outbox o
+                      ON o.project=p.project AND o.identity=p.identity AND o.message_id=p.platform_id
+                      WHERE p.project=m.project AND p.identity=m.identity AND p.canonical_id=m.id
+                        AND o.chat_id=m.chat_id AND o.status='sent'))
                     ORDER BY m.seq""",
                     (
                         project,
@@ -476,6 +509,7 @@ class Store:
                         mid,
                         topic,
                         float(binding.get("tracking_since", 0)),
+                        int("represented_bot" in binding),
                     ),
                 ).fetchall()
                 if not any(m[0] == mid for m in members):
@@ -830,12 +864,18 @@ class Store:
                 context = config.get("knowledge", "")
                 version = str(config.get("knowledge_version", "1"))
                 # Neither retries nor a changed trigger binding can change the person represented.
+                if run["knowledge"] is None:
+                    dispatch_context.pin_bot(db, project, run, self.bindings,
+                                             required=config.get("wiki_workspace", {}).get("dispatch") is True)
                 if run["knowledge"] is None and project in self.represented_users:
                     user = self.represented_users[project]
                     db.execute("INSERT INTO run_users VALUES(?,?,?)", (rid, user["id"], user.get("name")))
-                if project in self.wiki_releases and run["knowledge"] is None:
-                    library, number = self.wiki_releases[project]
+                if run["knowledge"] is None and (binding := self.wiki_binding(db, project)):
+                    library, number = binding["library"], binding["version"]
                     db.execute("INSERT INTO run_wiki VALUES(?,?,?,?)", (rid, project, library, number))
+                    if binding["generation"]:
+                        db.execute("INSERT INTO run_wiki_adoptions VALUES(?,?,?)",
+                                   (rid, project, binding["generation"]))
                     context = {"time_zone": config.get("time_zone", "UTC")}
                     version = f"{library}@{number}"
                 db.execute(
@@ -952,7 +992,18 @@ class Store:
         ).fetchone()
         if row is None:
             fail("lease_lost", "inactive session or wrong project", 403)
+        if not self.dispatch_allowed(db, project, row["id"]):
+            fail("forbidden", "Wiki dispatch permission revoked", 403)
         return dict(row)
+
+    def dispatch_allowed(self, db, project, rid):
+        if project not in self.managed_wikis:
+            return True
+        release = wiki.pinned(db, project, rid)
+        if not release:
+            return True
+        return (self.projects[project].get("wiki_workspace", {}).get("dispatch") is True
+                and self.managed_wikis[project] == release["library"])
 
     @staticmethod
     def enrich_messages(db, messages):
@@ -998,14 +1049,15 @@ class Store:
         targets = {r["id"]: r for r in runs}
         if not targets:
             return
-        sql = """SELECT r.id,u.user_id,u.name,w.library,w.version
+        sql = """SELECT r.id,u.user_id,u.name,w.library,w.version,b.bot_id,b.name
                  FROM runs r LEFT JOIN run_users u ON u.run_id=r.id
+                 LEFT JOIN run_bots b ON b.run_id=r.id
                  LEFT JOIN run_wiki w ON w.run_id=r.id WHERE r.project=?"""
         params = [project]
         if len(runs) == 1:
             sql += " AND r.id=?"
             params.append(runs[0]["id"])
-        for rid, user_id, name, library, version in db.execute(sql, params):
+        for rid, user_id, name, library, version, bot_id, bot_name in db.execute(sql, params):
             run = targets.get(rid)
             if run is None:
                 continue
@@ -1013,6 +1065,10 @@ class Store:
                 run["represented_user"] = {"id": user_id}
                 if name:
                     run["represented_user"]["name"] = name
+            if bot_id:
+                run["represented_bot"] = {"id": bot_id}
+                if bot_name:
+                    run["represented_bot"]["name"] = bot_name
             if library:
                 run["wiki"] = dict(library=library, version=version)
 
@@ -1042,11 +1098,10 @@ class Store:
             if name == "run_context":
                 public = self.public_run(run)
                 self.enrich_runs(db, project, [public])
-                return dict(
-                    public,
-                    run_id=rid,
-                    previous_receipt=self.receipt(db, run["previous_run_id"]),
-                )
+                previous = self.receipt(db, run["previous_run_id"])
+                if previous and not self.dispatch_allowed(db, project, run["previous_run_id"]):
+                    wiki.hide_citations(previous)
+                return dict(public, run_id=rid, previous_receipt=previous)
             if name == "dispatch_result":
                 return {"receipt": self.receipt(db, rid), "state": run["state"]}
             if name == "batch_context":
@@ -1069,7 +1124,9 @@ class Store:
                     ((digest(token), m["id"]) for m in rows[:limit]),
                 )
                 messages = self.enrich_messages(db, rows[:limit])
+                dispatch_context.flag_echoes(db, run, messages)
                 if wiki.pinned(db, project, rid):
+                    dispatch_context.annotate_messages(db, run, messages)
                     wiki.add_sent_at(messages, json.loads(run["knowledge"])["time_zone"])
                 return {
                     "batch_id": bid,
@@ -1085,50 +1142,26 @@ class Store:
                     )
                 }
             if name == "task_detail":
-                return self.task_detail(db, project, need(a.get("task_id"), "task_id"), a.get("limit"))
+                task = self.task_detail(db, project, need(a.get("task_id"), "task_id"), a.get("limit"))
+                if wiki.pinned(db, project, rid):
+                    dispatch_context.annotate_sources(db, run, task["events"])
+                return task
             if name == "message_context":
-                batch = one(
-                    db,
-                    """SELECT b.*,m.identity FROM batches b JOIN messages m ON b.project=m.project AND b.anchor=m.id
-                    WHERE b.id=?""",
-                    (bid,),
-                )
-                current = one(
-                    db,
-                    """SELECT * FROM messages WHERE project=? AND id=? AND chat_id=? AND identity=? AND seq<=?
-                    AND (topic_id=? OR id=?)""",
-                    (
-                        project,
-                        need(a.get("message_id"), "message_id"),
-                        batch["chat_id"],
-                        batch["identity"],
-                        batch["cutoff"],
-                        batch["topic_id"],
-                        batch["anchor"],
-                    ),
-                    "visible message",
-                )
+                batch = dispatch_context.batch_scope(db, bid)
+                current = dispatch_context.visible(batch, db, need(a.get("message_id"), "message_id"))
                 before = current["seq"] + 1
                 if a.get("before_seq") is not None:
-                    if not isinstance(a["before_seq"], int):
-                        fail("invalid_input", "before_seq must be an integer")
+                    if type(a["before_seq"]) is not int or not 0 <= a["before_seq"] < 2**63:
+                        fail("invalid_input", "before_seq must be a nonnegative integer")
                     before = min(before, a["before_seq"])
-                rows = allrows(
-                    db,
-                    """SELECT * FROM messages WHERE project=? AND chat_id=? AND identity=? AND seq<? AND
-                    (topic_id=? OR id=?) ORDER BY seq DESC LIMIT 51""",
-                    (
-                        project,
-                        batch["chat_id"],
-                        batch["identity"],
-                        before,
-                        batch["topic_id"],
-                        batch["anchor"],
-                    ),
-                )
+                rows = dispatch_context.visible(batch, db, None, history_before=before)
+                context = self.enrich_messages(db, list(reversed(rows[:50])) + [current])
+                dispatch_context.flag_echoes(db, run, context)
+                if wiki.pinned(db, project, rid):
+                    dispatch_context.annotate_messages(db, run, context)
                 return {
-                    "message": self.enrich_messages(db, [current])[0],
-                    "history": self.enrich_messages(db, list(reversed(rows[:50]))),
+                    "message": context[-1],
+                    "history": context[:-1],
                     "tasks": allrows(
                         db,
                         """SELECT DISTINCT t.* FROM tasks t JOIN events e ON e.project=t.project AND e.task_id=t.id
@@ -1207,6 +1240,7 @@ class Store:
                     "read every page of batch_context before submitting",
                     409,
                 )
+            outbound = dispatch_context.echoes(db, run, members)
             coverage = {mid: set() for mid in members}
             source_ids = {}
             for action in actions:
@@ -1216,6 +1250,8 @@ class Store:
                 if ref in source_ids:
                     fail("invalid_sources", "duplicate action ref")
                 source_ids[ref] = attribution.add(action)
+                if action.get("kind") != "reuse" and outbound.intersection(source_ids[ref]):
+                    fail("outbound_echo", "outbound echoes cannot create new work, reread batch_context", 409)
                 for mid in source_ids[ref]:
                     coverage[mid].add(ref)
             declared = set()
@@ -1664,6 +1700,18 @@ class Store:
                 settings = self.dispatcher_settings(db, project)
                 data["dispatcher"] = self.dispatcher_status(db, project, settings)
             return dict(data, project=project)
+
+    def wiki_binding(self, db, project):
+        initial = self.wiki_releases.get(project)
+        current = wiki.selection(db, project, initial)
+        if not current["version"]:
+            return None
+        if project in self.managed_wikis:
+            workspace = self.projects[project].get("wiki_workspace", {})
+            if (workspace.get("dispatch") is not True or project not in self.represented_users
+                    or current["library"] != self.managed_wikis[project]):
+                fail("forbidden", "project Wiki dispatch is not authorized", 403)
+        return current
 
     def historical_wiki(self, project, rid, node_id=None, offset=0):
         with self.connection() as db:
