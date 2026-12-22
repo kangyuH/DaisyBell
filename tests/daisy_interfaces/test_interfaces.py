@@ -213,6 +213,10 @@ else:
         self.assertNotEqual(parent, "sent-by-test")
         self.assertEqual(store.send_args(project, "room", parent)["reply_to"], "sent-by-test")
         self.assertEqual(store.send_args(project, "room", "sent-by-test")["reply_to"], "sent-by-test")
+        self.assertTrue(messages[parent]["context_only"])
+        self.assertEqual(messages[parent]["outbound_task_ids"], ["T-1"])
+        self.assertNotIn("context_only", messages["sent-by-test"])
+        self.assertNotIn("context_only", messages["canonical-reply"])
         self.assertEqual(messages["canonical-reply"]["reply_to_task_id"], "T-1")
         self.assertNotIn("reply_to_task_id", messages["different-chat"])
 
