@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wiki 知识库编辑"
+  short_description: "梳理概念与沿革，撰写和修订可追溯的 Wiki 条目，组织独立审阅后交稿"
+  default_prompt: "请用 $wiki-editor 把这些资料整合进现有 Wiki，保留关键例外和来源，经独立审阅达成一致后交稿。"

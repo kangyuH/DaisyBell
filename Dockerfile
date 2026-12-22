@@ -13,13 +13,16 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /opt/daisy
 # Private subprocess integrations can use the distribution's Python shebang.
 RUN ln -s /usr/local/bin/python3 /usr/bin/python3
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+COPY daisy_wiki/requirements.txt daisy_wiki/
+RUN python3 -m pip install --disable-pip-version-check --no-cache-dir -r daisy_wiki/requirements.txt
 COPY LICENSE ./
 COPY --from=uploader /daisy-bot-upload /usr/local/bin/daisy-bot-upload
 COPY daisy_v2/ daisy_v2/
+COPY daisy_wiki/ daisy_wiki/
 COPY daisy_ui/ daisy_ui/
 COPY daisy_lark/__init__.py daisy_lark/gateway.py daisy_lark/outbound.py daisy_lark/diagnostics.py daisy_lark/stream_upload.py daisy_lark/
-COPY daisy_agent/skills/daisy-developer/SKILL.md daisy_agent/skills/daisy-developer/SKILL.md
-COPY daisy_agent/skills/dispatcher/SKILL.md daisy_agent/skills/dispatcher/SKILL.md
+COPY daisy_agent/skills/ daisy_agent/skills/
 
 USER 65532:65532
 EXPOSE 8090

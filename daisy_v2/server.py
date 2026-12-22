@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import developer_protocol as protocol
+from . import workspaces
 from .deliveries import Deliveries, issue
 from .delivery_tools import delivery_tools
 from .sender_names import SenderNames
@@ -359,6 +360,8 @@ DEVELOPER_TOOLS.update(delivery_tools(spec))
 
 
 def tools_for(role):
+    if role in workspaces.AGENTS:
+        return workspaces.tools_for(role)
     return DEVELOPER_TOOLS if role == "developer" else TOOLS
 
 
@@ -401,7 +404,7 @@ class Application:
             not t
             or not isinstance(v, dict)
             or not set(v["projects"]) <= config["projects"].keys()
-            or v["role"] not in {"human", "daemon", "ingress", "sender", "developer"}
+            or v["role"] not in {"human", "daemon", "ingress", "sender", "developer", *workspaces.AGENTS}
             or (
                 v["role"] == "developer"
                 and (
@@ -414,6 +417,7 @@ class Application:
             for t, v in self.tokens.items()
         ):
             raise ValueError("invalid credentials configuration")
+        self.workspaces = workspaces.Workspaces(config["projects"], self.tokens)
 
     def auth(self, token):
         if not token:
@@ -495,8 +499,16 @@ class Application:
         if not tool or auth["role"] not in tool[0]:
             fail("forbidden", "tool unavailable for this role", 403)
         verify_args(tool[1]["inputSchema"], args)
+        if name == "wiki_libraries":
+            return dict(libraries=[
+                dict(project=p, library=self.workspaces.stores[p].library)
+                for p in auth["projects"] if self.workspaces.grants(auth, p)
+            ])
         project = args["project"]
         self.project(auth, project)
+        if auth["role"] in workspaces.AGENTS:
+            payload = {k: v for k, v in args.items() if k != "project"}
+            return self.workspaces.invoke(auth, project, name.removeprefix("wiki_"), payload, web=False)
         if name in ("prepare_delivery", "commit_delivery"):
             return self.deliveries.call(auth["actor"], token, name, args)
         if name == "send_message":
@@ -523,7 +535,8 @@ class Application:
         if method == "GET" and parts == ["projects"]:
             return {
                 "projects": [
-                    {"id": p, "title": self.config["projects"][p].get("title", p)}
+                    {"id": p, "title": self.config["projects"][p].get("title", p),
+                     **self.workspaces.project_info(auth, p)}
                     for p in auth["projects"]
                 ]
             }
@@ -534,6 +547,8 @@ class Application:
         permissions = auth.get(
             "permissions", ["read", "notes", "reruns", "corrections", "retries"]
         )
+        if method == "POST" and resource == "wiki" and len(parts) == 4:
+            return self.workspaces.invoke(auth, project, parts[3], a, web=True)
         if method == "POST" and len(parts) == 3:
             if resource not in permissions:
                 fail("forbidden", "operation not permitted", 403)
@@ -706,10 +721,19 @@ class Handler(BaseHTTPRequestHandler):
                     detail["details"] = ex.details
                 out = {"error": detail}
                 error = True
+            content = []
+            if not error and params.get("name") in ("wiki_image", "wiki_packet") and "data" in out:
+                # Present the actual image to a multimodal client. Avoid a second
+                # base64 copy in textual context or in the structured metadata.
+                path = params["arguments"]["path"]
+                suffix = path.rsplit(".", 1)[1].lower()
+                mime = "image/" + ("jpeg" if suffix == "jpg" else suffix)
+                content.append(dict(type="image", data=out.pop("data"), mimeType=mime))
+                out.update(path=path, mimeType=mime)
             result = {
                 "isError": error,
                 "structuredContent": out,
-                "content": [{"type": "text", "text": packed(out)}],
+                "content": [{"type": "text", "text": packed(out)}, *content],
             }
         else:
             return self.rpc_error(req, -32601, "method not found", 404 if modern else 200)

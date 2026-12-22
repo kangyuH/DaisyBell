@@ -36,6 +36,10 @@ python3 -m acceptance.developer_handoff wire "$HOME/daisy-demo"
 2. 在「任务」中打开 **Monthly report**，找到测试依据 `tests/month-boundary`。再打开子任务 **Check month boundary**，查看另一位同事留下的验证记录 **Month boundary verified**。
 3. 体验结束后，在终端一按 `Ctrl+C` 停止演示。演示数据和令牌保留在本机。
 
+## 试用项目知识库
+
+要在同一工作台改一页 Wiki、发布新版，再对照项目采用版和最新发布版的原文与图片，可以运行[虚构图册演示](docs/project-wiki.md#try-a-private-example)。演示使用临时目录，退出即清理。它需要 Git 和 [Wiki 依赖](daisy_wiki/requirements.txt)。
+
 ## 在团队中使用
 
 - [部署工作台](docs/guide.md#start-a-service)或[使用容器](docs/guide.md#run-the-core-in-a-container)。Daisy 将任务和消息保存在你管理的 SQLite 数据库中。

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wiki 独立审阅"
+  short_description: "独立核对 Wiki 的事实、主次与可读性，按具体证据复审修订稿"
+  default_prompt: "请用 $wiki-reviewer 独立审阅这篇 Wiki，对照原始资料说明哪些问题影响交付、怎样才算解决。"

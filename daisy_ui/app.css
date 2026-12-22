@@ -2700,3 +2700,23 @@ textarea {
     .trail { gap: 6px; }
   }
 }
+#project-wiki {
+  flex: 1;
+  min-height: 0;
+}
+#project-wiki iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: none;
+}
+@media (max-width: 500px) {
+  #daily #mast:has([data-act="view:wiki"]) #nav {
+    flex-shrink: 0;
+    gap: 9px;
+  }
+  #daily #mast:has([data-act="view:wiki"]) .project {
+    min-width: 0;
+    flex: 1;
+  }
+}

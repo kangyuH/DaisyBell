@@ -60,6 +60,34 @@ def check_skill(url, token, name):
     assert resource["_meta"] == {"daisy_sha256": hashlib.sha256(data).hexdigest(), "daisy_size": len(data)}
 
 
+def check_project_wiki(url, *, initial):
+    def rpc(method, **params):
+        return request(url, "/mcp", "wiki-agent", {
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        })["result"]
+
+    def call(name, **fields):
+        result = rpc("tools/call", name="wiki_" + name,
+                     arguments=dict(project="example", library="atlas", **fields))
+        assert not result.get("isError"), name
+        return result["structuredContent"]
+
+    if initial:
+        for asset in ("index.html", "app.js", "app.css", "reader.js"):
+            assert request(url, "/ui/wiki/" + asset)
+        lock = Path(__file__).resolve().parents[1] / "daisy_agent" / "skills" / "wiki.lock.json"
+        expected = json.loads(lock.read_bytes())
+        resources = rpc("resources/list")["resources"]
+        assert {entry["name"] for entry in resources} == set(expected["files"])
+        for entry in resources:
+            content, = rpc("resources/read", uri=entry["uri"])["contents"]
+            digest = hashlib.sha256(content["text"].encode()).hexdigest()
+            assert digest == expected["files"][entry["name"]]
+        call("save", base=0, note="Example draft", request_id="first",
+             pages=[dict(id="desk", title="Desk", body="Use a ticket.", revision=0)])
+    assert call("read", page="desk", version="draft")["body"] == "Use a ticket."
+
+
 def dispatch_deadline(url, run_id, message):
     def call(token, name, **fields):
         result = request(url, "/mcp", token, {
@@ -102,8 +130,11 @@ def exercise(image, root):
         "db": "/var/lib/daisy/ledger.sqlite3", "host": "0.0.0.0", "port": 8090,
         "projects": {project: {"identity": "example-bot", "chat_id": "room",
                                "mentions": ["example-bot"],
+                               "wiki_workspace": {"library": "atlas", "directory": "/var/lib/daisy/wiki"},
                                "seed_tasks": [{"id": "T-1", "title": "A"}, {"id": "T-2", "title": "B"}]}},
         "tokens": {
+            "wiki-agent": {"role": "wiki_editor", "actor": "test-writer", "projects": [project],
+                           "wiki_access": {project: {"library": "atlas", "permissions": ["read", "edit"]}}},
             "worker": {"role": "daemon", "projects": [project]},
             "operator": {"role": "human", "projects": [project]},
             "ingress": {"role": "ingress", "projects": [project]},
@@ -183,6 +214,7 @@ def exercise(image, root):
             assert request(url, path)
         assert [p["id"] for p in request(url, "/api/projects", "operator")["projects"]] == [project]
         check_skill(url, "developer", "daisy-developer")
+        check_project_wiki(url, initial=True)
         event = {"identity": "example-bot", "chat_id": "room", "topic_id": "topic",
                  "sender": "ou_writer", "message_id": "example-parent", "text": "A and B are due Friday", "mentions": ["example-bot"]}
         run_id = request(url, "/api/events", "ingress", event)["run_id"]
@@ -217,6 +249,7 @@ def exercise(image, root):
         result = mcp("tools/call", send)
         assert not result.get("isError") and "example-reply" in result["content"][0]["text"]
         restart()
+        check_project_wiki(url, initial=False)
         assert request(url, "/api/events", "ingress", event)["run_id"] == run_id
         second = mcp("tools/call", {"name": "task_detail", "arguments":
                      dict(task, task_id="T-2", include_original=True)})["structuredContent"]
@@ -237,4 +270,4 @@ if __name__ == "__main__":
     parser.add_argument("image")
     with tempfile.TemporaryDirectory() as working:
         exercise(parser.parse_args().image, Path(working))
-    print("Packaged core passed HTTP, MCP, streaming attachment, simulated reply and restart checks.")
+    print("Packaged core passed HTTP, MCP, project Wiki, streaming attachment, simulated reply and restart checks.")

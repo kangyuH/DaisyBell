@@ -6,6 +6,7 @@ node_modules/
 .env.*
 *.token
 *.sqlite*
+content.git/
 *.db
 *.db-*
 *.jsonl

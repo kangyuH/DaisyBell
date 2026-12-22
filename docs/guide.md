@@ -301,6 +301,8 @@ Set `DAISY_CORE_PORT` to choose the host loopback port. For Feishu operations, u
 
 ## Delivery and acceptance
 
+The optional [project Wiki](project-wiki.md) adds a private Git library to the workbench. A project without a Wiki can start with the standard library alone. For the full test suite use Git and install the Wiki dependencies in your test environment with `python3 -m pip install -r daisy_wiki/requirements.txt`.
+
 1. Verify the selected frozen reference and the synthetic domain tests. Exchange private reference material out of band and keep it outside the checkout.
 2. Exercise ingress, scoped reads/writes, task versions, lease competition, failed/cancelled attempts, manual corrections and reruns through the service contracts. Browsers and agents use the same database-backed domain rules.
 3. Exercise the native runtimes on separate clean ledgers using synthetic input. Verify event sources, per-message receipts and final queue confirmation. For a private frozen projection, the replay driver resubmits recorded decisions and compares the durable result. This tests service parity independently of model judgement.

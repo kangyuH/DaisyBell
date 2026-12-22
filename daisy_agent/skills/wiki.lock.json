@@ -1,0 +1,25 @@
+{
+  "source": "https://github.com/kangyuH/wiki-skills",
+  "commit": "a7909c543e7569906957a8fef2623100cd60afa8",
+  "files": {
+    "project-wiki/SKILL.md": "7ac33c1eef917ef31f769687e7f031e4c3a56e396dc6b99e69edc777835e4764",
+    "project-wiki/agents/openai.yaml": "9d8f5eb579d555ff28f6bf2d7f6f2df123f6c50cff90ca6356bcab93df132541",
+    "project-wiki/references/example.md": "694086f9f884664cf0dc8a06a8258d7813ee9f067d718e0b5b515a0bdbb9f338",
+    "project-wiki/references/keywords.md": "b94a1401ec42337918149a306167307716acbce0d6023077f44d59dff4240e51",
+    "project-wiki/references/progress.md": "ff28e8af0c6c25fb7b2fa19f26eb727fc3a62462cbbbafcdb2cae74f6b5434bf",
+    "project-wiki/references/research.md": "b93404d32638d16ea6b2a8ccfdd5e6e48ae478d70a2618bd50607bb02ef66f71",
+    "project-wiki/references/review-artifacts.md": "bcad5aa476a6f7ae318269f6cbc9bf631dbee0575b561b345fbecda979fd048f",
+    "project-wiki/references/tree-to-wiki.md": "85b79e5bc6b47a22054be5c2c1fc74de4b8835a1c5d37808fec6748b13ada173",
+    "project-wiki/scripts/check_progress.py": "71c2d55ba3931ba13de9a5ad8efa2112b8a6e7e276759541f669496fbad326fc",
+    "wiki-editor/SKILL.md": "eea6d9e4065fc469341f000fc58b616d301c74efed09b7b2b1146e3f225253d0",
+    "wiki-editor/agents/openai.yaml": "383f4014d060cfb87a1afe8bc12a1a4d8ef556317c792f6bfd3da0a565095f87",
+    "wiki-editor/references/evidence.md": "1fb20889645ff886bc2ffaa6fe325aee3a0dfc89f02f7a5b7b39b24380fc605e",
+    "wiki-editor/references/review.md": "bce8c8c71470001cd234ed0bc32a48668346221efd6fe3cf861db7070a8fd239",
+    "wiki-editor/references/revision.md": "01e4a6840938260a55a211e60b281000df5336ec102000086285b484fcfe14b0",
+    "wiki-editor/references/scope.md": "295c837972d374447a726afb7bf9e5975c22a3cc0679e417bc893b96eee091b9",
+    "wiki-editor/references/writing.md": "dd474e2a7726ed1fd7615fffd54a556899ded085bd00efedad8ca89d8e65e230",
+    "wiki-editor/scripts/review_gate.py": "6fdaa53a44c0e738ddb31e7d98e5c93e77632eb4a92125bb644c7ff23475fffc",
+    "wiki-reviewer/SKILL.md": "8b24a39318b0657cfd74ec6aa09f9f42ff1dc691096df7f460f932e116b47df7",
+    "wiki-reviewer/agents/openai.yaml": "b73b0898c06ef4b3858f8341e979b2069448d9cda3a262a0e10b5b9c36954035"
+  }
+}
