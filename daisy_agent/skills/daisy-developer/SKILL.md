@@ -2,7 +2,7 @@
 name: daisy-developer
 description: 办理、恢复和交接 Daisy 开发任务，读取目标与证据、记录进展、拆建子任务，用正文和本地附件回复任务中的飞书消息。
 metadata:
-  version: "1.5.0"
+  version: "1.5.1"
 ---
 
 # 办理 Daisy 开发任务
@@ -101,6 +101,8 @@ DAISY_HEADER
 遇到错误时，读取 `error.details` 的 `stage`、`reason`、`action`、`retryable` 和可用的附件位置、平台错误码或日志编号。不要把不可重试的错误当作断线。
 
 ## `send_message` 回执和异常
+
+- `send_message` 和 `prepare_delivery` 返回 `invalid_input` 时，按 `error.details.missing` 和工具声明检查实际提交的字段。不要原样重试。只能传 `reply_to`、只能传空对象、无法提交完整参数或同一错误再次出现时，立即停止并报告阻塞。只报告工具名和缺失的字段名，不附参数内容、票据或凭据。
 
 - 成功后报告飞书 `message_id`，可在 `task_detail.outbound_messages` 核实归属。响应丢失时使用原参数查询同一回执。
 - 遇到 `platform_error`，读取 `error.details` 中的 `stage`、`reason`、`action` 及可能的 `platform_code`、`log_id`。区分消息无效、群成员关系、权限和超时。消息无效时重读任务，按原话确认序号。权限或绑定问题应报告并停止。

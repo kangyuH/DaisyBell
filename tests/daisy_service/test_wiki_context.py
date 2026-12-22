@@ -116,20 +116,22 @@ class WikiContextTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 Application(self.f.config)
 
-    def test_confirmed_outbound_does_not_wake_or_join_next_batch_but_human_reply_does(self):
+    def test_task_linked_echo_is_context_only_and_human_reply_is_the_new_source(self):
         f = self.f
         self.start("ask", mentions=["desk", "writer"])
         self.assertEqual(self.message("ask")["run_id"], f.run_id)
         task = f.task("ask")
         self.sent("sent", task)
-        self.assertIsNone(self.message("sent", sender="desk", mentions=["writer"])["run_id"])
-        (reply,) = self.start("follow", reply_to="sent", sender="writer", text="请再核对封面")
+        self.assertIsNone(self.message("sent", sender="desk", mentions=[])["run_id"])
+        echo, reply = self.start("follow", reply_to="sent", sender="writer", text="请再核对封面")
+        self.assertTrue(echo["context_only"])
+        self.assertEqual(echo["outbound_task_ids"], [task])
         self.assertEqual(reply["reply_to_task_id"], task)
-        self.assertNotIn("outbound_echo", reply)
+        self.assertNotIn("context_only", reply)
         self.assertEqual(reply["context_links"]["reply_to"], "sent")
         context = f.dispatch("message_context", message_id="sent")
         self.assertEqual(context["message"]["sender"], "desk")
-        self.assertTrue(context["message"]["outbound_echo"])
+        self.assertTrue(context["message"]["context_only"])
         result = f.dispatch(
             "apply_decision",
             run_id=f.run_id,
@@ -137,26 +139,38 @@ class WikiContextTests(unittest.TestCase):
             actions=[
                 dict(kind="follow", task_id=task, version=1, ref="a", body="增补封面校验", sources=["follow"])
             ],
-            dispositions=[dict(message_id="follow", actions=["a"])],
+            dispositions=[
+                dict(message_id="sent", noop="回复已登记"),
+                dict(message_id="follow", actions=["a"]),
+            ],
         )
         self.assertEqual(result["receipt"]["actions"][0]["task_id"], task)
-        self.assertEqual(len(f.app.store.snapshot("p")["tasks"]), 1)
+        snapshot = f.app.store.snapshot("p")
+        self.assertEqual(len(snapshot["tasks"]), 1)
+        self.assertEqual({s["message_id"] for s in snapshot["sources"]}, {"ask", "follow"})
 
     def test_late_receipt_is_rechecked_without_rewriting_sealed_members(self):
         f = self.f
+        self.start("original")
+        task = f.task("original")
         self.start("late")
-        self.sent("late")
+        self.sent("late", task)
         with self.assertRaises(Problem) as error:
             f.task("late")
-        self.assertEqual(error.exception.code, "outbound_echo")
+        self.assertEqual(error.exception.code, "invalid_sources")
         (late,) = f.dispatch("batch_context", batch_id=f.batch)["messages"]
-        self.assertTrue(late["outbound_echo"])
+        self.assertTrue(late["context_only"])
         self.noop("late", "已发送的消息回流")
-        self.assertFalse(f.app.store.snapshot("p")["tasks"])
+        self.assertEqual(f.app.store.snapshot("p")["tasks"][0]["version"], 1)
+
+    def test_unlinked_send_does_not_hide_a_genuine_request_on_bot_aware_bindings(self):
         self.sent("shared")
-        self.assertTrue(self.message("shared", identity="second", mentions=["folio"])["run_id"])
-        self.sent("different", chat="elsewhere")
-        self.assertTrue(self.message("different")["run_id"])
+        (unlinked,) = self.start("shared")
+        self.assertNotIn("context_only", unlinked)
+        task = self.f.task("shared")
+        self.sent("other", task, chat="elsewhere")
+        (other,) = self.start("other")
+        self.assertNotIn("context_only", other)
 
     def test_cross_topic_candidate_and_unthreaded_root_are_not_readable_sources(self):
         f = self.f

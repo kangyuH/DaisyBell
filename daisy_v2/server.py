@@ -151,15 +151,23 @@ def send_spec(role, description, required):
             notify={**STRINGS, "description": "Extra people explicitly requested, by exact chat display name."},
             key={**STRING, "description": "Optional for integer replies. Reuse for retries."},
         )
-        schema["anyOf"] = [
-            {"required": ["key"]},
-            {"required": ["reply_to"], "properties": {"reply_to": {"type": "integer", "minimum": 1}}},
+        # Some clients render only the fields inside a union. Keep every developer
+        # input visible, including the nested media fields. send() and the gateway
+        # still validate each combination before it can be delivered.
+        for name in ("media", "video_cover"):
+            source = schema["properties"][name].copy()
+            del source["oneOf"]
+            source["description"] = (
+                ("Video cover. " if name == "video_cover" else "") +
+                "Choose exactly one source: key, url, or data_base64 with filename."
+            )
+            schema["properties"][name] = source
+    else:
+        tool["inputSchema"]["oneOf"] = [
+            {"required": ["text"]},
+            {"required": ["msg_type", "content"]},
+            {"required": ["msg_type", "media"]},
         ]
-    tool["inputSchema"]["oneOf"] = [
-        {"required": ["text"]},
-        {"required": ["msg_type", "content"]},
-        {"required": ["msg_type", "media"]},
-    ]
     return roles, tool
 
 
@@ -227,7 +235,8 @@ TOOLS = {
     "batch_context": spec(
         "dispatcher",
         "Read all frozen members page by page before deciding. "
-        "Direct replies to registered outbound messages include reply_to_task_id.",
+        "A context_only member is already registered on outbound_task_ids. Use noop for it and "
+        "cite only new messages. Direct replies to registered sends include reply_to_task_id.",
         "batch_id",
         batch_id=STRING,
         offset=INTEGER,
@@ -268,7 +277,8 @@ TOOLS = {
     ),
     "message_context": spec(
         "dispatcher",
-        "Read a visible message and earlier same-topic history. For Wiki runs use context_sources or context_links, not arbitrary task sources.",
+        "Read a visible message and earlier same-topic history, including context_only sends "
+        "and any reply_to_task_id. For Wiki runs use context_sources or context_links, not arbitrary task sources.",
         "message_id",
         message_id=STRING,
         before_seq=INTEGER,
@@ -283,6 +293,7 @@ TOOLS = {
     "apply_decision": spec(
         "dispatcher",
         "Atomically commit a complete batch decision. Each action uses local ref, kind, body, sources. "
+        "Never add a context_only member as a new source. "
         "Use original for a whole message, extract for exact non-overlapping text, or rewrite only to split "
         "a shared instruction. Give each output the same local group and exact original plus its own text. "
         "For create supply title and optional parent_id/parent_ref. For follow supply task_id and version. "
@@ -351,10 +362,11 @@ DEVELOPER_TOOLS = {
     ),
     "send_message": send_spec(
         "developer",
-        "Reply to a task source with its numeric reply_to and text. Do not supply routing or open IDs. "
-        "Only add notify for explicitly requested extra people. Use dry_run to preview. "
-        "For local files use prepare_delivery and commit_delivery together. If unavailable, stop before sending. "
-        "New messages and legacy sends require key.",
+        "Preview a task reply with project, task_id, numeric reply_to, text and dry_run=true. "
+        "For numeric replies omit routing and open IDs. Only add notify for requested extra people. "
+        "Choose text, msg_type with media, or (for new or legacy sends only) msg_type with content. "
+        "New messages and legacy sends require key. For local files use prepare_delivery and "
+        "commit_delivery together. If unavailable, stop before sending. Never retry incomplete arguments.",
         "task_id",
     ),
 }
@@ -383,12 +395,17 @@ def tools_for(role):
 
 
 def verify_args(schema, args):
-    if (
-        not isinstance(args, dict)
-        or set(schema["required"]) - args.keys()
-        or args.keys() - schema["properties"].keys()
-    ):
-        fail("invalid_input", "missing or unexpected tool arguments")
+    if not isinstance(args, dict):
+        fail("invalid_input", "tool arguments must be an object")
+    missing = [field for field in schema["required"] if field not in args]
+    if missing or args.keys() - schema["properties"].keys():
+        # Only schema-defined field names are safe to echo, never unexpected keys or values.
+        message = "Missing required arguments: " + ", ".join(missing) if missing else "Unexpected tool arguments"
+        action = "Check tools/list. Stop if you cannot supply all fields or the same error repeats."
+        error = Problem("invalid_input", f"{message}. {action}")
+        error.details = dict(stage="arguments", reason="invalid_input", missing=missing,
+                             action=action, retryable=False)
+        raise error
     types = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}
     for name, value in args.items():
         kind = schema["properties"][name]["type"]

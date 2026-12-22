@@ -286,7 +286,7 @@ New messages and legacy string-ID replies from developers require `project`, `ta
 
 Media URLs can use HTTP or HTTPS and can redirect to public addresses. The downloader checks the resolved address at each hop, applies Feishu media size limits, and returns an error if the file cannot be downloaded. The bot needs Feishu resource upload access for inline and URL media. For `read_reply`, enable the bot's message-read permission and allow the fixed `lark-cli api GET /open-apis/im/v1/messages/<message_id>` route if the deployment wraps the CLI.
 
-Daisy lists successful sends in `task_detail.outbound_messages`. An incoming direct reply to a task-linked send carries `reply_to_task_id` in the dispatcher message context. Use the same `key` and arguments to read the original receipt after a timeout. Verify delivery before retrying an `unknown` result with a new key.
+Daisy lists successful sends in `task_detail.outbound_messages`. A sent, task-linked message that returns through ingress stays visible in the frozen batch with `context_only: true` and `outbound_task_ids`. Give it a `noop` disposition and cite only the incoming updates as new dispatch sources. The server rechecks the link on submission. Reruns can still reuse or replace the original event with its existing evidence. An incoming direct reply to a task-linked send carries `reply_to_task_id` in the dispatcher message context. Use the same `key` and arguments to read the original receipt after a timeout. Verify delivery before retrying an `unknown` result with a new key.
 
 ## Run the core in a container
 

@@ -79,6 +79,73 @@ class DeliveryTests(unittest.TestCase):
         self.app.tokens[name] = dict(role="developer", actor=actor, projects=["sample"])
         return Client(f"http://127.0.0.1:{self.http.server_port}/mcp", name)
 
+    def test_branch_first_client_submits_complete_previews(self):
+        # Simulate a client which renders branches before top-level properties.
+        tools = self.developer.rpc("tools/list", {})["tools"]
+        schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
+        for name, extra in (("send_message", {}), ("prepare_delivery", {"files": ["draft.txt"]})):
+            with self.subTest(tool=name):
+                schema = schemas[name]
+                branches = schema.get("anyOf") or schema.get("oneOf") or [schema]
+                visible = {k for part in branches for k in part.get("properties", {})}
+                request = dict(self.task, reply_to=self.seq, text="Please check.", dry_run=True, **extra)
+                args = {k: v for k, v in request.items() if k in visible}
+                self.assertEqual(args, request)
+                preview = self.developer.call(name, **args)
+                self.assertEqual((preview["status"], preview["source_seq"]), ("preview", self.seq))
+                if name == "send_message":
+                    self.assertIn(request["text"], json.dumps(preview["content"]))
+                else:
+                    self.assertEqual(preview["text"], request["text"])
+                    self.assertEqual(preview["files"], request["files"])
+                self.assertNotIn("uploads", preview)
+                self.assertNotIn("delivery_id", preview)
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.outbox_count(), 0)
+        self.upload.assert_not_called()
+
+    def test_incomplete_arguments_do_not_leak_data_or_start_delivery(self):
+        for name, args, missing in (
+            ("send_message", {"reply_to": self.seq}, ["project", "task_id"]),
+            ("prepare_delivery", {}, ["project", "task_id"]),
+            ("prepare_delivery", dict(self.task, **{"private-field": "private-value"}), []),
+            ("send_message", {"project": "private-input", "private-field": "private-value"}, ["task_id"]),
+        ):
+            with self.subTest(tool=name, fields=list(args)):
+                response = self.developer.rpc("tools/call", {"name": name, "arguments": args})
+                error = response["structuredContent"]["error"]
+                self.assertEqual(error["code"], "invalid_input")
+                for field in missing:
+                    self.assertIn(field, error["message"])
+                self.assertEqual(error["details"]["missing"], missing)
+                self.assertFalse(error["details"]["retryable"])
+                self.assertNotIn("private-", json.dumps(response))
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.outbox_count(), 0)
+        self.assertEqual(self.records(), [])
+        self.upload.assert_not_called()
+
+    def test_flat_inputs_preserve_binding_and_payload_guards(self):
+        raw = self.sender.rpc("tools/list", {})["tools"]
+        sender = next(t["inputSchema"] for t in raw if t["name"] == "send_message")
+        self.assertEqual(set(sender["required"]), {"project", "key"})
+        self.assertEqual(sender["properties"]["reply_to"]["type"], "string")
+        self.assertIn("oneOf", sender["properties"]["media"])
+        self.assertNotIn("notify", sender["properties"])
+        with self.assertRaises(MCPError) as denied:
+            self.sender.call("prepare_delivery")
+        self.assertEqual(denied.exception.code, "forbidden")
+        for args in (dict(text="missing key"), dict(reply_to="om_note", text="legacy without key"),
+                     dict(reply_to=self.seq, text="ambiguous", media={"key": "file_example"}, msg_type="file"),
+                     dict(reply_to=self.seq, msg_type="file",
+                          media={"key": "file_example", "url": "https://example.test/file"})):
+            with self.subTest(args=args), self.assertRaises(MCPError):
+                self.developer.call("send_message", **self.task, **args)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.outbox_count(), 0)
+        self.assertEqual(self.history(), [])
+
     def test_recovery_with_multiple_files_history_and_deduplication(self):
         request = dict(files=["汇总 [1].xlsx", "notes.zip"], notify=["Taylor", "Writer"])
         preview = self.prepare(**request, dry_run=True)

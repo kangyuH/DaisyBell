@@ -39,45 +39,11 @@ def pin_bot(db, project, run, bindings, *, required):
         fail("forbidden", "the receiving bot must be explicitly bound", 403)
 
 
-def sent(db, project, identity, chat, mid):
-    return db.execute(
-        """SELECT 1 FROM lark_outbox WHERE project=? AND identity=? AND chat_id=?
-                         AND message_id=? AND status='sent'""",
-        (project, identity, chat, mid),
-    ).fetchone()
-
-
 def groups(ids):
     ids = list(ids)
     for i in range(0, len(ids), 400):
         part = ids[i : i + 400]
         yield ",".join("?" for _ in part), part
-
-
-def echoes(db, run, ids):
-    # Delivery can be acknowledged after sealing. Recheck at read and
-    # commit. Never infer authorship from a mention, sender or message text.
-    result = set()
-    if not db.execute("SELECT 1 FROM run_bots WHERE run_id=?", (run["id"],)).fetchone():
-        return result
-    for slots, part in groups(ids):
-        rows = db.execute(
-            f"""SELECT m.id FROM messages m
-            JOIN platform_messages p ON p.project=m.project AND p.canonical_id=m.id AND p.identity=m.identity
-            JOIN lark_outbox o ON o.project=m.project AND o.identity=m.identity AND o.chat_id=m.chat_id
-                               AND o.message_id=p.platform_id AND o.status='sent'
-            WHERE m.project=? AND m.id IN ({slots})""",
-            (run["project"], *part),
-        )
-        result.update(r[0] for r in rows)
-    return result
-
-
-def flag_echoes(db, run, messages):
-    known = echoes(db, run, {m["id"] for m in messages})
-    for message in messages:
-        if message["id"] in known:
-            message["outbound_echo"] = True
 
 
 def visible(batch, db, ids, *, history_before=None):

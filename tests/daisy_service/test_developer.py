@@ -49,7 +49,7 @@ class DeveloperTest(unittest.TestCase):
 
     def test_opening_pre_v3_database_requires_offline_migration(self):
         old = self.path.parent / "before-developer.sqlite3"
-        with closing(sqlite3.connect(old)) as db:
+        with closing(sqlite3.connect(old)) as db, db:
             db.executescript("""
                 CREATE TABLE tasks(id TEXT,project TEXT,title TEXT,parent_id TEXT,version INTEGER,status TEXT,
                     PRIMARY KEY(project,id));

@@ -52,7 +52,7 @@ def run(binary, root):
                         msg,
                         message_id="out",
                         sender="desk",
-                        mentions=["writer", "desk"],
+                        mentions=[],
                         text="请审阅六月纸张清单。",
                     )
                     assert f.app.store.ingest(echo, ["p"])["run_id"] is None
@@ -97,6 +97,13 @@ def run(binary, root):
                     first = actions[0]["task_id"]
                 if kind == "follow":
                     assert actions[0]["task_id"] == first
+                    echo, follow = receipt["dispositions"]
+                    by_id = {d["message_id"]: d for d in (echo, follow)}
+                    assert by_id["out"]["noop"] and by_id[msg["message_id"]]["actions"]
+                    sources = f.app.store.snapshot("p")["sources"]
+                    assert {
+                        row["message_id"] for row in sources if row["event_id"] == actions[0]["event_id"]
+                    } == {msg["message_id"]}
                 f.queue("finish", lease_token=claim["lease_token"])
             assert len(f.app.store.snapshot("p")["tasks"]) == 3
         finally:
