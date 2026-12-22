@@ -3,15 +3,58 @@
 import argparse
 import base64
 import hashlib
+import io
 import json
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 from acceptance.wiki_fixture import BLUE, PAGES, RED
 from daisy_v2.export_wiki import published_snapshot
 from daisy_wiki.migrate import convert, verify_round_trip
 from daisy_wiki.store import Identity, Store
+
+
+def check_images(store, *, added_draft_image=False):
+    """Test the intended rollback reader, including the files a reader must not see."""
+    from wiki.content import Problem
+    from wiki.store import Identity as User
+
+    samples = {
+        "assets/red.png": base64.b64decode(RED),
+        "assets/blue.png": base64.b64decode(BLUE),
+        "assets/unused.png": base64.b64decode(BLUE),
+    }
+    if not added_draft_image:
+        del samples["assets/blue.png"]
+    with store.connect() as db:
+        rows = db.execute("SELECT path,blob FROM media WHERE lib='atlas'")
+        assert {path: store.load(blob, ".img") for path, blob in rows} == samples
+
+    for version, visible in [
+        (1, {"assets/red.png"}),
+        (3, set()),
+        ("published", set()),
+        ("draft", {"assets/blue.png"} if added_draft_image else set()),
+    ]:
+        role = "editor" if version == "draft" else "reader"
+        with store.session(User("offline", role, ("atlas",)), "atlas") as session:
+            with zipfile.ZipFile(io.BytesIO(session.export(version))) as archive:
+                media = [name for name in archive.namelist() if name.startswith("assets/")]
+                assert sorted(media) == sorted(visible), "Rollback reader exports images from other versions"
+                for name in media:
+                    assert archive.read(name) == samples[name]
+            for path, data in samples.items():
+                if path in visible:
+                    assert session.image(version, path) == data
+                    continue
+                try:
+                    session.image(version, path)
+                except Problem as error:
+                    assert error.status == 404
+                else:
+                    raise AssertionError("Rollback reader serves images from other versions")
 
 
 def exercise(root, size=20):
@@ -73,7 +116,7 @@ def exercise(root, size=20):
                 session.comments(),
                 session.history("proof"),
                 session.diff("proof", 1, 3),
-                session.image(1, "assets/unused.png"),
+                session.image(1, "assets/red.png"),
             )
 
     expected = exports(source)
@@ -106,14 +149,20 @@ def exercise(root, size=20):
     assert convert(workspace, root / "undo", "p", "atlas", reverse=True) == report
     restored = Standalone(root / "undo" / "standalone")
     assert exports(restored) == expected
+    check_images(restored)
     with restored.connect() as db:
         assert db.execute("SELECT id FROM libraries").fetchall()[0][0] == "atlas"
         assert db.execute("SELECT count(*) FROM libraries").fetchone()[0] == 1
     with target.session(Identity("new-editor", "editor"), True) as session:
-        session.save(4, [dict(id="proof", revision=3, body="撤回迁移前补充的草稿。")], "新增修订")
+        text = "撤回迁移前补充的草稿。\n\n![演练样张](assets/blue.png)"
+        session.save(
+            4, [dict(id="proof", revision=3, body=text)], "新增修订", images={"assets/blue.png": BLUE}
+        )
     convert(workspace, root / "after", "p", "atlas", reverse=True)
-    with Standalone(root / "after" / "standalone").session(admin, "atlas") as session:
-        assert session.read("proof", "draft")["body"] == "撤回迁移前补充的草稿。"
+    after = Standalone(root / "after" / "standalone")
+    check_images(after, added_draft_image=True)
+    with after.session(admin, "atlas") as session:
+        assert session.read("proof", "draft")["body"] == text
         assert session.published == 3 and session.head == 5
     assert before == original()
     return report
@@ -124,6 +173,8 @@ if __name__ == "__main__":
     parser.add_argument("--standalone", required=True, type=Path)
     parser.add_argument("--pages", type=int, default=20)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("enable Python assertions for rollback verification")
     if args.pages < 2 or not (args.standalone / "wiki/store.py").is_file():
         parser.error("supply a trusted standalone checkout and at least two pages")
     sys.path.insert(0, str(args.standalone.resolve()))

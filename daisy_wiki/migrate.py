@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 from contextlib import closing, contextmanager
 from itertools import zip_longest
@@ -284,7 +285,11 @@ def main():
     )
     parser.add_argument("--project", required=True)
     parser.add_argument("--library", required=True)
-    parser.add_argument("--reverse", action="store_true")
+    parser.add_argument(
+        "--reverse",
+        action="store_true",
+        help="Restore all objects. Use a version-aware reader (DaisyWiki 0.1.1 or later) for images.",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -294,6 +299,12 @@ def main():
             result = verify_round_trip(args.source, args.verify_in, args.project, args.library)
         else:
             result = convert(args.source, args.output, args.project, args.library, reverse=args.reverse)
+        if args.reverse and result["media"]:
+            print(
+                "Restored all library images. Before serving, verify image and ZIP access with "
+                "DaisyWiki 0.1.1 or later. Version 0.1.0 exposes every image to published readers.",
+                file=sys.stderr,
+            )
         print(canonical(result))
     except (Problem, OSError, ValueError, KeyError, TypeError, sqlite3.Error, YAMLError):
         parser.error("Wiki conversion failed. Check the offline backup, project, library and unused output.")

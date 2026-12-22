@@ -1,13 +1,17 @@
 """No production files. Exercise valid and incomplete conversion paths."""
 
+import io
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import closing
 from pathlib import Path
 
-from acceptance.wiki_fixture import RED, Fixture
+from acceptance.wiki_fixture import BLUE, RED, Fixture
 from daisy_wiki.content import Problem
 from daisy_wiki.migrate import convert, verify_round_trip
 from daisy_wiki.store import Identity, Store
@@ -35,6 +39,48 @@ class ConversionTests(unittest.TestCase):
 
     def convert(self):
         return convert(self.source, self.target, "p", "atlas")
+
+    def test_reverse_keeps_draft_media_and_warns_about_legacy_readers(self):
+        workspace = self.root / "private"
+        store = Store(workspace, "p", "atlas", "Atlas")
+        with store.session(Identity("writer", "editor"), True) as session:
+            session.save(
+                2,
+                [dict(id="proof", revision=2, body="![draft](assets/blue.png)")],
+                "Draft image",
+                images={"assets/blue.png": BLUE},
+            )
+        back = self.root / "return"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "daisy_wiki.migrate",
+                "--source",
+                str(workspace),
+                "--output",
+                str(back),
+                "--project",
+                "p",
+                "--library",
+                "atlas",
+                "--reverse",
+            ],
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(json.loads(result.stdout)["media"], 2)
+        self.assertIn("DaisyWiki 0.1.1", result.stderr)
+        self.assertEqual(convert(back / "standalone", self.target, "p", "atlas")["media"], 2)
+        restored = Store(self.target / "workspace", "p", "atlas", "Atlas")
+        with restored.session(Identity("check", "editor")) as session:
+            for version, image, hidden in [(1, "red", "blue"), ("draft", "blue", "red")]:
+                with zipfile.ZipFile(io.BytesIO(session.export(version))) as archive:
+                    self.assertCountEqual(archive.namelist(), ["book.md", "proof.md", f"assets/{image}.png"])
+                with self.assertRaises(Problem) as error:
+                    session.image(version, f"assets/{hidden}.png")
+                self.assertEqual(error.exception.status, 404)
 
     def test_private_rehearsal_keeps_only_counts_on_success_and_no_copies_on_failure(self):
         scratch = self.root / "scratch"

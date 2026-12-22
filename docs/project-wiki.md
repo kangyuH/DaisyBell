@@ -113,6 +113,12 @@ Use a consistent **offline copy** of the standalone `library.sqlite` and its `ob
 python3 -m daisy_wiki.migrate --source "$BACKUP" --verify-in "$PRIVATE_SCRATCH" --project studio --library atlas
 ```
 
+**Check the rollback reader first.** A complete restore preserves every image, including unused files, earlier editions and unpublished drafts. DaisyWiki 0.1.0 serves and exports all of them to readers of any release. Use a version-aware build (DaisyWiki 0.1.1 or later) and run this check against the trusted checkout you intend to serve, before allowing access. The test uses fictional data. It checks both ZIP contents and individual image reads after reversing a draft change. Leave a failed restore private and keep the current service authoritative.
+
+```sh
+python3 -m acceptance.wiki_migration --standalone "$ROLLBACK_READER" --pages 20
+```
+
 To keep a separate output for inspection, use a fresh output directory name for each command. The converter opens the source SQLite database in immutable read-only mode, refuses WAL, journal or shared-memory sidecars, and verifies the source and object digests.
 
 ```sh
@@ -129,12 +135,12 @@ Old standalone hostnames and URL routing are outside this module. Keep the old e
 
 ## Verify the change
 
-Run from the repository root. The browser check needs Node, Playwright and Chromium. The conversion exercise imports code from a trusted local checkout of the standalone revision below and constructs only fictional data.
+Run from the repository root. The browser check needs Node, Playwright and Chromium. The conversion exercise imports code from a trusted checkout of the intended rollback reader and constructs only fictional data. Test the actual reader even if the database round trip succeeds.
 
 ```sh
 python3 -m unittest discover -q
 node tests/daisy_interfaces/project_wiki_browser.cjs
-python3 -m acceptance.wiki_migration --standalone "$TRUSTED_DAISYWIKI_CHECKOUT" --pages 55
+python3 -m acceptance.wiki_migration --standalone "$ROLLBACK_READER" --pages 55
 ```
 
 The following optional checks call a real model and use its account quota. Run with an authenticated Codex CLI profile without preinstalled Wiki skills. Each check creates its own temporary loopback fixture. Only disposable test writes are enabled. The editor and reviewer use separate ephemeral contexts and credentials. The Dispatcher check covers five synthetic assignments. These outcomes depend on the model and do not measure accuracy on private conversations.
