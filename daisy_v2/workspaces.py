@@ -1,4 +1,4 @@
-"""Project and library authorization, shared by the UI and the two Wiki MCP roles."""
+"""Project and library authorization, shared by the UI and authorized MCP roles."""
 
 from pathlib import Path
 
@@ -84,6 +84,9 @@ class Workspaces:
                     raise ValueError("invalid project Wiki identity or library")
                 if role in AGENTS:
                     ok = rights == AGENTS[role]
+                elif role == "developer":
+                    # A developer can cover many projects but read only specific libraries.
+                    ok = access["permissions"] == ["read"]
                 elif role == "human":
                     ok = (
                         "read" in rights and rights <= HUMAN and isinstance(auth.get("permissions", []), list)
@@ -108,6 +111,11 @@ class Workspaces:
         ):
             return set()
         return set(spec.get("permissions", []))
+
+    def developer_store(self, auth, project):
+        if auth["role"] == "developer" and self.grants(auth, project) == {"read"}:
+            return self.stores[project]
+        return None
 
     def project_info(self, auth, project):
         if "read" not in self.grants(auth, project):

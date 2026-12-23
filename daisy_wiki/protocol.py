@@ -140,7 +140,17 @@ def schema(name, *, mcp=False):
 
 
 def tools(role):
-    descriptions = {**PUBLIC, **EDIT} if role == "wiki_editor" else REVIEW
+    if role == "developer":
+        descriptions = {
+            "overview": "List published pages. Use the task's numeric wiki.version. Without one, prefer the adopted release, then the latest publication.",
+            "search": PUBLIC["search"],
+            "read": PUBLIC["read"],
+            "image": PUBLIC["image"],
+        }
+    elif role == "wiki_editor":
+        descriptions = {**PUBLIC, **EDIT}
+    else:
+        descriptions = REVIEW
     result = {
         "wiki_libraries": (
             {role},
@@ -157,6 +167,14 @@ def tools(role):
             inputSchema=schema(name, mcp=True),
             annotations=dict(readOnlyHint=name not in MUTATIONS, idempotentHint=True, openWorldHint=False),
         )
+        if role == "developer":
+            spec = tool["inputSchema"]
+            spec["properties"]["version"] = {
+                "type": "integer", "minimum": 1,
+                "description": "Pin the release from task_detail.wiki or wiki_overview for all related reads.",
+            }
+            if name != "overview" and "version" not in spec["required"]:
+                spec["required"].append("version")
         result["wiki_" + name] = ({role}, tool)
     return result
 
@@ -186,7 +204,12 @@ def invoke(store, who, grants, name, arguments, *, web):
             if old:
                 check(intent == old["digest"], "请求编号已使用", 409)
                 return json.loads(old["response"])
-        result = getattr(session, name)(**args)
+        if not web and who.role == "reader":
+            from .reading import read_page_tool
+
+            result = read_page_tool(session, name, args)
+        else:
+            result = getattr(session, name)(**args)
         if isinstance(result, bytes):
             result = dict(data=base64.b64encode(result).decode())
         if write:

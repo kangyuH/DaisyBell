@@ -365,6 +365,20 @@ def tools_for(role):
     return DEVELOPER_TOOLS if role == "developer" else TOOLS
 
 
+def authorized_tools(auth):
+    role = auth["role"]
+    if role == "developer" and auth.get("wiki_access"):
+        roles, detail = DEVELOPER_TOOLS["task_detail"]
+        hint = (" If wiki.status is ready, verify relevant recommendations with wiki_read at "
+                "wiki.version before implementation. Use wiki_search if more context is needed.")
+        return {
+            **DEVELOPER_TOOLS,
+            "task_detail": (roles, dict(detail, description=detail["description"] + hint)),
+            **workspaces.tools_for(role),
+        }
+    return tools_for(role)
+
+
 def verify_args(schema, args):
     if not isinstance(args, dict):
         fail("invalid_input", "tool arguments must be an object")
@@ -495,7 +509,7 @@ class Application:
         )
 
     def call(self, auth, token, name, args):
-        tool = tools_for(auth["role"]).get(name) if isinstance(name, str) else None
+        tool = authorized_tools(auth).get(name) if isinstance(name, str) else None
         if not tool or auth["role"] not in tool[0]:
             fail("forbidden", "tool unavailable for this role", 403)
         verify_args(tool[1]["inputSchema"], args)
@@ -506,7 +520,7 @@ class Application:
             ])
         project = args["project"]
         self.project(auth, project)
-        if auth["role"] in workspaces.AGENTS:
+        if auth["role"] in workspaces.AGENTS or (auth["role"] == "developer" and name.startswith("wiki_")):
             payload = {k: v for k, v in args.items() if k != "project"}
             return self.workspaces.invoke(auth, project, name.removeprefix("wiki_"), payload, web=False)
         if name in ("prepare_delivery", "commit_delivery"):
@@ -515,7 +529,8 @@ class Application:
             return self.send(project, auth["actor"], args)
         if auth["role"] == "developer":
             from . import developer
-            return developer.call(self.store, name, args, auth["actor"])
+            wiki = self.workspaces.developer_store(auth, project) if name == "task_detail" else None
+            return developer.call(self.store, name, args, auth["actor"], wiki=wiki)
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
         if name == "topic_history":
@@ -703,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
             result = {
                 "tools": [
                     dict(name=n, **tool)
-                    for n, (roles, tool) in tools_for(auth["role"]).items()
+                    for n, (roles, tool) in authorized_tools(auth).items()
                     if auth["role"] in roles
                 ]
             }
