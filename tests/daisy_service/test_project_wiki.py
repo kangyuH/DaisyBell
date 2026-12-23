@@ -667,7 +667,11 @@ class WorkspaceTests(unittest.TestCase):
             Application(dict(config, projects=dict(projects, q=extra)))
         self.assertFalse(other.exists())
         human = config["tokens"]["reader"]
-        for actor in (dict(human, permissions="read"), dict(human, role="developer")):
+        for actor in (
+            dict(human, permissions="read"),
+            dict(human, role="daemon"),
+            dict(config["tokens"]["writer"], role="developer"),
+        ):
             with self.assertRaises(ValueError):
                 Application(dict(config, tokens={"bad": actor}))
         app = Application(dict(config, tokens={"none": dict(human, permissions=[])}))

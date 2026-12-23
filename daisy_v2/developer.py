@@ -343,7 +343,7 @@ def _write(store, db, name, a, actor):
     return dict(task_id=tid, event_id=eid, version=task["version"] + 1)
 
 
-def call(store, name, args, actor):
+def call(store, name, args, actor, *, wiki=None):
     """Apply an already-authorized developer tool call; scope every lookup to its project."""
     project = need(args.get("project"), "project")
     need(actor, "actor")
@@ -351,7 +351,17 @@ def call(store, name, args, actor):
         fail("forbidden", "project is outside authorization", 403)
     if name in ("search_tasks", "task_detail"):
         with store.connection() as db:
-            return _search(db, args, actor) if name == "search_tasks" else _detail(db, args, actor, store.clock())
+            if name == "search_tasks":
+                return _search(db, args, actor)
+            detail = _detail(db, args, actor, store.clock())
+            if wiki is None:
+                return detail
+            from . import developer_wiki
+
+            refs = developer_wiki.dispatch_refs(db, project, detail["id"])
+        # Release the task snapshot before opening the independent Wiki snapshot.
+        detail["wiki"] = developer_wiki.context(wiki, actor, detail, refs)
+        return detail
     if name not in ("attach_task_source", "append_task_event", "create_subtask"):
         fail("invalid_input", "unknown developer tool")
     key = need(args.get("request_key"), "request_key")
