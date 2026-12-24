@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS wiki_nodes(
  PRIMARY KEY(project,library,version,id),
  FOREIGN KEY(project,library,version) REFERENCES wiki_releases(project,library,version));
 CREATE INDEX IF NOT EXISTS wiki_directory ON wiki_nodes(project,library,version,position);
+CREATE TABLE IF NOT EXISTS event_topics(
+ event_id TEXT NOT NULL, project TEXT NOT NULL, library TEXT NOT NULL, version INTEGER NOT NULL,
+ node_id TEXT NOT NULL, role TEXT NOT NULL,
+ PRIMARY KEY(event_id,node_id,role),
+ FOREIGN KEY(project,event_id) REFERENCES events(project,id),
+ FOREIGN KEY(project,library,version,node_id) REFERENCES wiki_nodes(project,library,version,id));
 CREATE TABLE IF NOT EXISTS wiki_workspaces(
  project TEXT PRIMARY KEY, library TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_wiki(
@@ -224,11 +230,54 @@ def edition(db, project, rid):
     return Edition(project=project, **dict(row)) if row else None
 
 
+def save_citations(db, project, rid, actions, results):
+    """Store explicit citations against the pinned release for developer handoff."""
+    from .store import fail
+
+    release = pinned(db, project, rid)
+    for action, result in zip(actions, results, strict=True):
+        if "wiki_refs" not in action and "basis" not in action:
+            continue
+        if not release or action["kind"] == "reuse":
+            fail("invalid_input", "citations require a new event and a pinned Wiki")
+        if "basis" in action:
+            value = action["basis"]
+            if not isinstance(value, str) or not value.strip() or len(value) > 400:
+                fail("invalid_input", "briefly state the basis for this decision")
+            result["basis"] = value
+        if "wiki_refs" not in action:
+            continue
+        refs = action["wiki_refs"]
+        if (not isinstance(refs, list) or len(refs) > 12
+                or not all(key(n) for n in refs) or len(refs) != len(set(refs))):
+            fail("invalid_input", "supply up to 12 distinct Wiki page IDs")
+        for node in refs:
+            row = (project, release["library"], release["version"], node)
+            if not db.execute("SELECT 1 FROM wiki_nodes WHERE project=? AND library=? AND version=? AND id=?",
+                              row).fetchone():
+                fail("invalid_input", "unknown page in the pinned Wiki")
+            db.execute("INSERT INTO event_topics VALUES(?,?,?,?,?,'citation')", (result["event_id"], *row))
+        result["wiki_refs"] = refs
+
+
 def hide_citations(receipt):
     receipt.pop("knowledge_version", None)
     for action in receipt.get("actions", []):
-        for field in ("knowledge_ids", "wiki_refs", "basis", "knowledge_gap"):
-            action.pop(field, None)
+        action.pop("wiki_refs", None)
+        action.pop("basis", None)
+
+
+def referenced_pages(db, project):
+    """Human labels come from the release actually cited, including replaced events."""
+    from .store import allrows
+
+    return allrows(db, """SELECT DISTINCT e.library,e.version,e.node_id,n.title
+                          FROM event_topics e JOIN wiki_nodes n
+                            ON n.project=e.project AND n.library=e.library
+                            AND n.version=e.version AND n.id=e.node_id
+                          WHERE e.project=? AND e.role='citation' AND NOT EXISTS(
+                            SELECT 1 FROM wiki_workspaces w WHERE w.project=e.project AND w.library<>e.library)
+                          ORDER BY e.library,e.version,e.node_id""", (project,))
 
 
 def pinned(db, project, rid):

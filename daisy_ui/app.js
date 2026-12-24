@@ -1357,7 +1357,6 @@ function knowledgeEvidence(event) {
     " · 第 " + number + " 批 · Wiki v" + run.wiki.version;
   box.append(el("summary", caption));
   if (action.basis) box.append(el("p", action.basis));
-  if (action.knowledge_gap) box.append(el("p", "待核实 · " + action.knowledge_gap, "meta"));
   const user = run.represented_user;
   const bot = run.represented_bot;
   const fields = [user && "代理 " + (user.name || user.id),
@@ -3565,19 +3564,6 @@ const reader = (() => {
     $("project-wiki").hidden = true;
     if (location.hash.startsWith("#wiki/")) history.replaceState(null, "", location.pathname + location.search);
   }
-  function relatedTasks(library, node) {
-    const tasks = new Map();
-    for (const [event, { run, action }] of index.knowledge) {
-      if (run.wiki.library !== library || index.replacements.has(event) ||
-          ![...(action.knowledge_ids || []), ...(action.wiki_refs || [])].includes(node)) continue;
-      const task = s.map.get(action.task_id);
-      if (!task) continue;
-      if (!tasks.has(task.id)) tasks.set(task.id, { id: task.id, title: task.title, versions: [] });
-      const versions = tasks.get(task.id).versions;
-      if (!versions.includes(run.wiki.version)) versions.push(run.wiki.version);
-    }
-    return [...tasks.values()];
-  }
   function mountWiki(target = {}) {
     const library = state.libraries.get(project.id);
     const epoch = state.projectEpoch;
@@ -3603,8 +3589,6 @@ const reader = (() => {
         if (!active() || next === location.href) return;
         history[replace ? "replaceState" : "pushState"](null, "", next);
       },
-      related: (node) => active() ? relatedTasks(library, node) : [],
-      task: (id) => { if (active() && leaveWiki()) openTask(id); },
     };
     frame.title = "项目知识库";
     frame.src = "/ui/wiki/index.html";

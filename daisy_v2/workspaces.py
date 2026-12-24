@@ -140,10 +140,8 @@ class Workspaces:
         data = self.core.snapshot(project, **options)
         if not self.visible(auth, project):
             # The task, originating messages and human notes are project data.
-            # Never reuse privileged labels, aliases or citations from their joins.
+            # Historical Wiki evidence still requires library access.
             data.pop("knowledge_pages", None)
-            for task in data["tasks"]:
-                task.pop("knowledge_nodes", None)
         hidden = set()
         for run in data["runs"]:
             if "wiki" in run and not self.visible(auth, project, run["wiki"]["library"]):

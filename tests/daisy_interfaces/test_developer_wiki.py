@@ -255,7 +255,6 @@ class DeveloperReadingTests(unittest.TestCase):
         with self.app.store.connection(True) as db:
             db.execute("INSERT INTO wiki_releases VALUES('p',?,1,?)", (library, digest))
             self.add_event(db, "cited")
-            db.execute("INSERT INTO event_classification VALUES('cited','p',?,1,NULL,NULL)", (library,))
             for i, (page, role) in enumerate((("proof", "domain"), ("book", "citation"), ("removed", None))):
                 db.execute("""INSERT INTO wiki_nodes VALUES(
                     'p',?,1,?,?,NULL,'[]','[]',1,'',?)""", (library, page, page, i))
@@ -287,7 +286,7 @@ class DeveloperReadingTests(unittest.TestCase):
         with self.app.store.connection(True) as db:
             db.execute("PRAGMA defer_foreign_keys=ON")
             db.execute("UPDATE wiki_releases SET sha256=?,library='other'", (digest,))
-            for table in ("wiki_nodes", "event_classification", "event_topics"):
+            for table in ("wiki_nodes", "event_topics"):
                 db.execute("UPDATE " + table + " SET library='other'")
         self.assertEqual(self.detail(), expected)
 

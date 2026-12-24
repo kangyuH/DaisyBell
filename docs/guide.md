@@ -109,7 +109,7 @@ A source-backed `create` can select one parent by ID, reference an earlier actio
  "sources":[{"message_id":"m1","mode":"original"}]}
 ```
 
-Each segment reuses the exact open sibling title in this project. Resolve closed or ambiguous matches explicitly. The first child initializes any missing ancestors in the same transaction. Each is a regular task with a version and a dispatch event of kind `initialize`. Its `child_task_id` identifies the original trigger even if a later human correction moves the child. Only the actual demand receives message sources, fragments, classification and a disposition reference. The receipt lists generated events in `initializations`, apart from `actions`. A rejected decision rolls back the entire path. A no-op creates no tasks.
+Each segment reuses the exact open sibling title in this project. Resolve closed or ambiguous matches explicitly. The first child initializes any missing ancestors in the same transaction. Each is a regular task with a version and a dispatch event of kind `initialize`. Its `child_task_id` identifies the original trigger even if a later human correction moves the child. Only the actual demand receives message sources, fragments, Wiki evidence and a disposition reference. The receipt lists generated events in `initializations`, apart from `actions`. A rejected decision rolls back the entire path. A no-op creates no tasks.
 
 For periodic review, compare human parent changes to the instructions in effect at the time. This read-only query returns the old and new parent IDs and correction reasons. Bind a single project ID.
 

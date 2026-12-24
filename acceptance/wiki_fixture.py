@@ -197,7 +197,6 @@ class Fixture:
             title="图册核验 " + message,
             body="逐页核验",
             sources=[message],
-            knowledge_ids=["proof"],
             wiki_refs=["book", "proof"],
             basis="交付前逐页核对",
         )

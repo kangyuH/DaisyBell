@@ -104,3 +104,61 @@ def annotate_messages(db, run, messages):
     for msg in messages:
         if msg["reply_to"] or msg["root_id"]:
             msg["context_links"] = {k: mid for k, mid in refs[msg["id"]].items() if mid in allowed}
+
+
+def candidates(db, project, run, args):
+    from . import wiki
+    from .store import allrows, fail, need
+
+    if not wiki.pinned(db, project, run["id"]):
+        fail("not_found", "run has no Wiki release", 404)
+    offset, limit = args.get("offset", 0), args.get("limit", 10)
+    if (
+        type(offset) is not int
+        or not 0 <= offset < 2**31
+        or type(limit) is not int
+        or not 1 <= limit <= 20
+    ):
+        fail("invalid_input", "invalid candidate page")
+    # Direct replies outrank same-topic evidence. A topic is only a search hint.
+    sql = """WITH batch AS (
+              SELECT b.topic_id,b.chat_id,b.cutoff,m.identity FROM batches b
+              JOIN messages m ON m.project=b.project AND m.id=b.anchor WHERE b.project=? AND b.id=?
+           ), replies AS (
+              SELECT m.reply_to FROM members x JOIN messages m ON m.project=x.project AND m.id=x.message_id
+              WHERE x.project=? AND x.batch_id=? AND m.reply_to IS NOT NULL
+           ), related AS (
+              SELECT e.task_id,max(CASE WHEN m.id IN replies THEN 2 WHEN m.topic_id=b.topic_id THEN 1 ELSE 0 END) strength,
+                     max(e.seq) recent
+              FROM batch b JOIN messages m ON m.identity=b.identity AND m.chat_id=b.chat_id AND m.seq<=b.cutoff
+              JOIN sources s ON m.project=s.project AND m.id=s.message_id JOIN events e ON s.event_id=e.id
+              WHERE m.project=? AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.supersedes=e.id)
+              GROUP BY e.task_id
+           )
+           SELECT t.*,p.title parent_title,coalesce(r.strength,0) relationship,
+                  (SELECT substr(a.body,1,96) FROM events e
+                   JOIN dispatch_actions a ON a.event_id=e.id AND a.kind!='reuse'
+                   WHERE e.project=t.project AND e.task_id=t.id
+                     AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.supersedes=e.id)
+                   ORDER BY e.seq DESC LIMIT 1) last_dispatch
+           FROM tasks t LEFT JOIN tasks p ON p.project=t.project AND p.id=t.parent_id
+           LEFT JOIN related r ON r.task_id=t.id WHERE t.project=?"""
+    params = [project, run["batch_id"], project, run["batch_id"], project, project]
+    if "query" in args:
+        term = need(args["query"], "query")
+        if len(term) > 160:
+            fail("invalid_input", "use a short task search term")
+        sql += """ AND (instr(lower(t.title),lower(?)) OR t.id=? OR EXISTS(
+                  SELECT 1 FROM events e JOIN dispatch_actions a ON a.event_id=e.id AND a.kind!='reuse'
+                  WHERE e.project=t.project AND e.task_id=t.id AND instr(lower(a.body),lower(?))
+                  AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.supersedes=e.id)))"""
+        params.extend([term] * 3)
+    rows = allrows(
+        db,
+        sql + " ORDER BY relationship DESC,r.recent DESC,t.rowid DESC LIMIT ? OFFSET ?",
+        (*params, limit + 1, offset),
+    )
+    tasks = rows[:limit]
+    for task in tasks:
+        task["relationship"] = ("other", "topic", "reply")[task["relationship"]]
+    return dict(tasks=tasks, next_offset=offset + limit if len(rows) > limit else None)

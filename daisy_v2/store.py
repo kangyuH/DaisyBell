@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from . import classification, dispatch_context, fragments, task_tree, wiki
+from . import dispatch_context, fragments, task_tree, wiki
 from .events import CHECK_OWNERS, DISPATCHER_EVENTS, DISPATCHER_HISTORY, EVENT_SCHEMA, snapshot_events
 
 
@@ -173,7 +173,7 @@ CREATE TABLE IF NOT EXISTS delivery_files(
  PRIMARY KEY(delivery_id,slot));
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
-""" + fragments.SCHEMA + OUTBOX_SCHEMA + wiki.SCHEMA + classification.SCHEMA + task_tree.SCHEMA + "\nPRAGMA user_version=3;\n"
+""" + fragments.SCHEMA + OUTBOX_SCHEMA + wiki.SCHEMA + task_tree.SCHEMA + "\nPRAGMA user_version=3;\n"
 
 
 # The workbench polls this per-project counter. Update it in the same transaction
@@ -987,7 +987,9 @@ class Store:
     def find_session(self, token):
         with self.connection() as db:
             row = db.execute(
-                """SELECT project,id,EXISTS(SELECT 1 FROM run_wiki WHERE run_id=runs.id) AS has_wiki
+                """SELECT project,id,
+                          EXISTS(SELECT 1 FROM run_wiki WHERE run_id=runs.id) AS has_wiki,
+                          EXISTS(SELECT 1 FROM run_tree_skills WHERE run_id=runs.id) AS has_tree_skill
                    FROM runs WHERE session_hash=? AND state='leased' AND expires_at>?""",
                 (digest(token), self.clock()),
             ).fetchone()
@@ -1124,14 +1126,14 @@ class Store:
                     context["tree_skill"] = tree
                 if wiki.pinned(db, project, rid):
                     context["wiki"] = wiki.lookup(db, project, rid)
-                    hints = classification.candidates(db, project, run, {"limit": 8})
+                    hints = dispatch_context.candidates(db, project, run, {"limit": 8})
                     context["candidates"] = dict(hints, complete=hints["next_offset"] is None)
                 return context
             if name == "wiki_lookup":
                 return wiki.lookup(db, project, rid, node_id=a.get("node_id"),
                                    query=a.get("query"), offset=a.get("offset", 0))
             if name == "task_candidates":
-                return classification.candidates(db, project, run, a)
+                return dispatch_context.candidates(db, project, run, a)
             if name == "run_context":
                 public = self.public_run(run)
                 self.enrich_runs(db, project, [public])
@@ -1181,8 +1183,6 @@ class Store:
                 task = self.task_detail(db, project, need(a.get("task_id"), "task_id"), a.get("limit"))
                 if wiki.pinned(db, project, rid):
                     dispatch_context.annotate_sources(db, run, task["events"])
-                elif project in self.managed_wikis:
-                    task.pop("knowledge_nodes", None)
                 return task
             if name == "message_context":
                 batch = dispatch_context.batch_scope(db, bid)
@@ -1242,7 +1242,6 @@ class Store:
                     "SELECT message_id FROM sources WHERE event_id=?", (ev["id"],)
                 )
             ]
-        classification.enrich(db, project, [task])
         return dict(task, events=events)
 
     def apply_decision(self, a, token):
@@ -1459,7 +1458,7 @@ class Store:
                     {"ref": ref, "kind": kind, "task_id": tid, "event_id": eid}
                 )
             attribution.save(db, resulting)
-            classification.save(db, project, rid, actions, resulting)
+            wiki.save_citations(db, project, rid, actions, resulting)
             if run["expires_at"] <= self.clock():
                 fail("lease_lost", "lease expired during this submission", 409)
             receipt = {
@@ -1747,8 +1746,7 @@ class Store:
             data["fragments"] = fragments.read_fragments(db, project)
             data["events"] = snapshot_events(db, project)
             enrich_snapshot(db, project, data)
-            classification.enrich(db, project, data["tasks"])
-            pages = classification.referenced_pages(db, project)
+            pages = wiki.referenced_pages(db, project)
             if pages:
                 data["knowledge_pages"] = pages
             if include_dispatcher:

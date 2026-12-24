@@ -56,13 +56,11 @@ def example(directory, extra_pages=0, extra_tasks=0, browser=False):
         mid = msg["message_id"]
         actions, noop = [], ""
 
-        def create(title, period=None, domain="atlas", parent=None, fragment=None):
+        def create(title, page="atlas", parent=None, fragment=None):
             source = mid if fragment is None else dict(message_id=mid, mode="extract", text=fragment)
             item = dict(kind="create", ref=f"r{len(actions)}", title=title, body=title,
-                        knowledge_ids=[domain], wiki_refs=[domain], sources=[source],
+                        wiki_refs=[page], sources=[source],
                         basis="按交付对象分别核验，原始分句见事件来源。")
-            if period:
-                item["delivery_period"] = period
             if parent:
                 item["parent_id"] = parent
             actions.append(item)
@@ -73,34 +71,34 @@ def example(directory, extra_pages=0, extra_tasks=0, browser=False):
                                 version=detail["version"], body=msg["text"], sources=[mid]))
 
         if step == 1:
-            create("五月图册交付", "2026-05")
+            create("五月图册交付")
         elif step == 2:
             node = call("wiki_lookup", query="文字识别")["nodes"][0]
             check(node["id"] == "read", "unknown domain")
             call("wiki_lookup", node_id=node["id"])
-            candidates = call("task_candidates", delivery_period="2026-05")["tasks"]
+            candidates = call("task_candidates", query="五月图册")["tasks"]
             check([t["id"] for t in candidates] == [may], "wrong period")
             first, second = msg["text"].split("。")[:2]
-            create("补齐并核对页码", "2026-05", "read", may, first)
-            create("制作可复用回归集", domain="read", fragment=second)
+            create("补齐并核对页码", "read", may, first)
+            create("制作可复用回归集", page="read", fragment=second)
             comparison = dict(
                 extra_pages=extra_pages, extra_tasks=extra_tasks, read_bytes=sum(reads.values()),
                 by_tool=reads, all_knowledge_and_tasks_bytes=len(packed(dict(
                     wiki=book, tasks=store.snapshot("atlas")["tasks"])).encode()))
         elif step == 3:
             check(project["candidates"]["tasks"][0]["relationship"] == "reply", "lost reply hint")
-            check({t["id"] for t in call("task_candidates", node_id="read")["tasks"]} == {fix, corpus},
+            check({t["id"] for t in project["candidates"]["tasks"] if t["relationship"] == "reply"} == {fix, corpus},
                   "two candidates must survive one shared source")
             follow(fix)
         elif step == 4:
             noop = "只借鉴方法，未改变识别或回归集。"
         elif step == 5:
-            create("六月图册交付", "2026-06")
+            create("六月图册交付")
         elif step == 6:
-            create("补齐并核对页码", "2026-06", "read", june)
+            create("补齐并核对页码", "read", june)
         elif step == 7:
-            matches = call("task_candidates", query="补齐并核对页码", delivery_period="2026-05")["tasks"]
-            check([t["id"] for t in matches] == [fix], "mixed months")
+            matches = call("task_candidates", query="补齐并核对页码")["tasks"]
+            check([t["id"] for t in matches if t["parent_id"] == may] == [fix], "mixed parents")
             follow(fix)
         elif step == 8:
             targets = {t["id"] for t in project["candidates"]["tasks"] if t["relationship"] == "reply"}

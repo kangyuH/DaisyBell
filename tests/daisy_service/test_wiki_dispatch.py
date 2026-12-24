@@ -1,11 +1,11 @@
-"""Synthetic coverage of the Wiki boundary, timeline and both task indexes."""
+"""Synthetic coverage of the Wiki boundary, timeline and source citations."""
 
 import tempfile
 import unittest
 from pathlib import Path
 
 from acceptance.knowledge_fixture import BINDING, messages, release
-from daisy_v2.server import Application
+from daisy_v2.server import Application, authorized_tools
 from daisy_v2.store import Problem, packed
 from daisy_v2.wiki import validate
 
@@ -106,7 +106,7 @@ class WikiDispatchTests(unittest.TestCase):
                 title="May",
                 body="May",
                 sources=["m1"],
-                knowledge_ids=["atlas"],
+                wiki_refs=["atlas"],
             )
         )
         self.lease(2)
@@ -175,7 +175,7 @@ class WikiDispatchTests(unittest.TestCase):
                     title="A",
                     body="B",
                     sources=["m1"],
-                    knowledge_ids=["atlas"],
+                    wiki_refs=["atlas"],
                 )
             )
 
@@ -222,7 +222,7 @@ class WikiDispatchTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.call("task_candidates", limit=21)
 
-    def test_same_timeline_in_both_indexes_and_correction(self):
+    def test_source_scoped_citations_follow_the_effective_event_after_correction(self):
         self.lease(1)
         (may,) = self.submit(
             dict(
@@ -231,8 +231,7 @@ class WikiDispatchTests(unittest.TestCase):
                 body="PDF",
                 title="五月图册",
                 sources=["m1"],
-                knowledge_ids=["atlas"],
-                delivery_period="2026-05",
+                wiki_refs=["atlas"],
             )
         )
         self.lease(2)
@@ -249,8 +248,7 @@ class WikiDispatchTests(unittest.TestCase):
                 title="页码",
                 parent_id=may["task_id"],
                 sources=source(part1),
-                knowledge_ids=["read", "atlas"],
-                delivery_period="2026-05",
+                wiki_refs=["read", "atlas"],
             ),
             dict(
                 kind="create",
@@ -258,18 +256,15 @@ class WikiDispatchTests(unittest.TestCase):
                 body="样本",
                 title="回归集",
                 sources=source(part2),
-                knowledge_ids=["read"],
+                wiki_refs=["read"],
             ),
         )
         previous = self.batch
         self.lease(3)
-        tasks = self.call("task_candidates", node_id="read")["tasks"]
-        self.assertEqual(
-            {t["id"] for t in tasks}, {repair["task_id"], corpus["task_id"]}
-        )
-        (task,) = self.call(
-            "task_candidates", node_id="read", delivery_period="2026-05"
-        )["tasks"]
+        tasks = self.call("task_candidates")["tasks"]
+        self.assertEqual({t["id"] for t in tasks if t["relationship"] == "reply"},
+                         {repair["task_id"], corpus["task_id"]})
+        (task,) = self.call("task_candidates", query="补齐")["tasks"]
         self.assertEqual(
             (task["id"], task["parent_id"]), (repair["task_id"], may["task_id"])
         )
@@ -286,16 +281,11 @@ class WikiDispatchTests(unittest.TestCase):
                 sources=["m3"],
             )
         )
-        filters = dict(library="atlas", node_id="read")
-        result = self.search(**filters, limit=1)
+        result = self.search(limit=1)
         self.assertTrue(result["next_cursor"])
         with self.assertRaises(Problem):
-            self.search(
-                **filters, delivery_period="2026-05", cursor=result["next_cursor"]
-            )
-        self.assertEqual(
-            len(self.search(**filters, delivery_period="2026-05")["tasks"]), 1
-        )
+            self.search(query="changed", cursor=result["next_cursor"])
+        self.assertEqual(self.search(query="页码")["tasks"][0]["id"], repair["task_id"])
         before = self.store.snapshot("p")
         self.assertEqual(len(before["events"]), 4)
         self.run_id = self.store.rerun(
@@ -309,29 +299,31 @@ class WikiDispatchTests(unittest.TestCase):
                 ref="fix",
                 event_id=corpus["event_id"],
                 sources=source(part2),
-                body="reclassification",
+                body="corrected caption",
                 task_id=corpus["task_id"],
                 version=1,
-                knowledge_ids=["layout"],
+                wiki_refs=["layout"],
             ),
         )
-        self.assertEqual(
-            [t["id"] for t in self.search(**filters)["tasks"]], [repair["task_id"]]
-        )
+        from daisy_v2.developer_wiki import dispatch_refs
+
         self.assertEqual(len(self.store.snapshot("p")["events"]), 5)
         with self.store.connection() as db:
+            self.assertEqual([r["node_id"] for r in dispatch_refs(db, "p", corpus["task_id"])], ["layout"])
+            self.assertEqual({r["node_id"] for r in dispatch_refs(db, "p", repair["task_id"])}, {"read", "atlas"})
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_invalid_metadata_rolls_back_whole_decision(self):
         self.lease(1)
         for extra in (
-            dict(knowledge_ids=["ghost"]),
-            dict(knowledge_ids=["atlas", "atlas"]),
-            dict(knowledge_ids="read"),
-            dict(delivery_period=" "),
-            dict(delivery_period="x" * 81),
-            dict(wiki_refs=["unknown"]),
-            dict(knowledge_gap=" "),
+            dict(wiki_refs=["ghost"]),
+            dict(wiki_refs=["atlas", "atlas"]),
+            dict(wiki_refs="read"),
+            dict(wiki_refs=["p" + str(n) for n in range(13)]),
+            dict(basis=" "),
+            dict(basis="x" * 401),
+            dict(knowledge_ids=["read"]),
+            dict(delivery_period="2026-05"),
         ):
             with self.subTest(extra=extra), self.assertRaises(Problem):
                 self.submit(
@@ -354,10 +346,10 @@ class WikiDispatchTests(unittest.TestCase):
                 body="b",
                 title="T",
                 sources=["m1"],
-                knowledge_gap="term",
+                basis="term needs clarification",
             )
         )
-        self.assertEqual(a["knowledge_gap"], "term")
+        self.assertEqual(a["basis"], "term needs clarification")
 
     def test_platform_time_and_recent_event_window(self):
         self.project["time_zone"] = "Asia/Shanghai"
@@ -449,7 +441,7 @@ class WikiDispatchTests(unittest.TestCase):
         self.assertIn("task_tree", tools)
         self.assertFalse({"wiki_lookup", "task_candidates"} & tools)
 
-    def test_term_links_stay_in_their_original_library(self):
+    def test_citations_stay_in_their_original_library(self):
         self.lease(1)
         (result,) = self.submit(
             dict(
@@ -458,8 +450,7 @@ class WikiDispatchTests(unittest.TestCase):
                 title="May",
                 body="PDF",
                 sources=["m1"],
-                knowledge_ids=["read"],
-                delivery_period="2026-05",
+                wiki_refs=["read"],
             )
         )
         data = release()
@@ -468,10 +459,11 @@ class WikiDispatchTests(unittest.TestCase):
         self.project["wiki"]["library"] = "another"
         self.start()
         self.lease(2)
-        self.assertFalse(self.call("task_candidates", node_id="read")["tasks"])
-        (found,) = self.search(library="atlas", node_id="read")["tasks"]
+        (found,) = self.search(query="May")["tasks"]
         self.assertEqual(found["id"], result["task_id"])
-        self.assertEqual(found["knowledge_nodes"], [{"library": "atlas", "id": "read", "title": "OCR", "aliases": ["文字识别", "识字"]}])
+        self.assertNotIn("knowledge_nodes", found)
+        self.assertEqual(self.store.snapshot("p")["knowledge_pages"],
+                         [dict(library="atlas", version=1, node_id="read", title="OCR")])
         with self.assertRaises(Problem):
             self.search(node_id="read")
 
@@ -523,24 +515,30 @@ class WikiDispatchTests(unittest.TestCase):
             with self.subTest(user=bad), self.assertRaises(ValueError):
                 self.start()
 
-    def test_edition_and_evidence_are_independent_of_domain(self):
+    def test_citing_a_page_never_creates_an_extra_task_attribute_or_search_axis(self):
         self.lease(1)
         action = dict(kind="create", ref="proof", title="Review", body="Review pages",
-                      sources=["m1"], delivery_period="第 12 期", knowledge_ids=["read"],
-                      wiki_refs=["read", "layout"], basis="按页码逐项验收")
+                      sources=["m1"], wiki_refs=["read", "layout"], basis="按页码逐项验收")
         (made,) = self.submit(action)
         self.assertEqual(made["wiki_refs"], action["wiki_refs"])
         self.assertEqual(made["basis"], action["basis"])
         self.lease(2)
-        def matches(**filters):
-            return [x["id"] for x in self.call("task_candidates", **filters)["tasks"]]
-        self.assertEqual(matches(node_id="layout"), [])
-        self.assertEqual(matches(node_id="read", delivery_period="第 12 期"), [made["task_id"]])
-        self.assertEqual(matches(delivery_period="第 13 期"), [])
-        self.assertEqual(self.search(library="atlas", node_id="layout")["tasks"], [])
-        task = self.store.snapshot("p")["tasks"][0]
-        self.assertEqual([n["id"] for n in task["knowledge_nodes"]], ["read"])
-        self.assertEqual(task["delivery_periods"], ["第 12 期"])
+        (task,) = self.call("task_candidates", query="Review")["tasks"]
+        self.assertEqual(task["id"], made["task_id"])
+        self.assertIsNone(task["parent_id"])
+        self.assertEqual(self.call("task_candidates", query="OCR")["tasks"], [])
+        with self.assertRaises(Problem):
+            self.call("task_candidates", node_id="layout")
+        with self.assertRaises(Problem):
+            self.search(delivery_period="2026-05")
+        self.assertFalse({"knowledge_nodes", "delivery_periods"} & self.store.snapshot("p")["tasks"][0].keys())
+        with self.store.connection() as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT role FROM event_topics")}, {"citation"})
+            objects = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+            self.assertFalse({"event_classification", "current_classification", "classified_period",
+                              "classified_node"} & objects)
+        fields = authorized_tools(dict(role="developer"))["search_tasks"][1]["inputSchema"]["properties"]
+        self.assertFalse({"library", "node_id", "delivery_period"} & fields.keys())
         with self.assertRaises(Problem):
             self.app.api("GET", ["projects", "p", "runs", self.run_id, "wiki", "read", "oops"],
                          dict(role="human", projects=["p"]), {})

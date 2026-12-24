@@ -8,7 +8,7 @@ from pathlib import Path
 
 from acceptance.wiki_fixture import Fixture
 from daisy_v2 import task_tree
-from daisy_v2.server import Application
+from daisy_v2.server import Application, authorized_tools
 from daisy_v2.store import SCHEMA, Problem, digest, packed
 
 
@@ -194,6 +194,28 @@ class TreeSkillTests(unittest.TestCase):
             JOIN event_corrections c ON c.event_id=h.event_id
             WHERE h.project='p' AND prev.parent_id IS NOT h.parent_id"""),
             [dict(old=parent["task_id"], new=None, body="独立签收")])
+
+    def test_tools_only_offer_the_current_lease_capabilities(self):
+        f = self.f
+        for use_wiki, use_tree in ((False, False), (True, True), (True, False), (False, True)):
+            with self.subTest(wiki=use_wiki, tree=use_tree):
+                self.project["wiki_workspace"]["dispatch"] = use_wiki
+                if use_tree:
+                    self.project["tree_skill"] = str(self.file)
+                else:
+                    self.project.pop("tree_skill", None)
+                ctx = self.start()
+                self.assertEqual(("wiki" in ctx, "tree_skill" in ctx), (use_wiki, use_tree))
+                tools = authorized_tools(f.app.auth(f.session))
+                fields = tools["apply_decision"][1]["inputSchema"]["properties"]["actions"]["items"]["properties"]
+                self.assertEqual("parent_path" in fields, use_tree)
+                self.assertEqual("wiki_refs" in fields, use_wiki)
+                self.assertEqual("basis" in fields, use_wiki)
+                self.assertFalse({"delivery_period", "knowledge_ids", "knowledge_gap"} & fields.keys())
+                self.assertEqual("wiki_lookup" in tools, use_wiki)
+                self.assertEqual("task_candidates" in tools, use_wiki)
+                self.decide()
+                self.finish()
 
     def test_upgrade_existing_v3_and_validate_trusted_file(self):
         db_path = self.file.parent / "existing.sqlite"

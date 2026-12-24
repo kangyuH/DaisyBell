@@ -332,18 +332,6 @@ async function go(id, replace = false, section = "", thread = "") {
   $("related").innerHTML = `<h3>反向链接 <span class="count">${doc.backlinks.length}</span></h3>
     <div class="links">${doc.backlinks.map(link).join("") || info("还没有页面引用这里")}</div>
     <nav class="next">${[linear[i - 1], linear[i + 1]].map((id, i) => (id ? `<button data-go="${id}"><small>${i ? "下一页 →" : "← 上一页"}</small>${e(title(id))}</button>` : "<span></span>")).join("")}</nav>`;
-  const related = bridge.related(page);
-  if (related.length) {
-    const list = document.createElement("div");
-    list.className = "tasks";
-    list.innerHTML = "<h3>相关任务</h3>" + related.map((task, i) =>
-      button(task.title, String(i), "引用 " + task.versions.map(n => "V" + n).join("、"), icon("right"))).join("");
-    list.onclick = (ev) => {
-      const item = ev.target.closest("[data-do]");
-      if (item) bridge.task(related[Number(item.dataset.do)].id);
-    };
-    $("related").prepend(list);
-  }
   document.title = p.title + " · Daisy";
   selectHeading(section);
   paintPanel();

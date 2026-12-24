@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from daisy_v2 import classification, migrate_events, task_tree, wiki
+from daisy_v2 import migrate_events, task_tree, wiki
 from daisy_v2.events import EVENT_SCHEMA
 from daisy_v2.store import SCHEMA, Store
 
@@ -29,7 +29,7 @@ CREATE TABLE developer_event_details(
 def create_legacy(db):
     # The old ledger predates project-scoped event keys and versioned Wiki links.
     legacy = SCHEMA.replace(EVENT_SCHEMA, LEGACY_EVENTS).replace(task_tree.SCHEMA, "")
-    db.executescript(legacy.replace(wiki.SCHEMA, "").replace(classification.SCHEMA, ""))
+    db.executescript(legacy.replace(wiki.SCHEMA, ""))
     db.executescript("""
         PRAGMA user_version=0;
         INSERT INTO tasks VALUES ('a','p','First',NULL,3,'open'),('b','p','Second','a',3,'open');

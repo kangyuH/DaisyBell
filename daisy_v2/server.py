@@ -67,23 +67,13 @@ ACTION = {
         "parent_id": {"type": ["string", "null"]},
         "status": STRING,
         "parent_ref": STRING,
-        "parent_path": {**STRINGS, "minItems": 1, "maxItems": task_tree.MAX_DEPTH,
-                        "description": "With project_context.tree_skill only. For create, list exact ancestor "
-                        "titles from root to immediate parent, excluding the new task. Existing nodes are reused. "
-                        "Missing ancestors initialize without claiming messages. Omit parent_id and parent_ref."},
-        "knowledge_ids": {**STRINGS, "maxItems": 12, "uniqueItems": True,
-                          "description": "Pages describing the actual domains of this result."},
-        "wiki_refs": {**STRINGS, "maxItems": 12, "uniqueItems": True,
-                      "description": "Pages in this Wiki release used as evidence for the decision."},
-        "delivery_period": {**STRING, "description": "Business period or edition only. Omit when absent. A deadline alone is insufficient."},
-        "basis": {**STRING, "description": "Brief factual scope and acceptance criterion for review."},
-        "knowledge_gap": {**STRING, "description": "Unresolved term or boundary for human review."},
         "event_id": STRING,
         "supersedes": {
             **STRING,
             "description": "Rerun create only. Active batch event ID on parent_id to move intact to this new child.",
         },
     },
+    "additionalProperties": False,
     "required": ["ref", "kind", "sources"],
 }
 DISPOSITION = {
@@ -141,6 +131,38 @@ def spec(roles, description, required, **props):
                 "additionalProperties": False,
             },
         },
+    )
+
+
+def decision_spec(*, has_wiki=False, has_tree_skill=False):
+    props = dict(ACTION["properties"])
+    if has_tree_skill:
+        props["parent_path"] = {
+            **STRINGS, "minItems": 1, "maxItems": task_tree.MAX_DEPTH,
+            "description": "For create only, use exact ancestor titles from root to parent in place of "
+                           "parent_id or parent_ref. Omit the new task. Missing ancestors initialize "
+                           "without claiming messages. Existing ancestors are reused.",
+        }
+    if has_wiki:
+        props["wiki_refs"] = {**STRINGS, "maxItems": 12, "uniqueItems": True,
+                              "description": "IDs of pages in the pinned Wiki used as evidence."}
+        props["basis"] = {**STRING, "description": "Briefly explain the decision and any missing facts."}
+    return spec(
+        "dispatcher",
+        "Atomically commit a complete batch decision. Each action uses local ref, kind, body, sources. "
+        "Never add a context_only member as a new source. "
+        "Use original for a whole message, extract for exact non-overlapping text, or rewrite only to split "
+        "a shared instruction. Give each output the same local group and exact original plus its own text. "
+        "For create supply a title and at most one parent selector. For follow supply task_id and version. "
+        "On rerun, reuse an existing event with event_id or correct it using target task_id/version and original event_id. "
+        "To move an entire event into a new child on rerun, use one create with parent_id, supersedes "
+        "and all original source IDs exactly once. It inherits the existing ranges and rewrites. "
+        "Each member must declare its linked refs or a nonempty noop reason.",
+        "run_id key actions dispositions",
+        run_id=STRING,
+        key=STRING,
+        actions={"type": "array", "items": dict(ACTION, properties=props)},
+        dispositions={"type": "array", "items": DISPOSITION},
     )
 
 
@@ -265,10 +287,9 @@ TOOLS = {
     ),
     "task_candidates": spec(
         "dispatcher",
-        "Find candidate tasks in a Wiki project. Optional filters intersect: title or event text "
-        "(query), knowledge node (node_id), delivery period or edition (delivery_period). "
-        "Reply then topic matches first. Follow next_offset. At most 20.",
-        "", query=STRING, node_id=STRING, delivery_period=STRING, limit=INTEGER, offset=INTEGER,
+        "Search by title or effective event text. Direct replies and the current topic rank first. "
+        "Follow next_offset. At most 20.",
+        "", query=STRING, limit=INTEGER, offset=INTEGER,
     ),
     "task_tree": spec(
         "dispatcher", "Read tasks, hierarchy and optimistic concurrency versions.", ""
@@ -294,23 +315,7 @@ TOOLS = {
         batch_id=STRING,
         page_token=STRING,
     ),
-    "apply_decision": spec(
-        "dispatcher",
-        "Atomically commit a complete batch decision. Each action uses local ref, kind, body, sources. "
-        "Never add a context_only member as a new source. "
-        "Use original for a whole message, extract for exact non-overlapping text, or rewrite only to split "
-        "a shared instruction. Give each output the same local group and exact original plus its own text. "
-        "For create supply title and one optional parent selector: parent_id, parent_ref, or parent_path. For follow supply task_id and version. "
-        "On rerun, reuse an existing event with event_id or correct it using target task_id/version and original event_id. "
-        "To move an entire event into a new child on rerun, use one create with parent_id, supersedes "
-        "and all original source IDs exactly once. It inherits the existing ranges and rewrites. "
-        "Each member must declare its linked refs or a nonempty noop reason.",
-        "run_id key actions dispositions",
-        run_id=STRING,
-        key=STRING,
-        actions={"type": "array", "items": ACTION},
-        dispositions={"type": "array", "items": DISPOSITION},
-    ),
+    "apply_decision": decision_spec(),
     "send_message": send_spec(
         "sender",
         "Send, reply or preview a Feishu message using a project binding. "
@@ -335,9 +340,8 @@ EVIDENCE = {
 }
 DEVELOPER_TOOLS = {
     "search_tasks": spec(
-        "developer", "Find tasks by title, library + node_id, delivery_period, or native source and session.", "",
+        "developer", "Find project tasks by title or by native source agent and session.", "",
         query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
-        library=STRING, node_id=STRING, delivery_period=STRING,
     ),
     "task_detail": spec(
         "developer", "Read current task events. Dispatch messages show task-specific text. "
@@ -402,8 +406,11 @@ def tools_for(role):
 
 def authorized_tools(auth):
     role = auth["role"]
-    if role == "dispatcher" and auth.get("has_wiki"):
-        return {n: tool for n, tool in TOOLS.items() if n != "task_tree"}
+    if role == "dispatcher":
+        has_wiki = auth.get("has_wiki", False)
+        tools = {n: tool for n, tool in TOOLS.items() if n != "task_tree"} if has_wiki else tools_for(role)
+        tools["apply_decision"] = decision_spec(has_wiki=has_wiki, has_tree_skill=auth.get("has_tree_skill", False))
+        return tools
     if role == "developer" and auth.get("wiki_access"):
         roles, detail = DEVELOPER_TOOLS["task_detail"]
         hint = (" If wiki.status is ready, verify relevant recommendations with wiki_read at "
@@ -487,6 +494,7 @@ class Application:
             "actor": "dispatcher",
             "projects": [sess["project"]],
             "has_wiki": bool(sess["has_wiki"]),
+            "has_tree_skill": bool(sess["has_tree_skill"]),
         }
 
     @staticmethod
@@ -569,15 +577,7 @@ class Application:
         if auth["role"] == "developer":
             from . import developer
             wiki = self.workspaces.developer_store(auth, project) if name == "task_detail" else None
-            visible = self.workspaces.visible(auth, project, args.get("library"))
-            if not visible and ("node_id" in args or "library" in args):
-                fail("forbidden", "Wiki access required", 403)
-            result = developer.call(self.store, name, args, auth["actor"], wiki=wiki)
-            if not visible:
-                for task in result.get("tasks", []):
-                    task.pop("knowledge_nodes", None)
-                result.pop("knowledge_nodes", None)
-            return result
+            return developer.call(self.store, name, args, auth["actor"], wiki=wiki)
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
         if name == "topic_history":
@@ -588,6 +588,9 @@ class Application:
                 "history", dict(**data, page_token=args.get("page_token"))
             )
         if name == "apply_decision":
+            fields = tool[1]["inputSchema"]["properties"]["actions"]["items"]["properties"]
+            if any(isinstance(a, dict) and a.keys() - fields.keys() for a in args["actions"]):
+                fail("invalid_input", "unexpected action fields for this run, check tools/list")
             return self.store.apply_decision(args, token)
         return self.store.read_session(name, args, token)
 

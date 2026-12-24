@@ -278,7 +278,7 @@ class WikiContextTests(unittest.TestCase):
             result = f.request("reader", "locate", run_id=rid)
             self.assertEqual((result["generation"], result["version"]), (generation, version))
 
-    def test_project_access_does_not_disclose_historical_pages_or_grant_filters(self):
+    def test_project_access_does_not_disclose_historical_pages_or_grant_citations(self):
         f = self.f
         self.start("m1")
         task = f.task("m1")
@@ -298,7 +298,9 @@ class WikiContextTests(unittest.TestCase):
         self.assertNotIn("knowledge_nodes", f.app.call(dev, None, "task_detail", args))
         dev["wiki_access"] = {"p": dict(library="atlas", permissions=["read"])}
         detail = f.app.call(dev, None, "task_detail", args)
-        self.assertEqual(detail["knowledge_nodes"][0]["id"], "proof")
+        self.assertNotIn("knowledge_nodes", detail)
+        self.assertEqual(set(detail["wiki"]["dispatch"]["wiki_refs"]), {"book", "proof"})
+        self.assertEqual(detail["wiki"]["dispatch"]["knowledge_ids"], [])
         self.assertEqual(detail["wiki"]["version"], 1)
         self.config.pop("wiki_workspace")
         f.config["tokens"] = {"viewer": project}
