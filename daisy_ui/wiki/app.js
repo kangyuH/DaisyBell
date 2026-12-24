@@ -105,11 +105,11 @@ async function connect() {
   if (!bridge) throw new Error("请从 Daisy 工作台打开项目知识库");
   bridge.canLeave = () => !$("edit-form")?.dataset.changed || confirm("放弃尚未保存的修改？");
   me = await api("info");
-  const { version, page: id, section } = bridge.target;
+  const { version, page: id, section, push } = bridge.target;
   const initial = version ?? (me.active.version || me.published || "draft");
   if (initial === "draft" && !isEditor())
     throw new Error(me.published ? "当前账号没有草稿权限" : "知识库还没有发布版本");
-  await load(lib, initial, id, !!version, section);
+  await load(lib, initial, id, !push && !!version, section);
 }
 function showSelection() {
   $("project").textContent = me.title;
@@ -332,6 +332,18 @@ async function go(id, replace = false, section = "", thread = "") {
   $("related").innerHTML = `<h3>反向链接 <span class="count">${doc.backlinks.length}</span></h3>
     <div class="links">${doc.backlinks.map(link).join("") || info("还没有页面引用这里")}</div>
     <nav class="next">${[linear[i - 1], linear[i + 1]].map((id, i) => (id ? `<button data-go="${id}"><small>${i ? "下一页 →" : "← 上一页"}</small>${e(title(id))}</button>` : "<span></span>")).join("")}</nav>`;
+  const related = bridge.related(page);
+  if (related.length) {
+    const list = document.createElement("div");
+    list.className = "tasks";
+    list.innerHTML = "<h3>相关任务</h3>" + related.map((task, i) =>
+      button(task.title, String(i), "引用 " + task.versions.map(n => "V" + n).join("、"), icon("right"))).join("");
+    list.onclick = (ev) => {
+      const item = ev.target.closest("[data-do]");
+      if (item) bridge.task(related[Number(item.dataset.do)].id);
+    };
+    $("related").prepend(list);
+  }
   document.title = p.title + " · Daisy";
   selectHeading(section);
   paintPanel();
@@ -699,7 +711,7 @@ $("versions").onclick = act(async () => {
         return modal("与最新发布版比较", diff.lines.length ? diffMarkup(diff.lines) : info("此页内容一致"), true);
       }
       if (k === "adopt") {
-        if (!confirm(`确认让本项目从${active ? " V" + active : "未采用"} 切换到 V${view}？旧版链接仍指向原版本，不改变任务分发。`)) return;
+        if (!confirm(`确认让本项目从${active ? " V" + active : "未采用"} 切换到 V${view}？旧版链接仍指向原版本。${me.dispatch ? "新领取的批次将使用所选版本。" : "当前未开启知识库分发。"}`)) return;
         await api("adopt", { generation: me.active.generation, version: view, snapshot: release.snapshot });
         dialog.close();
         await load(lib, view, page, true);

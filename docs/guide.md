@@ -17,7 +17,7 @@ Daisy receives Feishu events, seals pending messages into batches and maintains 
 | `daisy_ui` | Task tree, linked sources, run history, annotations, corrections and reruns | Corrections append to the ledger. Reruns keep the original batch and create another request. |
 | `daisy_agent.daemon` | Polling the designated project queue, local capacity, renewals, retries and confirmation | If a process dies after committing, the next owner reads the receipt and completes the queue item. |
 | Native adapters | Start the chosen native product with a scoped workspace, skill and remote tools | Cursor CLI uses its own account. Pi uses its pinned SDK and a private agent profile. The product owns its model/tool loop. |
-| Dispatcher skill and project knowledge | Common processing procedure and independently supplied versioned business rules | The agent reads the full batch and current task tree, submits source-backed actions or a reason for each no-op. |
+| Dispatcher skill and project knowledge | Common processing procedure and independently supplied versioned business rules | The agent reads the full batch and checks the task tree or [pinned Wiki and candidates](project-wiki.md#dispatch-with-an-adopted-edition). It submits source-backed actions or a reason for each no-op. |
 
 The historical exporter and isolated reference store in `tools/` support offline verification. Live service requests run through `daisy_v2/`.
 

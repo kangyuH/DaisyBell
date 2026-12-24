@@ -233,6 +233,9 @@ small {
 #mast .project strong { font-size: 15px; }
 #mast #selection { font-weight: 450; font-size: 12px; }
 #check { color: var(--ink); font-weight: 590; }
+#related .tasks { margin-bottom: 18px; }
+#related .tasks button { padding-left: 0; }
+#related .tasks small { margin-left: 8px; }
 #sheet-content .receipt { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
 #sheet-content .muted { font-size: 13px; overflow-wrap: anywhere; color: var(--dim); }
 #sheet-content label.file { font-size: 13px; color: var(--dim); }

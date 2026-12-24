@@ -3,6 +3,7 @@
 import json
 from urllib.parse import quote
 
+from . import classification
 from .events import PUBLIC_EVENTS
 from .fragments import read_fragments
 from .store import Problem, allrows, digest, fail, ident, need, one, packed
@@ -93,10 +94,12 @@ def _path(db, project, parent):
 
 def _search(db, a, actor):
     project = a["project"]
-    filters = {key: need(a[key], key) for key in ("query", "source_agent", "session_id") if key in a}
+    filters = {key: need(a[key], key) for key in ("query", "source_agent", "session_id",
+                                                            "library", "node_id", "delivery_period") if key in a}
     limit, after, prefix = _page(a, ["search", project, actor, filters])
     sql = "SELECT t.rowid AS position,t.* FROM tasks t WHERE t.project=? AND t.rowid>?"
     params = [project, after or 0]
+    sql += classification.filters(filters, params)
     if "query" in filters:
         sql += " AND (instr(lower(t.title),lower(?))>0 OR t.id=?)"
         params.extend([filters["query"]] * 2)
@@ -112,6 +115,7 @@ def _search(db, a, actor):
         sql += ")"
     rows = allrows(db, sql + " ORDER BY t.rowid LIMIT ?", (*params, limit + 1))
     tasks, cursor = _window(rows, limit, prefix)
+    classification.enrich(db, project, tasks)
     for task in tasks:
         task.update(uri=task_uri(project, task["id"]), parent_path=_path(db, project, task["parent_id"]))
     return dict(tasks=tasks, next_cursor=cursor)
@@ -153,6 +157,7 @@ def _detail(db, a, actor, now):
     ).fetchone()
     task.update(dict(spec) if spec else dict(goal=None, acceptance=None))
     task["uri"] = task_uri(project, tid)
+    classification.enrich(db, project, [task])
     task["parent"] = _ref(project, _task(db, project, task["parent_id"])) if task["parent_id"] else None
     task["children"] = [_ref(project, row) for row in db.execute(
         "SELECT id,title FROM tasks WHERE project=? AND parent_id=? ORDER BY rowid", (project, tid)

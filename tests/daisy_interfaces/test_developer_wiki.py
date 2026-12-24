@@ -249,15 +249,18 @@ class DeveloperReadingTests(unittest.TestCase):
             (eid, task, supersedes),
         )
 
-    def add_dispatch(self, digest):
-        # The task ledger owns the links. The Wiki retains the only copy of the pages.
+    def add_dispatch(self, digest, library="atlas"):
+        # Build a real ledger projection, including intentionally stale references
+        # for the restore and mismatch tests.
         with self.app.store.connection(True) as db:
-            db.execute("CREATE TABLE wiki_releases(project,library,version,sha256)")
-            db.execute("CREATE TABLE event_topics(event_id,project,library,version,node_id,role)")
-            db.execute("INSERT INTO wiki_releases VALUES('p','atlas',1,?)", (digest,))
+            db.execute("INSERT INTO wiki_releases VALUES('p',?,1,?)", (library, digest))
             self.add_event(db, "cited")
-            for page, role in (("proof", "domain"), ("book", "citation")):
-                db.execute("INSERT INTO event_topics VALUES('cited','p','atlas',1,?,?)", (page, role))
+            db.execute("INSERT INTO event_classification VALUES('cited','p',?,1,NULL,NULL)", (library,))
+            for i, (page, role) in enumerate((("proof", "domain"), ("book", "citation"), ("removed", None))):
+                db.execute("""INSERT INTO wiki_nodes VALUES(
+                    'p',?,1,?,?,NULL,'[]','[]',1,'',?)""", (library, page, page, i))
+                if role:
+                    db.execute("INSERT INTO event_topics VALUES('cited','p',?,1,?,?)", (library, page, role))
 
     def test_dispatch_citations_survive_republication_but_not_supersession(self):
         self.f.publish(1)
@@ -282,8 +285,10 @@ class DeveloperReadingTests(unittest.TestCase):
         expected = {"project": "p", "library": "atlas", "status": "unavailable"}
         self.assertEqual(self.detail(), expected)
         with self.app.store.connection(True) as db:
+            db.execute("PRAGMA defer_foreign_keys=ON")
             db.execute("UPDATE wiki_releases SET sha256=?,library='other'", (digest,))
-            db.execute("UPDATE event_topics SET library='other'")
+            for table in ("wiki_nodes", "event_classification", "event_topics"):
+                db.execute("UPDATE " + table + " SET library='other'")
         self.assertEqual(self.detail(), expected)
 
     def test_broken_index_leaves_task_available_without_a_suggestion(self):

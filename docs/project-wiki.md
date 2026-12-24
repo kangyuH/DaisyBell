@@ -2,7 +2,7 @@
 
 The **知识库** tab opens a private project library in the existing workbench. An editor can keep writing while readers use a stable publication. Publishing makes a version available to readers. Adopting it changes which version opens by default. Both actions require a human.
 
-Wiki is opt-in. It keeps its own storage, grants and release history. The Dispatcher continues to read the existing project knowledge, including after adoption. This feature adds no task fields, automated assignments, service, queue or synchronization process.
+Wiki keeps its own storage, grants and release history. By default the Dispatcher continues to read the existing project knowledge, including after adoption. [Enable dispatch](#dispatch-with-an-adopted-edition) separately to use an adopted edition for new claims.
 
 ## Try a private example
 
@@ -76,7 +76,7 @@ Use individual credentials with stable actor IDs. Each grant requires both the p
 | `wiki_reviewer` | Own pending tickets, staged reads and responses only |
 | `developer` with an explicit library `read` grant | Consult published pages and images through MCP and get relevant pages with task details |
 
-Project access alone grants no Wiki rights. Dispatcher credentials have no project Wiki tools in this release. Keep the editor and reviewer in independent client contexts with separate credentials. A reviewer cannot share an actor with another role granted access in that project. Distinct actor IDs alone cannot establish real-world independence.
+Project access alone grants no Wiki rights. A pinned dispatcher session can query its own edition through the task service. It has no workspace credentials or editing tools. Keep the editor and reviewer in independent client contexts with separate credentials. A reviewer cannot share an actor with another role granted access in that project. Distinct actor IDs alone cannot establish real-world independence.
 
 Configuration is read at startup. To disable a library, remove its grants and any dedicated agent credentials along with its project setting. This keeps the private directory intact. Test changes through the normal restart process on a disposable copy first.
 
@@ -134,9 +134,41 @@ To adopt a version supply its numeric release, exact `snapshot`, the current `ge
 
 A workbench link uses `#wiki/<project>/<library>/<edition>/<page>` with an optional encoded section. A numeric edition stays pinned. A `draft` link follows edits and still requires draft access. Without an explicit version the tab opens the adopted release, then the latest publication if no adoption exists, then the draft for authorized users if nothing is published. A missing or mismatched explicit version fails.
 
+### Dispatch with an adopted edition
+
+Add the following fields to the project configuration. Place `represented_bot` on **each** receiving binding. In a single-channel project that uses the top-level binding, put it beside `identity`. The two IDs identify different principals. Names are optional. Mention triggers decide when to queue a batch and do not determine whose work it represents.
+
+```json
+{
+  "title": "Studio",
+  "time_zone": "Asia/Shanghai",
+  "represented_user": {"id": "artist"},
+  "bindings": [{
+    "identity": "inbox", "chat_id": "studio-room",
+    "mentions": ["artist", "desk"],
+    "represented_bot": {"id": "desk"}
+  }],
+  "wiki_workspace": {
+    "directory": "/var/lib/daisy/wiki-studio",
+    "library": "atlas",
+    "dispatch": true
+  }
+}
+```
+
+The first successful claim freezes the user, receiving bot and current adoption. A queued batch sees changes made before claim. Retries keep the run's original selection, even after rollback. With no adoption the run retains the ordinary project knowledge. A broken selection fails the claim. Publication and adoption alone create no tasks. A new tree can start empty.
+
+- `project_context` returns the pinned directory and a bounded list of candidates. Use `wiki_lookup` for aliases, search and individual pages, and `task_candidates` for more tasks, delivery periods and domain nodes. Both support pagination. Reply and topic hints help find evidence. `context_links` and `context_sources` identify message IDs that can actually be read in the session.
+- A new event may include `basis`, `wiki_refs`, `knowledge_ids`, `delivery_period` and `knowledge_gap`. Citations explain a decision. Domain links and a period enable additional views of the same task and timeline. A correction replaces the old event's contribution. A developer with library read access can filter `search_tasks` using the pair `library` and `node_id`. A period can be used on its own.
+- The workbench shows the edition used for each decision. Project-only readers retain access to task facts and sources. Managed Wiki pages and citations require library read access. Disabling dispatch blocks access to previously pinned dispatcher sessions.
+- A separate test ledger can use a frozen text export from `reader.read(ref)` via `"wiki": {"path": "/private/edition.json", "library": "atlas", "version": 1}` instead of `wiki_workspace`. Verify the text digest against the approved reference before importing. Project readers of such a ledger can read the imported text. This mode has no workspace images, grants or automatic updates. A managed library cannot be replaced with a file.
+- For offline tests set `platform_history` to `false` at the top level. See [Pi context access](../daisy_agent/pi/README.md#optional-context-access) for optional frozen attachments or operator-enabled CLI access. Removing all chat bindings with `"bindings": []` leaves existing tasks and developer progress available.
+
+Run `python3 -m acceptance.wiki_example --browser` with Node and Playwright Chromium to check the fictional task history, domain links, delivery periods, citations and no-op reasons. Omit `--browser` to check the ledger and compare context sizes alone.
+
 ### Read an adopted edition from another module
 
-The [in-process interface](../daisy_wiki/editions.py) is available to trusted code. A future consumer such as Dispatcher must authorize the project and exact library before obtaining a reader. No Dispatcher calls it today. Do not expose this Python capability directly to a client.
+The [in-process interface](../daisy_wiki/editions.py) is available to trusted code. The Dispatcher uses this interface for a configured project and exact library when dispatch is enabled. Do not expose this Python capability directly to a client.
 
 ```python
 from dataclasses import asdict

@@ -2700,6 +2700,67 @@ textarea {
     .trail { gap: 6px; }
   }
 }
+
+/* Reader facets keep the original task timeline and parent chain. */
+#daily {
+  #task-facets {
+    flex: none;
+    margin: -10px 13px 16px;
+  }
+  #task-facets .tabs {
+    gap: 22px;
+    border-bottom: 1px solid var(--line);
+  }
+  #facet-choice {
+    margin-top: 12px;
+    width: 100%;
+    padding: 8px 10px;
+    font-size: 14px;
+    background: var(--soft);
+    text-overflow: ellipsis;
+  }
+  #facet-choice option { background: var(--raised); }
+  #outline .facet-result { padding-left: 12px; }
+  #outline .facet-result .task-pick { min-height: 50px; }
+}
+
+.knowledge-evidence {
+  margin-top: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+  color: var(--ink);
+}
+.knowledge-evidence summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.knowledge-evidence[open] summary { color: var(--ink); font-weight: 600; }
+.knowledge-evidence p { margin: 6px 0; }
+.knowledge-evidence .meta { font-size: 12px; }
+.wiki-links { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.wiki-link, #daily button.wiki-link {
+  padding: 5px 0;
+  min-height: 32px;
+  background: none;
+  border: 0;
+  text-align: left;
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-color: var(--contrast-line);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#daily .wiki-link:hover, .wiki-link:hover { text-decoration-color: currentColor; }
+#wiki-content { padding: 6px 22px 24px; overflow-y: auto; }
+#wiki-content button { display: block; font-size: 15px; padding: 10px 0; }
+#wiki-content pre {
+  font: inherit;
+  line-height: 1.9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 #project-wiki {
   flex: 1;
   min-height: 0;

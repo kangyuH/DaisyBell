@@ -473,11 +473,24 @@ function rebuildIndex() {
   index.events = new Map(all("events").map((e) => [e.id, e]));
   const batches = new Map(all("batches").map((b) => [b.id, b]));
   const receipts = new Map(all("receipts").map((r) => [r.run_id, r]));
+  const runs = new Map(all("runs").map((r) => [r.id, r]));
+  const batchNumber = new Map(all("batches").map((b, i) => [b.id, i + 1]));
+  index.knowledge = new Map();
+  index.pageTitles = new Map(all("knowledge_pages").map((p) =>
+    [[p.library, p.version, p.node_id].join("/"), p.title]));
+  index.noops = new Map();
   index.eventRuns = new Map();
   for (const receipt of receipts.values()) {
+    for (const d of receipt.dispositions || []) {
+      if (runs.get(receipt.run_id)?.wiki && d.noop) index.noops.set(d.message_id, d.noop);
+      else index.noops.delete(d.message_id);
+    }
     for (const action of receipt.actions || []) {
-      if (action.kind !== "reuse" && action.event_id)
-        index.eventRuns.set(action.event_id, receipt.run_id);
+      if (action.kind === "reuse" || !action.event_id) continue;
+      index.eventRuns.set(action.event_id, receipt.run_id);
+      const run = runs.get(receipt.run_id);
+      if (run?.wiki)
+        index.knowledge.set(action.event_id, { run, action, number: batchNumber.get(run.batch_id) });
     }
   }
   index.eventSources = new Map();
@@ -1325,6 +1338,116 @@ function timelineRows(taskId, scope, events = all("events")) {
   return rows.sort((a, b) => (b.time?.getTime() ?? -Infinity) - (a.time?.getTime() ?? -Infinity)
     || b.event.seq - a.event.seq || (b.message?.seq ?? 0) - (a.message?.seq ?? 0));
 }
+function wikiLink(run, node, label) {
+  const link = el("button", label, "wiki-link");
+  link.type = "button";
+  link.dataset.wikiRun = run.id;
+  link.dataset.wikiPage = node;
+  return link;
+}
+function knowledgeEvidence(event) {
+  const item = index.knowledge.get(event.id);
+  if (!item) return null;
+  const { run, action, number } = item;
+  const box = el("details", null, "knowledge-evidence");
+  const caption = (action.kind === "create" ? "建项依据" : "分发依据") +
+    " · 第 " + number + " 批 · Wiki v" + run.wiki.version;
+  box.append(el("summary", caption));
+  if (action.basis) box.append(el("p", action.basis));
+  if (action.knowledge_gap) box.append(el("p", "待核实 · " + action.knowledge_gap, "meta"));
+  const user = run.represented_user;
+  const bot = run.represented_bot;
+  const fields = [user && "代理 " + (user.name || user.id),
+    bot && "Bot " + (bot.name || bot.id), action.delivery_period,
+    "批次 " + run.batch_id, "事件 " + event.id].filter(Boolean);
+  box.append(el("p", fields.join(" · "), "meta"));
+  const links = el("div", null, "wiki-links");
+  const domains = new Set(action.knowledge_ids || []);
+  const refs = new Set(action.wiki_refs || []);
+  for (const id of new Set([...refs, ...domains])) {
+    const role = domains.has(id) ? (refs.has(id) ? "依据与领域" : "领域") : "依据";
+    const title = index.pageTitles.get([run.wiki.library, run.wiki.version, id].join("/"));
+    links.append(wikiLink(run, id, role + " · " + (title || id)));
+  }
+  links.append(wikiLink(run, "", "本批知识目录"));
+  box.append(links);
+  return box;
+}
+
+async function openWiki(run, node) {
+  if (state.libraries.get(state.project) === run.wiki.library) {
+    const epoch = state.projectEpoch;
+    try {
+      const target = await api(url("/wiki/locate"), "POST", { library: run.wiki.library, run_id: run.id });
+      if (epoch !== state.projectEpoch) return;
+      if (target.library !== run.wiki.library || target.version !== run.wiki.version)
+        throw new Error("历史引用与本批知识版本不匹配");
+      if (target.integrated) {
+        for (const dlg of document.querySelectorAll("dialog[open]")) dlg.close();
+        reader.route({ ...target, project: state.project, page: node, push: true });
+        return;
+      }
+    } catch (error) {
+      if (epoch === state.projectEpoch) notice(error.message, true);
+      return;
+    }
+  }
+  // Portable text releases have no verified image manifest.
+  const dialog = $("wiki-dialog");
+  const heading = $("wiki-heading");
+  const body = el("div", null, "scroll");
+  const content = $("wiki-content");
+  content.replaceChildren(body);
+  content.scrollTop = 0;
+  heading.textContent = "Wiki · " + run.wiki.library + " · v" + run.wiki.version;
+  if (!dialog.open) dialog.showModal();
+  const base = url("/runs/" + encodeURIComponent(run.id) + "/wiki/" + encodeURIComponent(node || "$directory"));
+  const more = button("继续读取", () => read(more.dataset.offset), "link");
+  const text = node && el("pre");
+  if (node) body.append(wikiLink(run, "", "返回本批知识目录"), text);
+  body.append(more);
+  async function read(offset) {
+    more.disabled = true;
+    more.textContent = "正在读取…";
+    more.dataset.offset = offset;
+    try {
+      const data = await api(base + "/" + offset);
+      if (!body.isConnected || !dialog.open) return;
+      if (data.version !== run.wiki.version || data.library !== run.wiki.library)
+        throw new Error("发布版本与本次分发不符");
+      if (node) {
+        if (data.page.id !== node) throw new Error("知识条目不符");
+        heading.textContent = data.page.title + " · v" + data.version;
+        text.append(document.createTextNode(data.page.body));
+      } else {
+        for (const page of data.nodes)
+          more.before(wikiLink(run, page.id, [page.title, ...page.aliases].join(" · ")));
+      }
+      if (data.next_offset == null) more.remove();
+      else {
+        more.dataset.offset = data.next_offset;
+        more.textContent = node ? "继续读取正文" : "更多条目";
+      }
+    } catch (e) {
+      more.textContent = "重试 · " + e.message;
+    } finally {
+      more.disabled = false;
+    }
+  }
+  await read(0);
+}
+$("wiki-close").onclick = () => $("wiki-dialog").close();
+$("wiki-dialog").addEventListener("close", () => {
+  $("wiki-heading").replaceChildren();
+  $("wiki-content").replaceChildren();
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-wiki-run]");
+  if (!b) return;
+  const run = byId("runs", b.dataset.wikiRun);
+  if (run?.wiki) openWiki(run, b.dataset.wikiPage);
+});
+
 function timelineCard(row, sessions) {
   const { event, message, time } = row;
   const card = el("div", null, "history timeline-entry");
@@ -1346,6 +1469,8 @@ function timelineCard(row, sessions) {
     if (session) card.append(el("small", session.source_agent + " · " + session.session_id, "meta"));
     appendEvidence(card, event);
   }
+  const basis = knowledgeEvidence(event);
+  if (basis) card.append(basis);
   if (event.supersedes) card.append(el("small", "更正自 " + event.supersedes));
   return card;
 }
@@ -1572,6 +1697,9 @@ function batchDetail(parent, row, runs, active, receipt) {
         "meta",
       ),
     );
+    if (active.represented_user)
+      runBox.append(el("p", "代理 " + (active.represented_user.name || active.represented_user.id)));
+    if (active.wiki) runBox.append(wikiLink(active, "", "本批知识目录 · v" + active.wiki.version));
     if (active.instruction) runBox.append(el("p", active.instruction, "note"));
     if (active.previous_run_id)
       runBox.append(
@@ -1756,7 +1884,7 @@ function resetView() {
     "thread",
   ])
     $(id).replaceChildren();
-  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "rewrite-dialog", "dialog", "debug-dialog"])
+  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "rewrite-dialog", "wiki-dialog", "dialog", "debug-dialog"])
     if ($(id).open) $(id).close();
 }
 $("exit").onclick = () => {
@@ -2221,6 +2349,9 @@ const reader = (() => {
     const latest = rankTasks(p, tasks, map, descendants, byId);
     return {
       task: latest,
+      facets: taskFacets(tasks),
+      facet: "tree",
+      facetKey: null,
       map,
       tasks,
       descendants,
@@ -2263,6 +2394,7 @@ const reader = (() => {
       "reader",
       "mast",
       "treeHead",
+      "task-facets",
       "outline",
       "inbox",
       "channels",
@@ -2457,6 +2589,8 @@ const reader = (() => {
         "list",
         "view",
         "treeY",
+        "facet",
+        "facetKey",
         "scroll",
         "positions",
         "sourceY",
@@ -2649,17 +2783,96 @@ const reader = (() => {
       ${treeStamp(top)}</div>`;
   }
 
+  // Both filters point to the same task objects as the outline. Only real parent links
+  // contribute to task paths. A domain can occur on several events or in several editions.
+  function taskFacets(tasks) {
+    const facets = { delivery: new Map(), domain: new Map() };
+    function add(map, key, label, task) {
+      if (!map.has(key)) map.set(key, { label, tasks: new Set() });
+      map.get(key).tasks.add(task);
+    }
+    for (const t of tasks) {
+      for (const period of t.delivery_periods || []) add(facets.delivery, period, period, t);
+      for (const n of t.knowledge_nodes || [])
+        add(facets.domain, n.library + "/" + n.id, n.title, t);
+    }
+    for (const [name, map] of Object.entries(facets)) {
+      if (!map.size) continue;
+      const byLabel = indexBy(map.keys(), (key) => map.get(key).label);
+      for (const [key, group] of map)
+        if (byLabel.get(group.label).length > 1) group.label += " · " + key;
+      const field = name === "domain" ? "knowledge_nodes" : "delivery_periods";
+      for (const t of tasks)
+        if (!t[field]?.length) add(map, "", name === "domain" ? "未关联领域" : "无明确期次", t);
+    }
+    return facets;
+  }
+
+  function chooseFacet(view, key) {
+    remember();
+    const map = s.facets[view];
+    const active = map && [...map].find(([, group]) => group.tasks.has(current()));
+    s.facet = view;
+    s.facetKey = key ?? active?.[0] ?? map?.keys().next().value;
+    const group = map?.get(s.facetKey);
+    s.treeY = 0;
+    if (group && !group.tasks.has(current())) {
+      s.task = group.tasks.values().next().value.id;
+      s.tab = "events";
+    }
+    if (!group && current()) prepareTree(s.task);
+    drawTree();
+    drawReader();
+    if (key != null) $("facet-choice")?.focus({ preventScroll: true });
+  }
+
+  function drawFacets() {
+    const controls = $("task-facets");
+    const { delivery, domain } = s.facets;
+    controls.hidden = !delivery.size && !domain.size;
+    if (controls.hidden) {
+      controls.replaceChildren();
+      return null;
+    }
+    const map = s.facets[s.facet];
+    const group = map?.get(s.facetKey);
+    if (!group || !group.tasks.has(current())) s.facet = "tree";
+    controls.innerHTML = '<div class="tabs" role="group" aria-label="任务浏览方式">' +
+      tab("facet:tree", "任务树", null, s.facet === "tree") +
+      (delivery.size ? tab("facet:delivery", "按交付", null, s.facet === "delivery") : "") +
+      (domain.size ? tab("facet:domain", "按领域", null, s.facet === "domain") : "") + "</div>";
+    if (s.facet === "tree") return null;
+    const picker = el("select");
+    picker.id = "facet-choice";
+    picker.setAttribute("aria-label", s.facet === "domain" ? "知识领域" : "交付期次");
+    for (const [key, item] of map)
+      picker.add(new Option(item.label + " · " + item.tasks.size + " 项", key, false, item === group));
+    controls.append(picker);
+    return group;
+  }
+
   function drawTree() {
     setLayout();
+    const filtered = drawFacets();
     const groups = parents();
     const closed = groups.every((t) => s.folded.has(t.id));
     $("treeHead").innerHTML =
       `<h1>项目任务</h1><span class="num mono">${s.tasks.length}</span><span class="fill"></span>` +
-      (s.treePreview
+      (filtered
+        ? ""
+        : s.treePreview
         ? btn("repack", icon("fold") + "收纳上级", "text-btn")
         : groups.length
           ? btn("fold-all", icon(closed ? "unfold" : "fold") + (closed ? "全部展开" : "全部折叠"), "text-btn")
           : "");
+    if (filtered) {
+      $("outline").innerHTML = [...filtered.tasks].map((t) => {
+        const chosen = !s.overview && s.task === t.id;
+        return `<div class="task-row facet-result${chosen ? " chosen" : ""}">${taskButton(t, false)}</div>`;
+      }).join("");
+      $("outline").scrollTop = s.treeY;
+      return;
+    }
     const selection = taskPath(s, s.task);
     function branch(t, depth, preview) {
       const full = preview || s.treePreview === t.id;
@@ -2810,6 +3023,7 @@ const reader = (() => {
     return `<article class="post${s.feedFocus === m.id ? " located" : ""}" id="msg-${html(m.id)}">
     <div class="row post-head"><strong>${html(m.by)}</strong>${title}<span class="stamp push" title="${m.time}">${full(m.time)}</span></div>
     <p class="entry-text">${html(m.text || "（无文本）")}</p>
+    ${index.noops.has(m.id) ? `<details class="knowledge-evidence"><summary>本批略过 · 查看理由</summary><p>${html(index.noops.get(m.id))}</p></details>` : ""}
     <div class="post-links">${links.map((e) => btn("jump:" + e.key, icon("turn") + html(s.map.get(e.owner).title), "text-btn related")).join("")}${threadBtn}</div>
   </article>`;
   }
@@ -2915,6 +3129,7 @@ const reader = (() => {
       <p class="entry-text">${html(e.text || "（无文本）")}</p>
       ${isMsg && e.registered && e.time !== e.registered ? `<p class="meta registered">登记于 ${e.registered}</p>` : ""}
       ${e.event.supersedes ? `<p class="meta">更正自 ${html(e.event.supersedes)}</p>` : ""}
+      ${knowledgeEvidence(e.event)?.outerHTML || ""}
       ${isMsg ? "" : evidence(e)}
       ${
         isMsg
@@ -2948,6 +3163,8 @@ const reader = (() => {
         : '<div class="blank">暂无关联会话</div>';
     return `<div class="info">
     <section><h3>任务编号</h3><div class="row"><code>${html(t.id)}</code>${ib("task-id", "copy", "复制任务编号")}</div></section>
+    ${t.delivery_periods?.length ? `<section><h3>交付期次</h3><p>${html(t.delivery_periods.join(" · "))}</p></section>` : ""}
+    ${t.knowledge_nodes?.length ? `<section><h3>知识领域</h3><p>${html(t.knowledge_nodes.map(n => n.title).join(" · "))}</p></section>` : ""}
     ${t.goal ? `<section><h3>任务目标</h3><p>${html(t.goal)}</p></section>` : ""}
     ${t.acceptance ? `<section><h3>验收条件</h3><p>${html(t.acceptance)}</p></section>` : ""}
     ${t.parent ? `<section><h3>上级任务</h3>${btn("pick:" + t.parent, html(s.map.get(t.parent).title) + icon("arrow"), "link")}</section>` : ""}
@@ -2960,7 +3177,9 @@ const reader = (() => {
     unbindFlow();
     const t = current();
     if (!t) {
-      $("reader").innerHTML = '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
+      $("reader").innerHTML = index.noops.size
+        ? `<div class="blank"><p>本项目暂无任务</p>${btn("view:messages", "查看原文与略过理由" + icon("arrow"), "text-btn")}</div>`
+        : '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
       return;
     }
     const ancestors = [...taskPath(s, t.id)].slice(1).reverse();
@@ -3081,7 +3300,8 @@ const reader = (() => {
   function hits(limit = 50) {
     const q = $("query").value.toLowerCase().trim(),
       match = (...values) => values.join(" ").toLowerCase().includes(q);
-    const tasks = s.tasks.filter((t) => match(t.title, t.id));
+    const tasks = s.tasks.filter((t) => match(t.title, t.id, ...(t.delivery_periods || []),
+      ...(t.knowledge_nodes || []).flatMap((n) => [n.title, n.id, ...(n.aliases || [])])));
     const messages = s.messages.filter((e) => match(e.id, e.platform_id, e.text, e.by, e.room.id));
     $("filters").innerHTML =
       tab("filter:all", "全部", null, searchFilter === "all") +
@@ -3135,6 +3355,9 @@ const reader = (() => {
     const id = tail.join(":");
     if (!["project", "tools", "ancestors"].includes(op)) hideMenu();
     switch (op) {
+      case "facet":
+        chooseFacet(id);
+        break;
       case "tools":
         menu(
           b,
@@ -3304,6 +3527,7 @@ const reader = (() => {
     }
   });
   daily.addEventListener("change", (e) => {
+    if (e.target.id === "facet-choice") chooseFacet(s.facet, e.target.value);
     if (e.target.id === "roomPicker") changeSource(Number(e.target.value));
     if (e.target.id === "topicPicker") changeSource(s.channel, Number(e.target.value));
   });
@@ -3425,6 +3649,19 @@ const reader = (() => {
     $("project-wiki").hidden = true;
     if (location.hash.startsWith("#wiki/")) history.replaceState(null, "", location.pathname + location.search);
   }
+  function relatedTasks(library, node) {
+    const tasks = new Map();
+    for (const [event, { run, action }] of index.knowledge) {
+      if (run.wiki.library !== library || index.replacements.has(event) ||
+          ![...(action.knowledge_ids || []), ...(action.wiki_refs || [])].includes(node)) continue;
+      const task = s.map.get(action.task_id);
+      if (!task) continue;
+      if (!tasks.has(task.id)) tasks.set(task.id, { id: task.id, title: task.title, versions: [] });
+      const versions = tasks.get(task.id).versions;
+      if (!versions.includes(run.wiki.version)) versions.push(run.wiki.version);
+    }
+    return [...tasks.values()];
+  }
   function mountWiki(target = {}) {
     const library = state.libraries.get(project.id);
     const epoch = state.projectEpoch;
@@ -3450,6 +3687,8 @@ const reader = (() => {
         if (!active() || next === location.href) return;
         history[replace ? "replaceState" : "pushState"](null, "", next);
       },
+      related: (node) => active() ? relatedTasks(library, node) : [],
+      task: (id) => { if (active() && leaveWiki()) openTask(id); },
     };
     frame.title = "项目知识库";
     frame.src = "/ui/wiki/index.html";

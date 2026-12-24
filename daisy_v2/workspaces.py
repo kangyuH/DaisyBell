@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from . import wiki
 from .store import fail
 
 AGENTS = {"wiki_editor": {"read", "edit"}, "wiki_reviewer": {"review"}}
@@ -23,7 +24,7 @@ class Workspaces:
         for spec in specs.values():
             if (
                 not isinstance(spec, dict)
-                or not {"directory", "library"} <= spec.keys() <= {"directory", "library", "title"}
+                or not {"directory", "library"} <= spec.keys() <= {"directory", "library", "title", "dispatch"}
                 or not isinstance(spec["directory"], str)
                 or not isinstance(spec["library"], str)
             ):
@@ -44,6 +45,15 @@ class Workspaces:
             store = Store(spec["directory"], project, spec["library"], spec.get("title", spec["library"]))
             EditionReader(store).pin()
             self.stores[project] = store
+
+    def connect_dispatch(self, core):
+        self.core = core
+        if self.stores:
+            # Persist the grant requirement even if a workspace is later disabled.
+            with core.connection(True) as db:
+                for project, store in self.stores.items():
+                    db.execute("INSERT OR IGNORE INTO wiki_workspaces VALUES(?,?)", (project, store.library))
+                    core.edition_readers[project] = self.editions(project, store.library)
 
     def editions(self, project, library):
         """Internal, explicitly scoped reader. Never resolve a grant from a task or a token here."""
@@ -112,6 +122,39 @@ class Workspaces:
             return set()
         return set(spec.get("permissions", []))
 
+    def visible(self, auth, project, library=None):
+        if project not in self.core.managed_wikis:
+            return True
+        return "read" in self.grants(auth, project) and (
+            library is None or self.core.managed_wikis[project] == library
+        )
+
+    def historical(self, auth, project, run, node, offset):
+        with self.core.connection() as db:
+            release = wiki.pinned(db, project, run)
+            if not self.visible(auth, project, release and release["library"]):
+                fail("forbidden", "project Wiki access required", 403)
+            return wiki.lookup(db, project, run, node_id=node, offset=offset)
+
+    def project_snapshot(self, auth, project, **options):
+        data = self.core.snapshot(project, **options)
+        if not self.visible(auth, project):
+            # The task, originating messages and human notes are project data.
+            # Never reuse privileged labels, aliases or citations from their joins.
+            data.pop("knowledge_pages", None)
+            for task in data["tasks"]:
+                task.pop("knowledge_nodes", None)
+        hidden = set()
+        for run in data["runs"]:
+            if "wiki" in run and not self.visible(auth, project, run["wiki"]["library"]):
+                hidden.add(run["id"])
+                del run["wiki"]
+                run.pop("knowledge_version", None)
+        for receipt in data["receipts"]:
+            if receipt["run_id"] in hidden:
+                wiki.hide_citations(receipt)
+        return data
+
     def developer_store(self, auth, project):
         if auth["role"] == "developer" and self.grants(auth, project) == {"read"}:
             return self.stores[project]
@@ -141,6 +184,7 @@ class Workspaces:
                 actor=who.name,
                 published=session.published,
                 active=selection(session),
+                dispatch=self.core.projects[project]["wiki_workspace"].get("dispatch", False),
                 permissions=sorted(rights),
             )
             if "edit" in rights:
@@ -171,6 +215,18 @@ class Workspaces:
             check(isinstance(args, dict) and args.get("library") == store.library, "知识库不匹配", 403)
             if web and name == "info" and set(args) == {"library"}:
                 return self._info(project, store, who, rights)
+            if web and name == "locate" and set(args) == {"library", "run_id"}:
+                check(isinstance(args["run_id"], str), "请指定任务批次")
+                with self.core.connection() as db:
+                    ref = wiki.edition(db, project, args["run_id"])
+                    if ref is None:
+                        # A text-only import must never gain images from an unrelated adoption.
+                        release = wiki.pinned(db, project, args["run_id"])
+                        check(release and release["library"] == store.library, "未找到该批次的知识版本", 404)
+                        return dict(integrated=False, **release)
+                check(ref.library == store.library, "未找到该批次的知识版本", 404)
+                self.editions(project, store.library).read(ref)
+                return dict(integrated=True, version=ref.version, library=ref.library, generation=ref.generation)
             if name in ("submit", "replace"):
                 check(args.get("reviewer") in self._reviewers(project), "审阅者未获该库授权", 403)
             result = protocol.invoke(store, who, rights, name, args, web=web)

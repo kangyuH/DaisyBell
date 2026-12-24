@@ -67,6 +67,13 @@ ACTION = {
         "parent_id": {"type": ["string", "null"]},
         "status": STRING,
         "parent_ref": STRING,
+        "knowledge_ids": {**STRINGS, "maxItems": 12, "uniqueItems": True,
+                          "description": "Pages describing the actual domains of this result."},
+        "wiki_refs": {**STRINGS, "maxItems": 12, "uniqueItems": True,
+                      "description": "Pages in this Wiki release used as evidence for the decision."},
+        "delivery_period": {**STRING, "description": "Business period or edition only. Omit when absent. A deadline alone is insufficient."},
+        "basis": {**STRING, "description": "Brief factual scope and acceptance criterion for review."},
+        "knowledge_gap": {**STRING, "description": "Unresolved term or boundary for human review."},
         "event_id": STRING,
         "supersedes": {
             **STRING,
@@ -237,28 +244,41 @@ TOOLS = {
     ),
     "run_context": spec(
         "dispatcher",
-        "Read invocation, operator request and previous receipt.",
+        "Read invocation, pinned represented user and receiving bot when configured, operator request and previous receipt.",
         "run_id",
         run_id=STRING,
     ),
     "project_context": spec(
         "dispatcher",
-        "Read the versioned project knowledge for this processing request.",
+        "Read versioned project knowledge or a pinned Wiki directory and initial task candidates.",
         "",
+    ),
+    "wiki_lookup": spec(
+        "dispatcher",
+        "Search this run's pinned Wiki by term or alias (query), read a page (node_id), "
+        "or page through its directory. Follow next_offset when needed.",
+        "", query=STRING, node_id=STRING, offset=INTEGER,
+    ),
+    "task_candidates": spec(
+        "dispatcher",
+        "Find candidate tasks in a Wiki project. Optional filters intersect: title or event text "
+        "(query), knowledge node (node_id), delivery period or edition (delivery_period). "
+        "Reply then topic matches first. Follow next_offset. At most 20.",
+        "", query=STRING, node_id=STRING, delivery_period=STRING, limit=INTEGER, offset=INTEGER,
     ),
     "task_tree": spec(
         "dispatcher", "Read tasks, hierarchy and optimistic concurrency versions.", ""
     ),
     "task_detail": spec(
         "dispatcher",
-        "Read task, event history and supporting message source IDs.",
+        "Read task and source IDs. For Wiki runs use only context_sources for message_context. Optional limit returns the last 1–50 events.",
         "task_id",
-        task_id=STRING,
+        task_id=STRING, limit=INTEGER,
     ),
     "message_context": spec(
         "dispatcher",
-        "Read a visible message and preceding same-topic history, including context_only sends "
-        "and any reply_to_task_id.",
+        "Read a visible message and earlier same-topic history, including context_only sends "
+        "and any reply_to_task_id. For Wiki runs use context_sources or context_links, not arbitrary task sources.",
         "message_id",
         message_id=STRING,
         before_seq=INTEGER,
@@ -311,8 +331,9 @@ EVIDENCE = {
 }
 DEVELOPER_TOOLS = {
     "search_tasks": spec(
-        "developer", "Find project tasks by title or by native source agent and session.", "",
+        "developer", "Find tasks by title, library + node_id, delivery_period, or native source and session.", "",
         query=STRING, source_agent=STRING, session_id=STRING, **PAGE,
+        library=STRING, node_id=STRING, delivery_period=STRING,
     ),
     "task_detail": spec(
         "developer", "Read current task events. Dispatch messages show task-specific text. "
@@ -349,6 +370,14 @@ DEVELOPER_TOOLS = {
         "task_id",
     ),
 }
+# Advertise only scoped ledger reads as read-only. A read receipt for
+# batch_context never marks a task, changes a lease or makes a decision.
+for tool_name in ("run_context", "project_context", "batch_context", "task_tree", "task_detail",
+                  "message_context", "wiki_lookup", "task_candidates", "dispatch_result"):
+    TOOLS[tool_name][1]["annotations"] = {
+        "readOnlyHint": True, "idempotentHint": True, "openWorldHint": False,
+    }
+
 for tool_name, (_, definition) in DEVELOPER_TOOLS.items():
     definition["annotations"] = {
         "readOnlyHint": tool_name in {"search_tasks", "task_detail"},
@@ -362,11 +391,15 @@ DEVELOPER_TOOLS.update(delivery_tools(spec))
 def tools_for(role):
     if role in workspaces.AGENTS:
         return workspaces.tools_for(role)
-    return DEVELOPER_TOOLS if role == "developer" else TOOLS
+    if role == "developer":
+        return DEVELOPER_TOOLS
+    return {n: tool for n, tool in TOOLS.items() if n not in {"wiki_lookup", "task_candidates"}}
 
 
 def authorized_tools(auth):
     role = auth["role"]
+    if role == "dispatcher" and auth.get("has_wiki"):
+        return {n: tool for n, tool in TOOLS.items() if n != "task_tree"}
     if role == "developer" and auth.get("wiki_access"):
         roles, detail = DEVELOPER_TOOLS["task_detail"]
         hint = (" If wiki.status is ready, verify relevant recommendations with wiki_read at "
@@ -432,6 +465,7 @@ class Application:
         ):
             raise ValueError("invalid credentials configuration")
         self.workspaces = workspaces.Workspaces(config["projects"], self.tokens)
+        self.workspaces.connect_dispatch(self.store)
 
     def auth(self, token):
         if not token:
@@ -448,6 +482,7 @@ class Application:
             "role": "dispatcher",
             "actor": "dispatcher",
             "projects": [sess["project"]],
+            "has_wiki": bool(sess["has_wiki"]),
         }
 
     @staticmethod
@@ -530,10 +565,20 @@ class Application:
         if auth["role"] == "developer":
             from . import developer
             wiki = self.workspaces.developer_store(auth, project) if name == "task_detail" else None
-            return developer.call(self.store, name, args, auth["actor"], wiki=wiki)
+            visible = self.workspaces.visible(auth, project, args.get("library"))
+            if not visible and ("node_id" in args or "library" in args):
+                fail("forbidden", "Wiki access required", 403)
+            result = developer.call(self.store, name, args, auth["actor"], wiki=wiki)
+            if not visible:
+                for task in result.get("tasks", []):
+                    task.pop("knowledge_nodes", None)
+                result.pop("knowledge_nodes", None)
+            return result
         if auth["role"] == "daemon":
             return self.store.queue(name, args, auth["actor"])
         if name == "topic_history":
+            if not self.config.get("platform_history", True):
+                fail("integration_unavailable", "platform history disabled", 403)
             data = self.store.topic_args(project, token, args["batch_id"])
             return self.gateway_call(
                 "history", dict(**data, page_token=args.get("page_token"))
@@ -582,16 +627,22 @@ class Application:
                 status.pop("runtime")
             return status
 
+        if resource == "runs" and len(parts) in (5, 6, 7) and parts[4] == "wiki":
+            node = parts[5] if len(parts) > 5 and parts[5] != "$directory" else None
+            if len(parts) == 7 and (len(parts[6]) > 10 or not parts[6].isdecimal()):
+                fail("invalid_input", "invalid Wiki page offset")
+            offset = int(parts[6]) if len(parts) == 7 else 0
+            return self.workspaces.historical(auth, project, parts[3], node, offset)
         if len(parts) == 3 and resource == "dispatcher":
             return visible_dispatcher(self.store.dispatcher(project))
         if len(parts) == 3 and resource == "snapshot":
-            data = self.store.snapshot(project, include_dispatcher=True)
+            data = self.workspaces.project_snapshot(auth, project, include_dispatcher=True)
             data["dispatcher"] = visible_dispatcher(data["dispatcher"])
             return dict(data, permissions=permissions)
         if len(parts) == 3 and resource == "display-names":
             with self.store.connection() as db:
                 return {"entries": self.store.display_name_entries(db, project)}
-        data = self.store.snapshot(project)
+        data = self.workspaces.project_snapshot(auth, project)
         if resource not in {"tasks", "messages", "batches", "runs", "events", "notes"}:
             fail("not_found", "unknown resource", 404)
         if len(parts) == 3:
@@ -720,6 +771,7 @@ class Handler(BaseHTTPRequestHandler):
                     dict(name=n, **tool)
                     for n, (roles, tool) in authorized_tools(auth).items()
                     if auth["role"] in roles
+                    and (n != "topic_history" or self.server.app.config.get("platform_history", True))
                 ]
             }
         elif method == "tools/call":
