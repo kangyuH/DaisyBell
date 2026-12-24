@@ -122,6 +122,10 @@ Use the operator's existing authentication method and retain host approval polic
 - **Handing off.** Pass the returned `daisy://projects/{project}/tasks/{task_id}` to the next operator. The resource and tool expose the same task with its parent, children, recent events, evidence and registered sources. A native conversation ID is stored with its agent name as a task attribute. In the workbench, select a task in the tree to see its full timeline. The sessions tab lists its registered conversations, and the copy button copies the task prompt. Earlier tasks without recorded goals or acceptance criteria return null for those fields.
 - **Skill distribution.** Clients implementing the 2026-07-28 MCP protocol can discover `io.modelcontextprotocol/skills` with `server/discover`, fetch the manifest with `skills/list` and `skills/get`, and fetch its listed file using `resources/read`. Check `frontmatter.metadata.version`, size and SHA-256 against the returned bytes before loading. A tools-only client can call `task_detail` directly with the project and task ID. It cannot load the workflow without resource support.
 
+## Open a manual task conversation
+
+See [Manual task conversations](task-sessions.md) for the opt-in device registry, project bindings, sandbox requirements and workbench permissions.
+
 ## Run a dispatcher on an agent machine
 
 Give each project its own daemon token and a local registry. The daemon environment needs only the scheduling settings, such as `DAISY_MCP_URL` and `DAISY_DAEMON_TOKEN_FILE`. Use HTTPS for a remote service or a loopback SSH tunnel. Keep agent credentials, models, gateway settings, token limits, compaction and provider retries in the agent installation.

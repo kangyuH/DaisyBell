@@ -1712,7 +1712,18 @@ $("sync").onclick = () =>
   refresh({ loadNames: true })
     .then(() => notice("已刷新"))
     .catch((e) => notice(e.message, true));
+let taskSessions;
+async function mountSessions(host, options) {
+  try {
+    taskSessions ??= (await import("/ui/sessions.js")).taskSessions;
+    if (host.isConnected) taskSessions.mount(host, options);
+  } catch {
+    host.textContent = "加载任务会话失败，请刷新重试。";
+  }
+}
+
 function resetView() {
+  taskSessions?.reset();
   reader.clear();
   submitAction = null;
   notice("");
@@ -2936,16 +2947,17 @@ const reader = (() => {
       return t.events.length
         ? t.events.map(entry).join("")
         : `<div class="blank">这项任务还没有事件记录</div><div class="info">${childrenHtml(t)}</div>`;
-    if (s.tab === "sessions")
-      return t.sessions.length
-        ? t.sessions
+    if (s.tab === "sessions") {
+      const managed = state.data.session_counts ? '<div id="task-console"></div>' : "";
+      if (!t.sessions.length) return managed || '<div class="blank">暂无关联会话</div>';
+      return managed + (managed ? '<h3>历史会话来源</h3>' : "") + t.sessions
             .map(
               (a, i) => `<section class="session">
     <div class="row"><b>${html(a.agent)}</b><span class="meta">${html(a.by)}　·　${full(a.time)}</span>${ib("session:" + i, "copy", "复制会话编号", "push")}</div><code>${html(a.id)}</code>
   </section>`,
             )
-            .join("")
-        : '<div class="blank">暂无关联会话</div>';
+            .join("");
+    }
     return `<div class="info">
     <section><h3>任务编号</h3><div class="row"><code>${html(t.id)}</code>${ib("task-id", "copy", "复制任务编号")}</div></section>
     ${t.goal ? `<section><h3>任务目标</h3><p>${html(t.goal)}</p></section>` : ""}
@@ -2958,6 +2970,7 @@ const reader = (() => {
   const command = () => taskCommand(state.project, s.task);
   function drawReader() {
     unbindFlow();
+    if (s.tab !== "sessions" || !state.data.session_counts) taskSessions?.reset();
     const t = current();
     if (!t) {
       $("reader").innerHTML = '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
@@ -2977,9 +2990,17 @@ const reader = (() => {
     <h2>${html(t.title)}</h2><div class="tabs" aria-label="任务详情">
       ${tab("tab:events", "事件记录", t.events.length, s.tab === "events")}
       ${tab("tab:info", "任务信息", null, s.tab === "info")}
-      ${tab("tab:sessions", "关联会话", t.sessions.length || null, s.tab === "sessions")}
+      ${tab("tab:sessions", "关联会话", (t.sessions.length + (state.data.session_counts?.[t.id] || 0)) || null, s.tab === "sessions")}
       ${btn("copy", icon("copy") + '<span class="copylabel">复制提示词</span>', "flat copy-task", 'title="复制提示词" aria-label="复制提示词"')}
     </div></div><div class="scroller" id="paper">${paper(t)}</div>`;
+    if ($("task-console")) mountSessions($("task-console"), {
+      task: t.id, title: t.title, api, token: state.token, base: url("/sessions/"),
+      count(n) {
+        state.data.session_counts[t.id] = n;
+        const button = document.querySelector('#reader [data-act="tab:sessions"]');
+        if (button) button.innerHTML = "关联会话" + (n + t.sessions.length ? mono(n + t.sessions.length) : "");
+      },
+    });
     if ($("reader-notes")) notes($("reader-notes"), "task", t.id);
     if (s.tab === "events" && t.events.length) bindFlow($("paper"), t.events);
     else $("paper").scrollTop = s.scroll.get(paperKey())?.top || 0;
