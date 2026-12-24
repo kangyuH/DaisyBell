@@ -11,8 +11,8 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from . import classification, dispatch_context, fragments, wiki
-from .events import DISPATCHER_EVENTS, DISPATCHER_HISTORY, EVENT_SCHEMA, snapshot_events
+from . import classification, dispatch_context, fragments, task_tree, wiki
+from .events import CHECK_OWNERS, DISPATCHER_EVENTS, DISPATCHER_HISTORY, EVENT_SCHEMA, snapshot_events
 
 
 class Problem(Exception):
@@ -100,6 +100,9 @@ CREATE TABLE IF NOT EXISTS messages(
 CREATE INDEX IF NOT EXISTS scope_messages ON messages(project,chat_id,topic_id,seq);
 CREATE TABLE IF NOT EXISTS message_details(project TEXT NOT NULL,id TEXT NOT NULL,mentions TEXT NOT NULL,root_id TEXT,
  PRIMARY KEY(project,id),FOREIGN KEY(project,id) REFERENCES messages(project,id));
+CREATE TABLE IF NOT EXISTS archived_task_sends(
+ project TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(project,message_id),
+ FOREIGN KEY(project,message_id) REFERENCES messages(project,id));
 CREATE TABLE IF NOT EXISTS platform_messages(project TEXT NOT NULL,identity TEXT NOT NULL,platform_id TEXT NOT NULL,
  canonical_id TEXT NOT NULL,PRIMARY KEY(project,identity,platform_id),UNIQUE(project,canonical_id));
 CREATE TABLE IF NOT EXISTS retry_log(id INTEGER PRIMARY KEY,project TEXT NOT NULL,run_id TEXT NOT NULL,
@@ -170,7 +173,7 @@ CREATE TABLE IF NOT EXISTS delivery_files(
  PRIMARY KEY(delivery_id,slot));
 CREATE TABLE IF NOT EXISTS human_requests(project TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
  response TEXT NOT NULL,PRIMARY KEY(project,key));
-""" + fragments.SCHEMA + OUTBOX_SCHEMA + wiki.SCHEMA + classification.SCHEMA + "\nPRAGMA user_version=3;\n"
+""" + fragments.SCHEMA + OUTBOX_SCHEMA + wiki.SCHEMA + classification.SCHEMA + task_tree.SCHEMA + "\nPRAGMA user_version=3;\n"
 
 
 # The workbench polls this per-project counter. Update it in the same transaction
@@ -225,10 +228,13 @@ class Store:
         self.wiki_releases = {}
         self.managed_wikis = {}
         self.represented_users = {}
+        self.tree_skills = {}
         self._entry_lock = threading.Lock()
         self._entry_ttl = max(30, 2 * self.lease_seconds)
         bindings = []
         for project, config in projects.items():
+            if "tree_skill" in config:
+                self.tree_skills[project] = task_tree.load(config["tree_skill"])
             if "wiki_workspace" in config:
                 spec = config["wiki_workspace"]
                 if (not isinstance(spec, dict) or not {"library", "directory"} <= spec.keys()
@@ -263,7 +269,7 @@ class Store:
                 raise ValueError("V3 ledger required. Run python3 -m daisy_v2.migrate_events offline")
             if version == 3:
                 # Never silently rebuild missing owners of historical data.
-                db.execute(DISPATCHER_EVENTS + " LIMIT 0", ("", ""))
+                db.execute(CHECK_OWNERS)
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
         finally:
@@ -868,6 +874,9 @@ class Store:
                 version = str(config.get("knowledge_version", "1"))
                 # Neither retries nor a changed trigger binding can change the person represented.
                 if run["knowledge"] is None:
+                    if project in self.tree_skills:
+                        db.execute("INSERT INTO run_tree_skills VALUES(?,?,?,?)",
+                                   (rid, project, *self.tree_skills[project]))
                     dispatch_context.pin_bot(db, project, run, self.bindings,
                                              required=config.get("wiki_workspace", {}).get("dispatch") is True)
                 if run["knowledge"] is None and project in self.represented_users:
@@ -1027,6 +1036,13 @@ class Store:
             )
             for mid, task in rows:
                 tasks.setdefault(mid, []).append(task)
+            if not replies:
+                # A replay may retain verified send provenance without importing old tasks.
+                for (mid,) in db.execute(
+                    f"SELECT message_id FROM archived_task_sends WHERE project=? AND message_id IN ({slots})",
+                    (project, *segment),
+                ):
+                    tasks.setdefault(mid, [])
         return tasks
 
     @staticmethod
@@ -1065,18 +1081,21 @@ class Store:
         targets = {r["id"]: r for r in runs}
         if not targets:
             return
-        sql = """SELECT r.id,u.user_id,u.name,w.library,w.version,b.bot_id,b.name
+        sql = """SELECT r.id,u.user_id,u.name,w.library,w.version,b.bot_id,b.name,s.sha256
                  FROM runs r LEFT JOIN run_users u ON u.run_id=r.id
                  LEFT JOIN run_bots b ON b.run_id=r.id
+                 LEFT JOIN run_tree_skills s ON s.run_id=r.id
                  LEFT JOIN run_wiki w ON w.run_id=r.id WHERE r.project=?"""
         params = [project]
         if len(runs) == 1:
             sql += " AND r.id=?"
             params.append(runs[0]["id"])
-        for rid, user_id, name, library, version, bot_id, bot_name in db.execute(sql, params):
+        for rid, user_id, name, library, version, bot_id, bot_name, tree_version in db.execute(sql, params):
             run = targets.get(rid)
             if run is None:
                 continue
+            if tree_version:
+                run["tree_skill_sha256"] = tree_version
             if user_id:
                 run["represented_user"] = {"id": user_id}
                 if name:
@@ -1101,6 +1120,8 @@ class Store:
                     "knowledge": json.loads(run["knowledge"]),
                     "knowledge_version": run["knowledge_version"],
                 }
+                if tree := task_tree.context(db, project, rid):
+                    context["tree_skill"] = tree
                 if wiki.pinned(db, project, rid):
                     context["wiki"] = wiki.lookup(db, project, rid)
                     hints = classification.candidates(db, project, run, {"limit": 8})
@@ -1204,6 +1225,8 @@ class Store:
             events = list(reversed(rows[:limit]))
             task["has_earlier_events"] = len(rows) > limit
         for ev in events:
+            if ev["child_task_id"] is None:
+                del ev["child_task_id"]
             if not ev["superseded_by"]:
                 del ev["superseded_by"]
             # Keep task lookup compact. The workbench alone needs the audit groups.
@@ -1298,10 +1321,13 @@ class Store:
             # A send can finish between reading the batch and committing the decision.
             outbound = self.outbound_tasks(db, project, [mid for mid, refs in coverage.items() if refs])
             resulting, task_refs, base_versions = [], {}, {}
+            initializations = []
             prior_ids = set()
             now = self.clock()
             for action in actions:
                 ref, kind = action["ref"], action.get("kind")
+                if "parent_path" in action and kind != "create":
+                    fail("invalid_parent", "parent_path is only available for create")
                 echoes = outbound.keys() & set(source_ids[ref])
                 transfer = "supersedes" in action
                 if transfer and (kind != "create" or "event_id" in action or "parent_ref" in action):
@@ -1361,7 +1387,10 @@ class Store:
                     fail("invalid_sources", "A context_only outbound message cannot be a new source. "
                          "Read batch_context again, give it a noop and cite only the new messages.")
                 body = need(action.get("body"), "action.body")
-                if kind == "create":
+                if kind == "create" and "parent_path" in action:
+                    tid = ident("task")
+                    initializations.extend(task_tree.resolve(db, project, rid, action, tid, now))
+                elif kind == "create":
                     tid = ident("task")
                     parent = action.get("parent_id")
                     if action.get("parent_ref"):
@@ -1399,6 +1428,10 @@ class Store:
                         or action["version"] != version
                     ):
                         fail("version_conflict", f"reread task {tid}", 409)
+                    if (kind == "follow" and run["reason"] == "mention"
+                            and action.get("parent_id", task["parent_id"]) != task["parent_id"]
+                            and db.execute("SELECT 1 FROM run_tree_skills WHERE run_id=?", (rid,)).fetchone()):
+                        fail("invalid_parent", "follow the current task without changing its parent")
                     self.update_task(db, project, task, action)
                 else:
                     fail("invalid_action", "expected create, follow, reuse or correct")
@@ -1439,6 +1472,8 @@ class Store:
                 "knowledge_version": run["knowledge_version"],
                 "created": now,
             }
+            if initializations:
+                receipt["initializations"] = initializations
             db.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?,?)",
                 (rid, project, key, fingerprint, packed(receipt), now),

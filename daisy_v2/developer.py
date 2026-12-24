@@ -195,9 +195,11 @@ def _detail(db, a, actor, now):
                 source_message(m, parts.get((event["id"], m["id"])), a.get("include_original", False))
                 for m in messages
             ]
+        if event["child_task_id"] is None:
+            del event["child_task_id"]
         if messages or event["origin"] == "dispatch":
             event["messages"] = messages
-        if event["origin"] == "dispatch":
+        if event["origin"] == "dispatch" and event["kind"] != "initialize":
             event["body"] = "\n".join(message["text"] for message in messages)
     outbound_messages = allrows(
         db,

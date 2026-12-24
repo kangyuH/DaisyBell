@@ -485,6 +485,8 @@ function rebuildIndex() {
       if (runs.get(receipt.run_id)?.wiki && d.noop) index.noops.set(d.message_id, d.noop);
       else index.noops.delete(d.message_id);
     }
+    for (const init of receipt.initializations || [])
+      index.eventRuns.set(init.event_id, receipt.run_id);
     for (const action of receipt.actions || []) {
       if (action.kind === "reuse" || !action.event_id) continue;
       index.eventRuns.set(action.event_id, receipt.run_id);
@@ -676,7 +678,7 @@ function focusedActions(b, whole = false) {
   const receipt = all("receipts").find((r) => r.run_id === active?.id);
   if (state.time && (!receipt || receipt.created > state.time.time || state.time.beforeRun === active?.id))
     return [];
-  if (whole) return receipt?.actions || [];
+  if (whole) return [...(receipt?.initializations || []), ...(receipt?.actions || [])];
   const d = receipt?.dispositions?.find((d) => d.message_id === state.focus);
   return (receipt?.actions || []).filter((a) => d?.actions?.includes(a.ref));
 }
@@ -895,6 +897,7 @@ function kindName(k) {
   return (
     {
       create: "新建",
+      initialize: "初始化",
       follow: "跟进",
       correct: "更正",
       reuse: "沿用",
@@ -1453,7 +1456,10 @@ function timelineCard(row, sessions) {
   const card = el("div", null, "history timeline-entry");
   card.dataset.event = event.id;
   const header = el("div", null, "bubble-head");
-  if (event.origin === "dispatch") {
+  if (event.origin === "dispatch" && event.kind === "initialize") {
+    header.append(el("b", "父任务初始化"), el("small", date(time)));
+    card.append(header, el("p", event.body), linkTask(event.child_task_id, state.dialogTime));
+  } else if (event.origin === "dispatch") {
     if (message) {
       header.append(personLabel("b", message, message.sender), el("small", date(time)));
       const parts = messageFragments(event.id, message.id);
@@ -2150,6 +2156,7 @@ const reader = (() => {
   const label = {
     subtask: "创建子任务",
     dispatch: "消息记录",
+    initialize: "父任务初始化",
     message: "飞书摘录",
     rewrite: "拆分改写",
     work: "工作记录",
@@ -2318,7 +2325,8 @@ const reader = (() => {
           const row = {
             owner: task.id,
             key: encodeURIComponent(JSON.stringify([event.id, m?.id])),
-            type: m ? (parts.some((a) => a.mode === "rewrite") ? "rewrite" : "message") : event.origin,
+            type: event.origin === "dispatch" && event.kind === "initialize" ? "initialize"
+              : m ? (parts.some((a) => a.mode === "rewrite") ? "rewrite" : "message") : event.origin,
             by: m ? m.by : event.actor || "未知记录者",
             time: when(time),
             text: m
@@ -3113,6 +3121,7 @@ const reader = (() => {
       open = s.open.has(e.key);
     const glyph = {
       dispatch: "chat",
+      initialize: "file",
       subtask: "file",
       message: "chat",
       rewrite: "edit",
@@ -3122,13 +3131,15 @@ const reader = (() => {
     return `<article class="entry" id="ev-${e.key}">
     <div class="date" title="${e.time}">${day(e.time)}<span class="stamp">${e.time.slice(11)}</span></div>
     <div>
-      <div class="byline"><strong>${html(e.by)}</strong><span class="kind">${icon(glyph)}${html([label[e.type] || "工作记录", !isMsg && e.event.kind].filter(Boolean).join(" · "))}</span>${isMsg ? btn("locate:" + e.message.id, html(roomLabel(e.message.room)), "event-room", `title="在消息中查看 · ${html(roomHint(e.message.room))}"`) : ""}
+      <div class="byline"><strong>${html(e.by)}</strong><span class="kind">${icon(glyph)}${html([label[e.type] || "工作记录", !isMsg && e.type !== "initialize" && e.event.kind].filter(Boolean).join(" · "))}</span>${isMsg ? btn("locate:" + e.message.id, html(roomLabel(e.message.room)), "event-room", `title="在消息中查看 · ${html(roomHint(e.message.room))}"`) : ""}
       <span class="date-mini muted">${full(e.time)}</span><div class="entry-actions">
       ${isMsg ? btn("source:" + e.key, (open ? "收起原文" : "查看原文") + icon(open ? "up" : "down"), "text-btn", `aria-expanded="${open}" aria-controls="src-${e.key}"`) : ""}
       </div></div>
       <p class="entry-text">${html(e.text || "（无文本）")}</p>
       ${isMsg && e.registered && e.time !== e.registered ? `<p class="meta registered">登记于 ${e.registered}</p>` : ""}
       ${e.event.supersedes ? `<p class="meta">更正自 ${html(e.event.supersedes)}</p>` : ""}
+      ${e.type === "initialize" && s.map.has(e.event.child_task_id)
+        ? btn("pick:" + e.event.child_task_id, "查看触发初始化的子任务" + icon("arrow"), "text-btn") : ""}
       ${knowledgeEvidence(e.event)?.outerHTML || ""}
       ${isMsg ? "" : evidence(e)}
       ${

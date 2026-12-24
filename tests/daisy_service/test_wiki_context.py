@@ -166,6 +166,29 @@ class WikiContextTests(unittest.TestCase):
         self.noop("late", "已发送的消息回流")
         self.assertEqual(f.app.store.snapshot("p")["tasks"][0]["version"], 1)
 
+    def test_imported_send_proof_does_not_import_tasks_or_make_a_source(self):
+        f = self.f
+        self.assertIsNone(self.message("sent", sender="desk", mentions=[])["run_id"])
+        with f.app.store.connection(True) as db:
+            db.execute("INSERT INTO archived_task_sends VALUES('p','sent')")
+        echo, reply = self.start("reply", reply_to="sent", text="请核对封面")
+        self.assertTrue(echo["context_only"])
+        self.assertEqual(echo["outbound_task_ids"], [])
+        self.assertNotIn("reply_to_task_id", reply)
+        self.assertNotIn("context_only", reply)
+        action = dict(ref="a", kind="create", title="封面", body="核对", sources=["sent", "reply"], basis="核验")
+        args = dict(run_id=f.run_id, key="one", actions=[action],
+                    dispositions=[dict(message_id=m, actions=["a"]) for m in ("sent", "reply")])
+        with self.assertRaises(Problem) as error:
+            f.dispatch("apply_decision", **args)
+        self.assertEqual(error.exception.code, "invalid_sources")
+        action["sources"] = ["reply"]
+        args["dispositions"][0] = dict(message_id="sent", noop="已登记")
+        f.dispatch("apply_decision", **args)
+        snapshot = f.app.store.snapshot("p")
+        self.assertEqual(len(snapshot["tasks"]), 1)
+        self.assertEqual([row["message_id"] for row in snapshot["sources"]], ["reply"])
+
     def test_unlinked_send_does_not_hide_a_genuine_request_on_bot_aware_bindings(self):
         self.sent("shared")
         (unlinked,) = self.start("shared")

@@ -166,6 +166,12 @@ The first successful claim freezes the user, receiving bot and current adoption.
 
 Run `python3 -m acceptance.wiki_example --browser` with Node and Playwright Chromium to check the fictional task history, domain links, delivery periods, citations and no-op reasons. Omit `--browser` to check the ledger and compare context sizes alone.
 
+### Project guidance and historical sends
+
+Use an optional [project tree skill](guide.md#organizing-tasks-with-a-project-tree-skill) to define how this project groups responsibilities. The skill has its own revision independent of the Wiki edition. Read the release for facts. Creating an ancestor requires a real child and never assigns the child's source messages to the parent.
+
+For an isolated historical replay, an offline importer may retain a verified, task-linked send as `archived_task_sends(project,message_id)` alongside the corresponding local message. Verify a sent outbox record and its task link under the matching chat and identity before copying this fact. The dispatcher sees `context_only` with an empty task list if no task was imported. This grants no reply target. Preserve incoming replies as independent evidence. An unlinked send or a sender name alone is insufficient. There is no agent operation to add such a record.
+
 ### Read an adopted edition from another module
 
 The [in-process interface](../daisy_wiki/editions.py) is available to trusted code. The Dispatcher uses this interface for a configured project and exact library when dispatch is enabled. Do not expose this Python capability directly to a client.

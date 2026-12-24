@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import developer_protocol as protocol
-from . import workspaces
+from . import task_tree, workspaces
 from .deliveries import Deliveries, issue
 from .delivery_tools import delivery_tools
 from .sender_names import SenderNames
@@ -67,6 +67,10 @@ ACTION = {
         "parent_id": {"type": ["string", "null"]},
         "status": STRING,
         "parent_ref": STRING,
+        "parent_path": {**STRINGS, "minItems": 1, "maxItems": task_tree.MAX_DEPTH,
+                        "description": "With project_context.tree_skill only. For create, list exact ancestor "
+                        "titles from root to immediate parent, excluding the new task. Existing nodes are reused. "
+                        "Missing ancestors initialize without claiming messages. Omit parent_id and parent_ref."},
         "knowledge_ids": {**STRINGS, "maxItems": 12, "uniqueItems": True,
                           "description": "Pages describing the actual domains of this result."},
         "wiki_refs": {**STRINGS, "maxItems": 12, "uniqueItems": True,
@@ -235,7 +239,7 @@ TOOLS = {
     "batch_context": spec(
         "dispatcher",
         "Read all frozen members page by page before deciding. "
-        "A context_only member is already registered on outbound_task_ids. Use noop for it and "
+        "A context_only member is a verified task send. Archived sends may omit old task IDs. Use noop and "
         "cite only new messages. Direct replies to registered sends include reply_to_task_id.",
         "batch_id",
         batch_id=STRING,
@@ -250,7 +254,7 @@ TOOLS = {
     ),
     "project_context": spec(
         "dispatcher",
-        "Read versioned project knowledge or a pinned Wiki directory and initial task candidates.",
+        "Read project knowledge, optional pinned tree_skill and branches, Wiki and initial candidates.",
         "",
     ),
     "wiki_lookup": spec(
@@ -296,7 +300,7 @@ TOOLS = {
         "Never add a context_only member as a new source. "
         "Use original for a whole message, extract for exact non-overlapping text, or rewrite only to split "
         "a shared instruction. Give each output the same local group and exact original plus its own text. "
-        "For create supply title and optional parent_id/parent_ref. For follow supply task_id and version. "
+        "For create supply title and one optional parent selector: parent_id, parent_ref, or parent_path. For follow supply task_id and version. "
         "On rerun, reuse an existing event with event_id or correct it using target task_id/version and original event_id. "
         "To move an entire event into a new child on rerun, use one create with parent_id, supersedes "
         "and all original source IDs exactly once. It inherits the existing ranges and rewrites. "
