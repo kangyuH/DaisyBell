@@ -1361,16 +1361,13 @@ function knowledgeEvidence(event) {
   const user = run.represented_user;
   const bot = run.represented_bot;
   const fields = [user && "代理 " + (user.name || user.id),
-    bot && "Bot " + (bot.name || bot.id), action.delivery_period,
+    bot && "Bot " + (bot.name || bot.id),
     "批次 " + run.batch_id, "事件 " + event.id].filter(Boolean);
   box.append(el("p", fields.join(" · "), "meta"));
   const links = el("div", null, "wiki-links");
-  const domains = new Set(action.knowledge_ids || []);
-  const refs = new Set(action.wiki_refs || []);
-  for (const id of new Set([...refs, ...domains])) {
-    const role = domains.has(id) ? (refs.has(id) ? "依据与领域" : "领域") : "依据";
+  for (const id of action.wiki_refs || []) {
     const title = index.pageTitles.get([run.wiki.library, run.wiki.version, id].join("/"));
-    links.append(wikiLink(run, id, role + " · " + (title || id)));
+    links.append(wikiLink(run, id, "依据 · " + (title || id)));
   }
   links.append(wikiLink(run, "", "本批知识目录"));
   box.append(links);
@@ -2357,9 +2354,6 @@ const reader = (() => {
     const latest = rankTasks(p, tasks, map, descendants, byId);
     return {
       task: latest,
-      facets: taskFacets(tasks),
-      facet: "tree",
-      facetKey: null,
       map,
       tasks,
       descendants,
@@ -2402,7 +2396,6 @@ const reader = (() => {
       "reader",
       "mast",
       "treeHead",
-      "task-facets",
       "outline",
       "inbox",
       "channels",
@@ -2597,8 +2590,6 @@ const reader = (() => {
         "list",
         "view",
         "treeY",
-        "facet",
-        "facetKey",
         "scroll",
         "positions",
         "sourceY",
@@ -2791,96 +2782,17 @@ const reader = (() => {
       ${treeStamp(top)}</div>`;
   }
 
-  // Both filters point to the same task objects as the outline. Only real parent links
-  // contribute to task paths. A domain can occur on several events or in several editions.
-  function taskFacets(tasks) {
-    const facets = { delivery: new Map(), domain: new Map() };
-    function add(map, key, label, task) {
-      if (!map.has(key)) map.set(key, { label, tasks: new Set() });
-      map.get(key).tasks.add(task);
-    }
-    for (const t of tasks) {
-      for (const period of t.delivery_periods || []) add(facets.delivery, period, period, t);
-      for (const n of t.knowledge_nodes || [])
-        add(facets.domain, n.library + "/" + n.id, n.title, t);
-    }
-    for (const [name, map] of Object.entries(facets)) {
-      if (!map.size) continue;
-      const byLabel = indexBy(map.keys(), (key) => map.get(key).label);
-      for (const [key, group] of map)
-        if (byLabel.get(group.label).length > 1) group.label += " · " + key;
-      const field = name === "domain" ? "knowledge_nodes" : "delivery_periods";
-      for (const t of tasks)
-        if (!t[field]?.length) add(map, "", name === "domain" ? "未关联领域" : "无明确期次", t);
-    }
-    return facets;
-  }
-
-  function chooseFacet(view, key) {
-    remember();
-    const map = s.facets[view];
-    const active = map && [...map].find(([, group]) => group.tasks.has(current()));
-    s.facet = view;
-    s.facetKey = key ?? active?.[0] ?? map?.keys().next().value;
-    const group = map?.get(s.facetKey);
-    s.treeY = 0;
-    if (group && !group.tasks.has(current())) {
-      s.task = group.tasks.values().next().value.id;
-      s.tab = "events";
-    }
-    if (!group && current()) prepareTree(s.task);
-    drawTree();
-    drawReader();
-    if (key != null) $("facet-choice")?.focus({ preventScroll: true });
-  }
-
-  function drawFacets() {
-    const controls = $("task-facets");
-    const { delivery, domain } = s.facets;
-    controls.hidden = !delivery.size && !domain.size;
-    if (controls.hidden) {
-      controls.replaceChildren();
-      return null;
-    }
-    const map = s.facets[s.facet];
-    const group = map?.get(s.facetKey);
-    if (!group || !group.tasks.has(current())) s.facet = "tree";
-    controls.innerHTML = '<div class="tabs" role="group" aria-label="任务浏览方式">' +
-      tab("facet:tree", "任务树", null, s.facet === "tree") +
-      (delivery.size ? tab("facet:delivery", "按交付", null, s.facet === "delivery") : "") +
-      (domain.size ? tab("facet:domain", "按领域", null, s.facet === "domain") : "") + "</div>";
-    if (s.facet === "tree") return null;
-    const picker = el("select");
-    picker.id = "facet-choice";
-    picker.setAttribute("aria-label", s.facet === "domain" ? "知识领域" : "交付期次");
-    for (const [key, item] of map)
-      picker.add(new Option(item.label + " · " + item.tasks.size + " 项", key, false, item === group));
-    controls.append(picker);
-    return group;
-  }
-
   function drawTree() {
     setLayout();
-    const filtered = drawFacets();
     const groups = parents();
     const closed = groups.every((t) => s.folded.has(t.id));
     $("treeHead").innerHTML =
       `<h1>项目任务</h1><span class="num mono">${s.tasks.length}</span><span class="fill"></span>` +
-      (filtered
-        ? ""
-        : s.treePreview
+      (s.treePreview
         ? btn("repack", icon("fold") + "收纳上级", "text-btn")
         : groups.length
           ? btn("fold-all", icon(closed ? "unfold" : "fold") + (closed ? "全部展开" : "全部折叠"), "text-btn")
           : "");
-    if (filtered) {
-      $("outline").innerHTML = [...filtered.tasks].map((t) => {
-        const chosen = !s.overview && s.task === t.id;
-        return `<div class="task-row facet-result${chosen ? " chosen" : ""}">${taskButton(t, false)}</div>`;
-      }).join("");
-      $("outline").scrollTop = s.treeY;
-      return;
-    }
     const selection = taskPath(s, s.task);
     function branch(t, depth, preview) {
       const full = preview || s.treePreview === t.id;
@@ -3174,8 +3086,6 @@ const reader = (() => {
         : '<div class="blank">暂无关联会话</div>';
     return `<div class="info">
     <section><h3>任务编号</h3><div class="row"><code>${html(t.id)}</code>${ib("task-id", "copy", "复制任务编号")}</div></section>
-    ${t.delivery_periods?.length ? `<section><h3>交付期次</h3><p>${html(t.delivery_periods.join(" · "))}</p></section>` : ""}
-    ${t.knowledge_nodes?.length ? `<section><h3>知识领域</h3><p>${html(t.knowledge_nodes.map(n => n.title).join(" · "))}</p></section>` : ""}
     ${t.goal ? `<section><h3>任务目标</h3><p>${html(t.goal)}</p></section>` : ""}
     ${t.acceptance ? `<section><h3>验收条件</h3><p>${html(t.acceptance)}</p></section>` : ""}
     ${t.parent ? `<section><h3>上级任务</h3>${btn("pick:" + t.parent, html(s.map.get(t.parent).title) + icon("arrow"), "link")}</section>` : ""}
@@ -3311,8 +3221,7 @@ const reader = (() => {
   function hits(limit = 50) {
     const q = $("query").value.toLowerCase().trim(),
       match = (...values) => values.join(" ").toLowerCase().includes(q);
-    const tasks = s.tasks.filter((t) => match(t.title, t.id, ...(t.delivery_periods || []),
-      ...(t.knowledge_nodes || []).flatMap((n) => [n.title, n.id, ...(n.aliases || [])])));
+    const tasks = s.tasks.filter((t) => match(t.title, t.id));
     const messages = s.messages.filter((e) => match(e.id, e.platform_id, e.text, e.by, e.room.id));
     $("filters").innerHTML =
       tab("filter:all", "全部", null, searchFilter === "all") +
@@ -3366,9 +3275,6 @@ const reader = (() => {
     const id = tail.join(":");
     if (!["project", "tools", "ancestors"].includes(op)) hideMenu();
     switch (op) {
-      case "facet":
-        chooseFacet(id);
-        break;
       case "tools":
         menu(
           b,
@@ -3538,7 +3444,6 @@ const reader = (() => {
     }
   });
   daily.addEventListener("change", (e) => {
-    if (e.target.id === "facet-choice") chooseFacet(s.facet, e.target.value);
     if (e.target.id === "roomPicker") changeSource(Number(e.target.value));
     if (e.target.id === "topicPicker") changeSource(s.channel, Number(e.target.value));
   });

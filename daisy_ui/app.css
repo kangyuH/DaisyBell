@@ -2701,29 +2701,6 @@ textarea {
   }
 }
 
-/* Reader facets keep the original task timeline and parent chain. */
-#daily {
-  #task-facets {
-    flex: none;
-    margin: -10px 13px 16px;
-  }
-  #task-facets .tabs {
-    gap: 22px;
-    border-bottom: 1px solid var(--line);
-  }
-  #facet-choice {
-    margin-top: 12px;
-    width: 100%;
-    padding: 8px 10px;
-    font-size: 14px;
-    background: var(--soft);
-    text-overflow: ellipsis;
-  }
-  #facet-choice option { background: var(--raised); }
-  #outline .facet-result { padding-left: 12px; }
-  #outline .facet-result .task-pick { min-height: 50px; }
-}
-
 .knowledge-evidence {
   margin-top: 10px;
   font-size: 13px;

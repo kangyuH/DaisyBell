@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const { data, pages, ids } = JSON.parse(fs.readFileSync(0, "utf8"));
 const root = path.resolve(__dirname, "../../daisy_ui");
 const origin = "https://review.test";
-const [may] = ids[0], [repair, corpus] = ids[1], [juneRepair] = ids[5];
+const [repair, corpus] = ids[1];
 
 async function run(page) {
   const errors = [];
@@ -35,16 +35,21 @@ async function run(page) {
 
   const $ = (selector) => page.locator(selector);
   const action = (op) => $('[data-act="' + op + '"]:visible').first().click();
-  const visible = async () => $("#outline [data-act^='pick:']").evaluateAll(
-    (rows) => rows.map((b) => b.dataset.act.slice(5)).sort());
+  async function search(id) {
+    await page.keyboard.press("Control+k");
+    await $("#query").fill(id);
+    await action("hit:" + id);
+  }
+  async function singleTree() {
+    await $("#outline").waitFor();
+    assert.equal(await page.getByText(/^(按交付|按领域)$/).count(), 0);
+  }
   const pick = (id) => $("#outline #node-" + id).click();
   await page.goto(origin);
   await $("#token").fill("fixture");
   await $("#signin button").click();
-  await action("facet:delivery");
-  await $("#facet-choice").selectOption("2026-05");
-  assert.deepEqual(await visible(), [may, repair].sort());
-  await pick(repair);
+  await singleTree();
+  await search(repair);
   assert.match(await $(".breadcrumbs").innerText(), /五月图册/);
   const eventIds = () => $("#paper .entry").evaluateAll((rows) => rows.map((e) => e.id));
   const first = await eventIds();
@@ -54,39 +59,30 @@ async function run(page) {
   const proof = $("details.knowledge-evidence").filter({ hasText: "建项依据" }).first();
   await proof.locator("summary").click();
   assert.match(await proof.innerText(), /第 2 批/);
-  assert.match(await proof.innerText(), /依据与领域 · OCR/);
+  assert.match(await proof.innerText(), /依据 · OCR/);
   await proof.locator('[data-wiki-page="read"]').click();
   await page.getByText("继续读取正文").click();
   await page.waitForFunction(() => document.querySelector("#wiki-content pre").textContent.length > 4096);
   assert.equal(await $("#wiki-content pre").textContent(), pages.map((p) => p.page.body).join(""));
   assert.equal(await $("#wiki-content b").count(), 0);
   await $("#wiki-close").click();
-  await action("facet:domain");
-  await $("#facet-choice").selectOption("atlas/read");
-  assert.deepEqual(await visible(), [repair, corpus, juneRepair].sort());
   await pick(repair);
   assert.deepEqual(await eventIds(), first);
-  await pick(corpus);
+  await search(corpus);
   assert.equal((await eventIds()).length, 1);
   assert.match(await $("#paper").innerText(), /另做一套/);
   await action("tab:info");
   assert.match(await $("#paper").innerText(), new RegExp(corpus));
   assert.doesNotMatch(await $("#paper").innerText(), /上级任务/);
-  await page.keyboard.press("Control+k");
-  await $("#query").fill("识字");
-  assert.equal(await $("#hits [data-act^='hit:']").count(), 3);
-  await page.keyboard.press("Escape");
-  await action("facet:tree");
-  assert.equal(await $(".facet-result").count(), 0);
+  assert.doesNotMatch(await $("#paper").innerText(), /知识领域|交付期次/);
   await action("view:messages");
   await $("#inbox .knowledge-evidence summary").first().click();
   assert.match(await $("#inbox").innerText(), /只借鉴方法|指代不明/);
   await action("view:tasks");
   await page.setViewportSize({ width: 390, height: 780 });
   if (await $("#reader").isVisible()) await action("close");
-  await action("facet:delivery");
-  await $("#facet-choice").selectOption("2026-05");
-  await pick(repair);
+  await singleTree();
+  await search(repair);
   assert.deepEqual(await eventIds(), first);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   assert.deepEqual(errors, []);
@@ -98,7 +94,7 @@ async function run(page) {
     const page = await browser.newPage({ viewport: { width: 1440, height: 820 } });
     page.setDefaultTimeout(6000);
     await run(page);
-    console.log("Wiki, aliases, periods, identity and original event lines verified.");
+    console.log("Task tree, task identity, Wiki citations and original event lines verified.");
   } finally {
     await browser.close();
   }
