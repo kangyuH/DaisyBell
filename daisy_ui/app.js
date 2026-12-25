@@ -473,11 +473,26 @@ function rebuildIndex() {
   index.events = new Map(all("events").map((e) => [e.id, e]));
   const batches = new Map(all("batches").map((b) => [b.id, b]));
   const receipts = new Map(all("receipts").map((r) => [r.run_id, r]));
+  const runs = new Map(all("runs").map((r) => [r.id, r]));
+  const batchNumber = new Map(all("batches").map((b, i) => [b.id, i + 1]));
+  index.knowledge = new Map();
+  index.pageTitles = new Map(all("knowledge_pages").map((p) =>
+    [[p.library, p.version, p.node_id].join("/"), p.title]));
+  index.noops = new Map();
   index.eventRuns = new Map();
   for (const receipt of receipts.values()) {
+    for (const d of receipt.dispositions || []) {
+      if (runs.get(receipt.run_id)?.wiki && d.noop) index.noops.set(d.message_id, d.noop);
+      else index.noops.delete(d.message_id);
+    }
+    for (const init of receipt.initializations || [])
+      index.eventRuns.set(init.event_id, receipt.run_id);
     for (const action of receipt.actions || []) {
-      if (action.kind !== "reuse" && action.event_id)
-        index.eventRuns.set(action.event_id, receipt.run_id);
+      if (action.kind === "reuse" || !action.event_id) continue;
+      index.eventRuns.set(action.event_id, receipt.run_id);
+      const run = runs.get(receipt.run_id);
+      if (run?.wiki)
+        index.knowledge.set(action.event_id, { run, action, number: batchNumber.get(run.batch_id) });
     }
   }
   index.eventSources = new Map();
@@ -663,7 +678,7 @@ function focusedActions(b, whole = false) {
   const receipt = all("receipts").find((r) => r.run_id === active?.id);
   if (state.time && (!receipt || receipt.created > state.time.time || state.time.beforeRun === active?.id))
     return [];
-  if (whole) return receipt?.actions || [];
+  if (whole) return [...(receipt?.initializations || []), ...(receipt?.actions || [])];
   const d = receipt?.dispositions?.find((d) => d.message_id === state.focus);
   return (receipt?.actions || []).filter((a) => d?.actions?.includes(a.ref));
 }
@@ -882,6 +897,7 @@ function kindName(k) {
   return (
     {
       create: "新建",
+      initialize: "初始化",
       follow: "跟进",
       correct: "更正",
       reuse: "沿用",
@@ -1325,12 +1341,121 @@ function timelineRows(taskId, scope, events = all("events")) {
   return rows.sort((a, b) => (b.time?.getTime() ?? -Infinity) - (a.time?.getTime() ?? -Infinity)
     || b.event.seq - a.event.seq || (b.message?.seq ?? 0) - (a.message?.seq ?? 0));
 }
+function wikiLink(run, node, label) {
+  const link = el("button", label, "wiki-link");
+  link.type = "button";
+  link.dataset.wikiRun = run.id;
+  link.dataset.wikiPage = node;
+  return link;
+}
+function knowledgeEvidence(event) {
+  const item = index.knowledge.get(event.id);
+  if (!item) return null;
+  const { run, action, number } = item;
+  const box = el("details", null, "knowledge-evidence");
+  const caption = (action.kind === "create" ? "建项依据" : "分发依据") +
+    " · 第 " + number + " 批 · Wiki v" + run.wiki.version;
+  box.append(el("summary", caption));
+  if (action.basis) box.append(el("p", action.basis));
+  const user = run.represented_user;
+  const bot = run.represented_bot;
+  const fields = [user && "代理 " + (user.name || user.id),
+    bot && "Bot " + (bot.name || bot.id),
+    "批次 " + run.batch_id, "事件 " + event.id].filter(Boolean);
+  box.append(el("p", fields.join(" · "), "meta"));
+  const links = el("div", null, "wiki-links");
+  for (const id of action.wiki_refs || []) {
+    const title = index.pageTitles.get([run.wiki.library, run.wiki.version, id].join("/"));
+    links.append(wikiLink(run, id, "依据 · " + (title || id)));
+  }
+  links.append(wikiLink(run, "", "本批知识目录"));
+  box.append(links);
+  return box;
+}
+
+async function openWiki(run, node) {
+  if (state.libraries.get(state.project) === run.wiki.library) {
+    const epoch = state.projectEpoch;
+    try {
+      const target = await api(url("/wiki/locate"), "POST", { library: run.wiki.library, run_id: run.id });
+      if (epoch !== state.projectEpoch) return;
+      if (target.library !== run.wiki.library || target.version !== run.wiki.version)
+        throw new Error("历史引用与本批知识版本不匹配");
+      if (target.integrated) {
+        for (const dlg of document.querySelectorAll("dialog[open]")) dlg.close();
+        reader.route({ ...target, project: state.project, page: node, push: true });
+        return;
+      }
+    } catch (error) {
+      if (epoch === state.projectEpoch) notice(error.message, true);
+      return;
+    }
+  }
+  // Portable text releases have no verified image manifest.
+  const dialog = $("wiki-dialog");
+  const heading = $("wiki-heading");
+  const body = el("div", null, "scroll");
+  const content = $("wiki-content");
+  content.replaceChildren(body);
+  content.scrollTop = 0;
+  heading.textContent = "Wiki · " + run.wiki.library + " · v" + run.wiki.version;
+  if (!dialog.open) dialog.showModal();
+  const base = url("/runs/" + encodeURIComponent(run.id) + "/wiki/" + encodeURIComponent(node || "$directory"));
+  const more = button("继续读取", () => read(more.dataset.offset), "link");
+  const text = node && el("pre");
+  if (node) body.append(wikiLink(run, "", "返回本批知识目录"), text);
+  body.append(more);
+  async function read(offset) {
+    more.disabled = true;
+    more.textContent = "正在读取…";
+    more.dataset.offset = offset;
+    try {
+      const data = await api(base + "/" + offset);
+      if (!body.isConnected || !dialog.open) return;
+      if (data.version !== run.wiki.version || data.library !== run.wiki.library)
+        throw new Error("发布版本与本次分发不符");
+      if (node) {
+        if (data.page.id !== node) throw new Error("知识条目不符");
+        heading.textContent = data.page.title + " · v" + data.version;
+        text.append(document.createTextNode(data.page.body));
+      } else {
+        for (const page of data.nodes)
+          more.before(wikiLink(run, page.id, [page.title, ...page.aliases].join(" · ")));
+      }
+      if (data.next_offset == null) more.remove();
+      else {
+        more.dataset.offset = data.next_offset;
+        more.textContent = node ? "继续读取正文" : "更多条目";
+      }
+    } catch (e) {
+      more.textContent = "重试 · " + e.message;
+    } finally {
+      more.disabled = false;
+    }
+  }
+  await read(0);
+}
+$("wiki-close").onclick = () => $("wiki-dialog").close();
+$("wiki-dialog").addEventListener("close", () => {
+  $("wiki-heading").replaceChildren();
+  $("wiki-content").replaceChildren();
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-wiki-run]");
+  if (!b) return;
+  const run = byId("runs", b.dataset.wikiRun);
+  if (run?.wiki) openWiki(run, b.dataset.wikiPage);
+});
+
 function timelineCard(row, sessions) {
   const { event, message, time } = row;
   const card = el("div", null, "history timeline-entry");
   card.dataset.event = event.id;
   const header = el("div", null, "bubble-head");
-  if (event.origin === "dispatch") {
+  if (event.origin === "dispatch" && event.kind === "initialize") {
+    header.append(el("b", "父任务初始化"), el("small", date(time)));
+    card.append(header, el("p", event.body), linkTask(event.child_task_id, state.dialogTime));
+  } else if (event.origin === "dispatch") {
     if (message) {
       header.append(personLabel("b", message, message.sender), el("small", date(time)));
       const parts = messageFragments(event.id, message.id);
@@ -1346,6 +1471,8 @@ function timelineCard(row, sessions) {
     if (session) card.append(el("small", session.source_agent + " · " + session.session_id, "meta"));
     appendEvidence(card, event);
   }
+  const basis = knowledgeEvidence(event);
+  if (basis) card.append(basis);
   if (event.supersedes) card.append(el("small", "更正自 " + event.supersedes));
   return card;
 }
@@ -1572,6 +1699,9 @@ function batchDetail(parent, row, runs, active, receipt) {
         "meta",
       ),
     );
+    if (active.represented_user)
+      runBox.append(el("p", "代理 " + (active.represented_user.name || active.represented_user.id)));
+    if (active.wiki) runBox.append(wikiLink(active, "", "本批知识目录 · v" + active.wiki.version));
     if (active.instruction) runBox.append(el("p", active.instruction, "note"));
     if (active.previous_run_id)
       runBox.append(
@@ -1756,7 +1886,7 @@ function resetView() {
     "thread",
   ])
     $(id).replaceChildren();
-  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "rewrite-dialog", "dialog", "debug-dialog"])
+  for (const id of ["task-dialog", "message-dialog", "notes-dialog", "rewrite-dialog", "wiki-dialog", "dialog", "debug-dialog"])
     if ($(id).open) $(id).close();
 }
 $("exit").onclick = () => {
@@ -2022,6 +2152,7 @@ const reader = (() => {
   const label = {
     subtask: "创建子任务",
     dispatch: "消息记录",
+    initialize: "父任务初始化",
     message: "飞书摘录",
     rewrite: "拆分改写",
     work: "工作记录",
@@ -2190,7 +2321,8 @@ const reader = (() => {
           const row = {
             owner: task.id,
             key: encodeURIComponent(JSON.stringify([event.id, m?.id])),
-            type: m ? (parts.some((a) => a.mode === "rewrite") ? "rewrite" : "message") : event.origin,
+            type: event.origin === "dispatch" && event.kind === "initialize" ? "initialize"
+              : m ? (parts.some((a) => a.mode === "rewrite") ? "rewrite" : "message") : event.origin,
             by: m ? m.by : event.actor || "未知记录者",
             time: when(time),
             text: m
@@ -2810,6 +2942,7 @@ const reader = (() => {
     return `<article class="post${s.feedFocus === m.id ? " located" : ""}" id="msg-${html(m.id)}">
     <div class="row post-head"><strong>${html(m.by)}</strong>${title}<span class="stamp push" title="${m.time}">${full(m.time)}</span></div>
     <p class="entry-text">${html(m.text || "（无文本）")}</p>
+    ${index.noops.has(m.id) ? `<details class="knowledge-evidence"><summary>本批略过 · 查看理由</summary><p>${html(index.noops.get(m.id))}</p></details>` : ""}
     <div class="post-links">${links.map((e) => btn("jump:" + e.key, icon("turn") + html(s.map.get(e.owner).title), "text-btn related")).join("")}${threadBtn}</div>
   </article>`;
   }
@@ -2899,6 +3032,7 @@ const reader = (() => {
       open = s.open.has(e.key);
     const glyph = {
       dispatch: "chat",
+      initialize: "file",
       subtask: "file",
       message: "chat",
       rewrite: "edit",
@@ -2908,13 +3042,16 @@ const reader = (() => {
     return `<article class="entry" id="ev-${e.key}">
     <div class="date" title="${e.time}">${day(e.time)}<span class="stamp">${e.time.slice(11)}</span></div>
     <div>
-      <div class="byline"><strong>${html(e.by)}</strong><span class="kind">${icon(glyph)}${html([label[e.type] || "工作记录", !isMsg && e.event.kind].filter(Boolean).join(" · "))}</span>${isMsg ? btn("locate:" + e.message.id, html(roomLabel(e.message.room)), "event-room", `title="在消息中查看 · ${html(roomHint(e.message.room))}"`) : ""}
+      <div class="byline"><strong>${html(e.by)}</strong><span class="kind">${icon(glyph)}${html([label[e.type] || "工作记录", !isMsg && e.type !== "initialize" && e.event.kind].filter(Boolean).join(" · "))}</span>${isMsg ? btn("locate:" + e.message.id, html(roomLabel(e.message.room)), "event-room", `title="在消息中查看 · ${html(roomHint(e.message.room))}"`) : ""}
       <span class="date-mini muted">${full(e.time)}</span><div class="entry-actions">
       ${isMsg ? btn("source:" + e.key, (open ? "收起原文" : "查看原文") + icon(open ? "up" : "down"), "text-btn", `aria-expanded="${open}" aria-controls="src-${e.key}"`) : ""}
       </div></div>
       <p class="entry-text">${html(e.text || "（无文本）")}</p>
       ${isMsg && e.registered && e.time !== e.registered ? `<p class="meta registered">登记于 ${e.registered}</p>` : ""}
       ${e.event.supersedes ? `<p class="meta">更正自 ${html(e.event.supersedes)}</p>` : ""}
+      ${e.type === "initialize" && s.map.has(e.event.child_task_id)
+        ? btn("pick:" + e.event.child_task_id, "查看触发初始化的子任务" + icon("arrow"), "text-btn") : ""}
+      ${knowledgeEvidence(e.event)?.outerHTML || ""}
       ${isMsg ? "" : evidence(e)}
       ${
         isMsg
@@ -2960,7 +3097,9 @@ const reader = (() => {
     unbindFlow();
     const t = current();
     if (!t) {
-      $("reader").innerHTML = '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
+      $("reader").innerHTML = index.noops.size
+        ? `<div class="blank"><p>本项目暂无任务</p>${btn("view:messages", "查看原文与略过理由" + icon("arrow"), "text-btn")}</div>`
+        : '<p class="blank">暂无任务，可在「消息」中查看已入账的原文。</p>';
       return;
     }
     const ancestors = [...taskPath(s, t.id)].slice(1).reverse();

@@ -48,6 +48,8 @@ function fixture() {
     display_names: [{ identity: "app", chat_id: "room", id: "sender", name: "样例成员" }],
     task_history: tasks.map((t) => ({ ...t, task_id: t.id, event_id: "seed", created: 1 })),
     events: [
+      { id: "init", task_id: "group", origin: "dispatch", kind: "initialize", created: 2, seq: 0,
+        actor: "dispatcher", child_task_id: taskId, body: "由首个子任务触发初始化。" },
       { id: "old", task_id: "other", origin: "dispatch", created: 3, seq: 1 },
       { id: "current", task_id: taskId, origin: "dispatch", created: 4, seq: 2, supersedes: "old" },
       {
@@ -145,7 +147,12 @@ async function main() {
     await click("fold-all");
     assert.equal(await $("#outline .leaf").count(), 0);
     await click("fold-all");
-    await click("pick:" + taskId);
+    await click("pick:group");
+    assert.match(await $("#paper").innerText(), /父任务初始化/);
+    assert.doesNotMatch(await $("#paper").innerText(), /未找到原文/);
+    assert.equal(await $('#paper [data-act^="source:"]').count(), 0);
+    await $("#paper").getByText("查看触发初始化的子任务").click();
+    assert.match(await $("#paper").innerText(), /已确认/);
     await click("tab:info");
     assert.match(await $("#paper").innerText(), /数据一致/);
     assert.match(await $("#paper").innerText(), /child%3A%22%3Ctag%3E/);

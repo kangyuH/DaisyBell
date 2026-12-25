@@ -139,7 +139,37 @@ async function connectTools(request) {
   return { customTools, workflow };
 }
 
-function resources(sdk, file, workflow) {
+// Only local, trusted entry arguments select context access. Never use MCP input for this.
+function contextTools(sdk, customTools) {
+  const [mode, directory] = process.argv.slice(6);
+  if (mode === "--context-tools=live") {
+    return { tools: [sdk.createBashTool(cwd), sdk.createReadTool(cwd)],
+      guidance: "已开放本机 bash 和 read，仅按技能约定通过 lark-cli 补读本批所在会话和图片。" };
+  }
+  if (mode === "--context-tools=archive") {
+    if (!directory || !path.isAbsolute(directory)) throw new Failure("invalid_input");
+    const root = fs.realpathSync(directory);
+    if (root === path.parse(root).root || !fs.statSync(root).isDirectory()) throw new Failure("invalid_input");
+    const read = sdk.createReadTool(root);
+    customTools.push({ ...read, description: "Read a file from this batch’s frozen archive, starting with index.md.",
+      async execute(id, args, signal) {
+        let file;
+        try {
+          file = fs.realpathSync(path.resolve(root, args.path));
+          if (!file.startsWith(root + path.sep) || !fs.statSync(file).isFile()) throw Error();
+        } catch {
+          throw Error("File unavailable in this batch archive");
+        }
+        return read.execute(id, { ...args, path: file }, signal);
+      }
+    });
+    return { tools: [], guidance: "历史回放只能用 read 读取截止本批的归档，补读时先读 index.md。没有实时飞书访问权限。" };
+  }
+  if (mode?.startsWith("--context-tools=")) throw new Failure("invalid_input");
+  return { tools: [], guidance: "" };
+}
+
+function resources(sdk, file, workflow, guidance) {
   const skills = file ? sdk.loadSkills({ cwd, agentDir: cwd, skillPaths: [file], includeDefaults: false })
     : { skills: [], diagnostics: [] };
   if (file && (skills.skills.length !== 1 || skills.skills[0].name !== "dispatcher" || skills.diagnostics.length)) {
@@ -151,7 +181,7 @@ function resources(sdk, file, workflow) {
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => "你是受托处理固定批次的任务分发员，按加载的 skill 调用本次授权的 Daisy MCP 工具。",
+    getSystemPrompt: () => "你是受托处理固定批次的任务分发员，按加载的 skill 调用本次授权的 Daisy MCP 工具。" + guidance,
     getAppendSystemPrompt: () => workflow ? [workflow] : [], getPathMetadata: () => new Map(), extendResources() {}, async reload() {}
   };
 }
@@ -178,11 +208,12 @@ try {
   const { customTools, workflow } = await connectTools(request);
   stage = "load_skill";
   reason = "skill_load";
-  const resourceLoader = resources(sdk, file, workflow);
+  const { tools, guidance } = contextTools(sdk, customTools);
+  const resourceLoader = resources(sdk, file, workflow, guidance);
   stage = "model_session";
   reason = "model_error";
   ({ session } = await sdk.createAgentSession({
-    ...options, cwd, agentDir: cwd, tools: [], customTools, resourceLoader,
+    ...options, cwd, agentDir: cwd, tools, customTools, resourceLoader,
     sessionManager: sdk.SessionManager.inMemory()
   }));
   result.session_id = session.sessionId;

@@ -37,19 +37,27 @@ _EVENT_JOINS = """
  LEFT JOIN developer_task_specs t ON e.origin='subtask' AND t.project=e.project AND t.task_id=e.task_id
  LEFT JOIN event_corrections c ON c.event_id=e.id
 """
+# V3 ledgers can predate tree skills. Check their original event owners before
+# installing optional tables, so an incomplete restore still fails closed.
+CHECK_OWNERS = "SELECT e.id,a.kind,w.kind,t.goal,c.body" + _EVENT_JOINS + " LIMIT 0"
+_EVENT_JOINS += " LEFT JOIN task_initializations i ON i.event_id=e.id "
 PUBLIC_EVENTS = """
  SELECT e.seq,e.id,e.project,e.task_id,e.origin,e.actor,e.created,e.supersedes,
-        coalesce(a.kind,w.kind,e.origin) AS kind,coalesce(w.body,t.goal,c.body) AS body,
+        CASE WHEN i.event_id IS NOT NULL THEN 'initialize' ELSE coalesce(a.kind,w.kind,e.origin) END AS kind,
+        i.child_task_id,coalesce(i.body,w.body,t.goal,c.body) AS body,
         w.evidence,w.source_id AS daisy_session_id
 """ + _EVENT_JOINS
 
 # Only the leased dispatcher's task_detail may read decision text. Expose
 # replacement IDs even when the new owner belongs to a different task.
-DISPATCHER_EVENTS = """
- SELECT e.id,e.project,e.task_id,a.run_id,coalesce(a.kind,w.kind,e.origin) AS kind,
-        coalesce(a.body,w.body,t.goal,c.body) AS body,e.actor,e.created,e.supersedes,
+DISPATCHER_HISTORY = """
+ SELECT e.id,e.project,e.task_id,coalesce(a.run_id,i.run_id) AS run_id,
+        CASE WHEN i.event_id IS NOT NULL THEN 'initialize' ELSE coalesce(a.kind,w.kind,e.origin) END AS kind,
+        i.child_task_id,
+        coalesce(a.body,i.body,w.body,t.goal,c.body) AS body,e.actor,e.created,e.supersedes,
         (SELECT id FROM events newer WHERE newer.supersedes=e.id) AS superseded_by
-""" + _EVENT_JOINS + " WHERE e.project=? AND e.task_id=? ORDER BY e.seq"
+""" + _EVENT_JOINS + " WHERE e.project=? AND e.task_id=?"
+DISPATCHER_EVENTS = DISPATCHER_HISTORY + " ORDER BY e.seq"
 
 
 def snapshot_events(db, project):
@@ -57,7 +65,9 @@ def snapshot_events(db, project):
     events = []
     for row in db.execute(sql, (project,)):
         event = dict(row)
-        if event["origin"] == "dispatch":
+        if event["child_task_id"] is None:
+            del event["child_task_id"]
+        if event["origin"] == "dispatch" and event["kind"] != "initialize":
             # The snapshot already has messages and source links.
             del event["body"]
         if event["evidence"] is None:
