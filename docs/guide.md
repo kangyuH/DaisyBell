@@ -17,7 +17,7 @@ Daisy receives Feishu events, seals pending messages into batches and maintains 
 | `daisy_ui` | Task tree, linked sources, run history, annotations, corrections and reruns | Corrections append to the ledger. Reruns keep the original batch and create another request. |
 | `daisy_agent.daemon` | Polling the designated project queue, local capacity, renewals, retries and confirmation | If a process dies after committing, the next owner reads the receipt and completes the queue item. |
 | Native adapters | Start the chosen native product with a scoped workspace, skill and remote tools | Cursor CLI uses its own account. Pi uses its pinned SDK and a private agent profile. The product owns its model/tool loop. |
-| Dispatcher skill and project knowledge | Common processing procedure and independently supplied versioned business rules | The agent reads the full batch and current task tree, submits source-backed actions or a reason for each no-op. |
+| Dispatcher skill and project knowledge | Common processing procedure and independently supplied versioned business rules | The agent reads the full batch and checks the task tree or [pinned Wiki and candidates](project-wiki.md#dispatch-with-an-adopted-edition). It submits source-backed actions or a reason for each no-op. |
 
 The historical exporter and isolated reference store in `tools/` support offline verification. Live service requests run through `daisy_v2/`.
 
@@ -93,6 +93,38 @@ On a rerun, move a misplaced request into a new child with one `create` action. 
 `supersedes` must identify an active dispatch event from this batch on `parent_id`. Supply its complete set of message IDs once each. The child inherits the event's exact ranges and shared rewrite groups. The original remains in the parent's history. Use `correct` with a task ID and version for an existing destination.
 
 The workbench's **拆分改写** view groups derived outputs with their original passage, targets and correction history. The service compares the outputs to the passage to identify actual rewrites. Simple excerpts stay out of the review list. Inspect conditions, negations and uncertainty when reviewing a split. Text matching alone cannot establish whether a split preserved the meaning.
+
+### Organizing tasks with a project tree skill
+
+Optionally set `tree_skill` on a project to the absolute path of a private, trusted UTF-8 Markdown file (1–32768 bytes). A skill describes how to recognize deliverables, group them and name their parents. Keep factual definitions in the Wiki and requests in the source messages. A project can use either feature independently. For example, a publisher could group each issue under its acceptance month and keep reusable illustration tools under their own responsibility.
+
+The core reads the file at startup. The first lease pins its text and SHA-256 to that run. After changing the file, restart the core to apply it to new claims. Retries of an already pinned run keep the same guidance. The leased dispatcher receives `project_context.tree_skill.content` and the current branch outline in `branches`. The run exposes `tree_skill_sha256` for comparison. Store the file and ledger with the same protections as private project data.
+
+A source-backed `create` can select one parent by ID, reference an earlier action, or, when a skill is pinned, request a path of 1–8 distinct ancestor titles. A path runs from the root through the immediate parent. Omit the child's title. For example, an action for a request to check illustration colors can use the following form.
+
+```json
+{"kind":"create","ref":"check","title":"Check illustration colors",
+ "parent_path":["Publishing","Illustration quality"],
+ "body":"Review color consistency across the spread",
+ "sources":[{"message_id":"m1","mode":"original"}]}
+```
+
+Each segment reuses the exact open sibling title in this project. Resolve closed or ambiguous matches explicitly. The first child initializes any missing ancestors in the same transaction. Each is a regular task with a version and a dispatch event of kind `initialize`. Its `child_task_id` identifies the original trigger even if a later human correction moves the child. Only the actual demand receives message sources, fragments, Wiki evidence and a disposition reference. The receipt lists generated events in `initializations`, apart from `actions`. A rejected decision rolls back the entire path. A no-op creates no tasks.
+
+For periodic review, compare human parent changes to the instructions in effect at the time. This read-only query returns the old and new parent IDs and correction reasons. Bind a single project ID.
+
+```sql
+SELECT h.created, h.task_id, h.title, prev.parent_id AS old_parent,
+       h.parent_id AS new_parent, c.body AS reason
+FROM task_history h
+JOIN task_history prev ON prev.project=h.project AND prev.task_id=h.task_id
+                      AND prev.version=h.version-1
+JOIN event_corrections c ON c.event_id=h.event_id
+WHERE h.project=? AND prev.parent_id IS NOT h.parent_id
+ORDER BY h.created;
+```
+
+Review repeated grouping mistakes with the project owner. Put general grouping rules in the next skill revision and domain corrections in a reviewed Wiki edition. Separate cases where the decision only became clear later. Recheck a fixed input sample from an empty project before adopting a change. Corrections never edit a skill automatically.
 
 ### Reading a task timeline
 

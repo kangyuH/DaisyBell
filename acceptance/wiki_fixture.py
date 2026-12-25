@@ -59,7 +59,7 @@ PAGES = [
 ]
 
 
-def config(root):
+def config(root, *, dispatch=False):
     def identity(actor, *permissions, role="human"):
         return dict(
             actor=actor,
@@ -88,12 +88,21 @@ def config(root):
         knowledge="original",
         wiki_workspace=workspace,
     )
+    if dispatch:
+        from .knowledge_fixture import BINDING
+        workspace["dispatch"] = True
+        del project["identity"], project["chat_id"]
+        project.update(bindings=[dict(BINDING, represented_bot=dict(id="desk", name="Desk"))],
+                       represented_user={"id": "writer"})
     return dict(db=str(root / "core.sqlite"), projects={"p": project}, tokens=tokens)
 
 
 class Fixture:
-    def __init__(self, root):
-        self.config = config(root)
+    def __init__(self, root, *, dispatch=False):
+        self.config = config(root, dispatch=dispatch)
+        if dispatch:
+            from .knowledge_fixture import messages
+            self.inputs = iter(messages())
         self.app = Application(self.config)
 
     def request(self, token, name, **args):
@@ -163,3 +172,40 @@ class Fixture:
             snapshot=release["snapshot"],
             **kw,
         )
+
+    def enqueue(self):
+        self.run_id = self.app.store.ingest(next(self.inputs), ["p"])["run_id"]
+        return self.run_id
+
+    def queue(self, name, **args):
+        return self.app.store.queue("queue_" + name, dict(project="p", run_id=self.run_id, **args), "worker")
+
+    def lease(self):
+        claim = self.queue("claim", owner="worker", product="pi")
+        self.session = claim["session_token"]
+        self.lease_token = claim["lease_token"]
+        self.batch = claim["batch_id"]
+        return self.dispatch("batch_context", batch_id=self.batch)["messages"]
+
+    def dispatch(self, name, **args):
+        return self.app.call(self.app.auth(self.session), self.session, name, dict(project="p", **args))
+
+    def task(self, message):
+        action = dict(
+            kind="create",
+            ref="a",
+            title="图册核验 " + message,
+            body="逐页核验",
+            sources=[message],
+            wiki_refs=["book", "proof"],
+            basis="交付前逐页核对",
+        )
+        result = self.dispatch(
+            "apply_decision",
+            run_id=self.run_id,
+            key="once",
+            actions=[action],
+            dispositions=[dict(message_id=message, actions=["a"])],
+        )
+        self.queue("finish", lease_token=self.lease_token)
+        return result["receipt"]["actions"][0]["task_id"]

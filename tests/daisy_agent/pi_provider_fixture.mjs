@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const { decision, gateway, maxTokens = 4096 } = JSON.parse(fs.readFileSync(process.argv[6], "utf8"));
+const { context, decision, gateway, maxTokens = 4096 } = JSON.parse(fs.readFileSync(process.argv.at(-1), "utf8"));
 const provider = "synthetic";
 const modelName = "test-stream";
 const endpoint = gateway ? "https://gateway.example.org/v1" : "https://models.example.org/v1";
@@ -18,7 +18,7 @@ export default function configure(sdk) {
   modelRegistry.registerProvider(provider, {
     apiKey: credential, api: "openai-completions", baseUrl: endpoint, headers,
     models: [{
-      id: modelName, name: modelName, reasoning: false, input: ["text"], contextWindow: 65536, maxTokens,
+      id: modelName, name: modelName, reasoning: false, input: ["text", "image"], contextWindow: 65536, maxTokens,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens" }
     }]
@@ -55,6 +55,11 @@ globalThis.fetch = async (input, init) => {
   }
   const allowed = new Set(["project_context", "batch_context", "run_context", "task_tree", "task_detail",
     "message_context", "topic_history", "get_message_tasks", "apply_decision", "dispatch_result"]);
+  if (context) allowed.add("read");
+  if (context === "live") allowed.add("bash");
+  for (const name of ["bash", "read"]) {
+    if (request.tools.some(t => t.function.name === name) !== allowed.has(name)) throw Error("unexpected context mode");
+  }
   if (request.tools.some(t => !allowed.has(t.function.name))) throw Error("unexpected native tool");
   if (!sessionToken || init.body.includes(sessionToken) || init.body.includes(credential)) {
     throw Error("leaked or missing credentials");
@@ -72,7 +77,20 @@ globalThis.fetch = async (input, init) => {
     ["batch_context",{project,batch_id:batch}],
     ["apply_decision",{project,run_id:run,key:run,...decision}]
   ];
-  const count = request.messages.filter(m=>m.role === "tool").length;
+  const results = request.messages.filter(m=>m.role === "tool");
+  const count = results.length;
+  if (context === "live") {
+    sequence.splice(4, 0, ["bash", {command:"printf test-output"}]);
+    if (count === 5 && !JSON.stringify(results[4]).includes("test-output")) throw Error("bash not active");
+  }
+  if (context === "archive") {
+    sequence.splice(4, 0, ...["index.md", "../profile.json", "next.md", "picture.png"].map(path => ["read",{path}]));
+    if (count === 5 && !JSON.stringify(results[4]).includes("frozen picture.png")) throw Error("archive not active");
+    if ((count === 6 || count === 7) && !JSON.stringify(results.at(-1)).includes("File unavailable in this batch archive")) {
+      throw Error("unrestricted read");
+    }
+    if (count === 8 && !init.body.includes("data:image/png;base64,")) throw Error("missing archived image");
+  }
   const tool = sequence[count];
   const id = "synthetic_" + count;
   const pieces = [];

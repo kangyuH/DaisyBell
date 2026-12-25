@@ -1,6 +1,6 @@
 # Pi dispatcher entry
 
-This command runs one isolated Pi session. It receives a v1 (local file) or v2 (remote MCP resource) JSON request on stdin, loads the SHA-256 verified dispatcher skill and exposes only the scoped Daisy MCP tools. The daemon checks the durable receipt separately.
+This command runs one isolated Pi session. It receives a v1 (local file) or v2 (remote MCP resource) JSON request on stdin, loads the SHA-256 verified dispatcher skill and exposes only the scoped Daisy MCP tools by default. The daemon checks the durable receipt separately.
 
 ## Installation
 
@@ -38,13 +38,20 @@ export default function configure(sdk) {
 
 A profile can also register a provider programmatically and use Pi's in-memory settings. The provider endpoint, credentials, headers, model capabilities, token limits, thinking, compaction and SDK retry settings all belong to the Pi installation. Check the effective limit on the provider request when changing models. The SDK or provider can impose its own cap.
 
+## Optional context access
+
+A local operator may append one of these options immediately after the profile path in a trusted entry. A message, a run instruction and an MCP tool list cannot enable them.
+
+- `--context-tools=live` enables Pi's native Bash and Read. The dispatcher skill limits their use to reading the bound Feishu chat through `lark-cli` and viewing temporary message images. **Bash can run arbitrary commands** and these instructions are behavioral. Use a dedicated runtime with the intended bot identity, filesystem and network access. The daemon creates a fresh HOME and a minimal PATH. Provision the CLI in that runtime separately. A personal login in the daemon user's home is unavailable.
+- `--context-tools=archive /absolute/path/to/batch` enables Read within one trusted, immutable batch directory. Prepare `index.md` with relative paths to the messages, quotations and images available at the cutoff. Exclude other groups, later messages, later edits and credentials. Use one directory per batch and a model that accepts images. No shell or live CLI is enabled.
+
 ## Reporting
 
 The entry returns one JSON object on stdout. Successful sessions report `status` of `ok` and exit zero. Errors report `status` of `error`, a stage and a short reason, with exit code one. After session creation, the report includes a session UUID and Pi usage counters. Input tokens include cache reads and writes. `request_retries` counts Pi auto-retry events. HTTP client retries and daemon attempts are separate. The session result omits model replies, credentials and raw error messages.
 
 ## Controlled acceptance
 
-Run the following from the repository root with the pinned SDK installed. It uses a temporary loopback MCP service, SQLite ledger and synthetic model stream. It checks the actual output limit sent by Pi. The first attempt ends with `model_length` and no receipt. Updating only the local test profile allows the same runner to reclaim the run and record exactly one receipt.
+Run the following from the repository root with the pinned SDK installed. It uses a temporary loopback MCP service, SQLite ledger and synthetic model stream. It checks the actual output limit sent by Pi. The first attempt ends with `model_length` and no receipt. Updating only the local test profile allows the same runner to reclaim the run and record exactly one receipt. The same test covers default tools, native Bash and an archive with a readable image and rejected traversal and symlink reads.
 
 ```sh
 PYTHONPATH=. python3 tests/daisy_agent/pi_profile_acceptance.py \

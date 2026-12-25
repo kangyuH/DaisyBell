@@ -105,11 +105,11 @@ async function connect() {
   if (!bridge) throw new Error("请从 Daisy 工作台打开项目知识库");
   bridge.canLeave = () => !$("edit-form")?.dataset.changed || confirm("放弃尚未保存的修改？");
   me = await api("info");
-  const { version, page: id, section } = bridge.target;
+  const { version, page: id, section, push } = bridge.target;
   const initial = version ?? (me.active.version || me.published || "draft");
   if (initial === "draft" && !isEditor())
     throw new Error(me.published ? "当前账号没有草稿权限" : "知识库还没有发布版本");
-  await load(lib, initial, id, !!version, section);
+  await load(lib, initial, id, !push && !!version, section);
 }
 function showSelection() {
   $("project").textContent = me.title;
@@ -699,7 +699,7 @@ $("versions").onclick = act(async () => {
         return modal("与最新发布版比较", diff.lines.length ? diffMarkup(diff.lines) : info("此页内容一致"), true);
       }
       if (k === "adopt") {
-        if (!confirm(`确认让本项目从${active ? " V" + active : "未采用"} 切换到 V${view}？旧版链接仍指向原版本，不改变任务分发。`)) return;
+        if (!confirm(`确认让本项目从${active ? " V" + active : "未采用"} 切换到 V${view}？旧版链接仍指向原版本。${me.dispatch ? "新领取的批次将使用所选版本。" : "当前未开启知识库分发。"}`)) return;
         await api("adopt", { generation: me.active.generation, version: view, snapshot: release.snapshot });
         dialog.close();
         await load(lib, view, page, true);

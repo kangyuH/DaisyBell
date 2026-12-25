@@ -583,15 +583,14 @@ class WorkspaceTests(unittest.TestCase):
             self.editions().read(ref)
         self.assertEqual(self.editions().pin().version, 2)
 
-    def test_adoption_does_not_change_main_dispatcher_or_task_ledger(self):
+    def test_adoption_without_dispatch_opt_in_does_not_populate_task_ledger(self):
         f = self.f
         f.adopt(f.publish(1), 0)
         app = f.app
         store = app.store
         with store.connection() as db:
-            self.assertEqual(
-                db.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE '%wiki%'").fetchone()[0], 0
-            )
+            for table in ("wiki_nodes", "wiki_releases", "run_wiki", "event_topics"):
+                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
         self.assertEqual(store.snapshot("p")["tasks"], [])
         store.projects["p"]["mentions"] = ["example"]
         msg = dict(
@@ -615,6 +614,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(Problem):
             app.call(auth, token, "wiki_read", dict(project="p", library="atlas", page="proof"))
         self.assertNotIn("atlas", packed(store.snapshot("p")))
+        with self.assertRaises(Problem):
+            app.call(auth, token, "wiki_lookup", dict(project="p", node_id="proof"))
 
     def test_adoption_writers_cannot_both_win(self):
         first = self.f.publish(1)

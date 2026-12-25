@@ -35,6 +35,8 @@ function fixture() {
   append("outside", 80);
   const delayed = append("leaf", 100, { origin: "dispatch" });
   const data = {
+    // Pair the revision with the snapshot so the fallback poll cannot redraw mid-interaction.
+    dispatcher: { revision: 1, can_write: false },
     permissions: ["read"], tasks, messages, events, notes: [], display_names: [],
     sources: [{ event_id: delayed, message_id: "m0" }],
     task_history: tasks.map(t => ({ ...t, task_id: t.id, created: at(-1), event_id: "seed" })),
