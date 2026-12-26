@@ -156,7 +156,7 @@ Use the operator's existing authentication method and retain host approval polic
 
 ## Open a manual task conversation
 
-See [Manual task conversations](task-sessions.md) for the opt-in device registry, project bindings, sandbox requirements and workbench permissions.
+See [Manual task conversations](task-sessions.md) for the opt-in device registry, project bindings, sandbox requirements and workbench permissions. A [Docker Runner](runner.md) can connect a separate execution device over HTTPS.
 
 ## Run a dispatcher on an agent machine
 

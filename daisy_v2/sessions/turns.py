@@ -3,13 +3,12 @@
 import fcntl
 import json
 import logging
-import socket
 import threading
 from dataclasses import dataclass
 
 from .. import developer
 from ..store import allrows, fail, one, packed
-from .codex import HistoryMissing
+from .codex import HistoryMissing, Interrupt
 from .device import Unavailable
 
 
@@ -28,29 +27,6 @@ class Job:
     readonly: bool
     actor: str
     context: dict | None = None
-
-
-class Interrupt(threading.Event):
-    """Wake a blocking app-server read without command polling."""
-
-    def __init__(self):
-        super().__init__()
-        self.reader, self.writer = socket.socketpair()
-
-    def fileno(self):
-        return self.reader.fileno()
-
-    def set(self):
-        if not self.is_set():
-            super().set()
-            self.writer.send(b"x")
-
-    def consume(self):
-        self.reader.recv(1)
-
-    def close(self):
-        self.reader.close()
-        self.writer.close()
 
 
 class Progress:
@@ -137,7 +113,9 @@ class Turns:
                 for sql in schema.split(";"):
                     if sql.strip():
                         db.execute(sql)
-                db.execute("UPDATE task_turns SET status='lost',ended=? WHERE status='running'", (store.clock(),))
+                db.execute(
+                    "UPDATE task_turns SET status='lost',ended=? WHERE status='running'", (store.clock(),)
+                )
         except BaseException:
             self.owner.close()
             raise

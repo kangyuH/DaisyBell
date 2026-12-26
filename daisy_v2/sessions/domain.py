@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 from ..store import digest, fail, need, packed
 
 IDENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
-EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
 MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -56,6 +56,8 @@ class Binding:
     directory: str
     spec: dict
     external: tuple = ()
+    project: str = ""
+    source_only: bool = False
 
     @property
     def mounts(self):
@@ -63,7 +65,7 @@ class Binding:
 
     @property
     def fingerprint(self):
-        return digest(packed(self.mounts))
+        return digest(packed(["sources", self.mounts] if self.source_only else self.mounts))
 
     def check(self, space):
         if space["root"] not in self.spec["roots"] or space["mounts"] != self.fingerprint:
@@ -87,11 +89,24 @@ class Registry:
         self.projects = config.get("projects", {})
         if not self.projects.keys() <= projects.keys():
             raise ValueError("unknown task session project")
+        keys = set()
         for name, spec in self.devices.items():
             if not IDENT.fullmatch(name):
                 raise ValueError("invalid device identifier")
-            for key in ("codex", "bwrap", "profile"):
-                path(spec[key])
+            runtime = []
+            if "runner_sha256" in spec:
+                key = spec["runner_sha256"]
+                if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key) or key in keys:
+                    raise ValueError("expected distinct runner credentials")
+                keys.add(key)
+                if (
+                    "transport" in spec
+                    or spec.get("network")
+                    or any(k in spec for k in ("codex", "bwrap", "profile"))
+                ):
+                    raise ValueError("runner owns its runtime and network policy")
+            else:
+                runtime = [path(spec[key]) for key in ("codex", "bwrap", "profile")]
             if type(spec.get("network", False)) is not bool:
                 raise ValueError("invalid network policy")
             if "transport" in spec:
@@ -134,9 +149,20 @@ class Registry:
                     "lib64",
                 }:
                     raise ValueError("runtime directories cannot be workspaces or external data mounts")
-            disjoint([*spec["roots"], *external, *dirs, spec["profile"], spec["codex"], spec["bwrap"]])
-            disjoint([*external, *dirs, "/workspace", "/home/task", "/agent", "/opt/codex", "/host", "/project"])
+            disjoint([*spec["roots"], *external, *dirs, *runtime])
+            disjoint(
+                [*external, *dirs, "/workspace", "/home/task", "/agent", "/opt/codex", "/host", "/project"]
+            )
         for project in self.projects.values():
+            filtered = project.get("source_only", [])
+            if not isinstance(filtered, list) or any(
+                name not in project["directories"]
+                or name not in self.devices
+                or "runner_sha256" not in self.devices[name]
+                or project.get("external", {}).get(name)
+                for name in filtered
+            ):
+                raise ValueError("a source view requires one Runner mount")
             if (
                 not project["directories"].keys() <= self.devices.keys()
                 or not project.get("external", {}).keys() <= project["directories"].keys()
@@ -150,7 +176,14 @@ class Registry:
         if not isinstance(device, str) or device not in locations:
             fail("unavailable", "该项目没有绑定所选设备。", 403)
         external = self.projects[project].get("external", {}).get(device, [])
-        return Binding(device, locations[device], self.devices[device], tuple(dict.fromkeys(external)))
+        return Binding(
+            device,
+            locations[device],
+            self.devices[device],
+            tuple(dict.fromkeys(external)),
+            project,
+            device in self.projects[project].get("source_only", []),
+        )
 
     def administered(self, projects, device):
         return all(p in projects for p, spec in self.projects.items() if device in spec["directories"])

@@ -1,13 +1,42 @@
 """One Codex app-server stdio connection per turn. No global login or daemon."""
 
 import json
+import logging
 import os
 import select
 import signal
+import socket
 import subprocess
+import threading
 import time
 
-from ..store import packed
+
+def packed(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+class Interrupt(threading.Event):
+    """Wake a blocking app-server read without command polling."""
+
+    def __init__(self):
+        super().__init__()
+        self.reader, self.writer = socket.socketpair()
+
+    def fileno(self):
+        return self.reader.fileno()
+
+    def set(self):
+        if not self.is_set():
+            super().set()
+            self.writer.send(b"x")
+
+    def consume(self):
+        self.reader.recv(1)
+
+    def close(self):
+        self.reader.close()
+        self.writer.close()
+
 
 INTERRUPT_GRACE = 5
 
@@ -69,7 +98,10 @@ def _exchange(process, job, progress):
         _write(process, dict(id=number, method=method, params=params))
 
     request(
-        1, "initialize", clientInfo={"name": "daisy", "version": "1.0.0"}, capabilities={"experimentalApi": True}
+        1,
+        "initialize",
+        clientInfo={"name": "daisy", "version": "1.0.0"},
+        capabilities={"experimentalApi": True},
     )
     thread = turn = None
     waiting = 1
@@ -85,6 +117,7 @@ def _exchange(process, job, progress):
             if not waiting or packet.get("id") != waiting:
                 continue
             if "error" in packet:
+                logging.info("Codex rejected request %d", waiting)
                 if waiting == 2 and job.thread:
                     raise HistoryMissing()
                 raise ProtocolError()
@@ -196,6 +229,9 @@ def execute(argv, env, job, progress):
     ) as process:
         try:
             return _exchange(process, job, progress)
+        except ProtocolError:
+            logging.info("Codex protocol stopped (return code %s)", process.poll())
+            raise
         finally:
             # Allow the server to flush rollouts on EOF, then reap the whole local process group.
             process.stdin.close()

@@ -36,7 +36,7 @@ export const taskSessions = (() => {
     registered: "已登记 · 未接通",
     unknown: "未检测",
   };
-  const effort = { minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高" };
+  const effort = { minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
   const short = (s) => s.split("_").pop().slice(0, 8);
   const when = (s) =>
     new Date(s * 1000).toLocaleString("zh-CN", {
@@ -130,7 +130,7 @@ export const taskSessions = (() => {
         "access",
         (d.readonly ? "外部只读" : "外部可写") + `<i class="sc-switch"></i>`,
         "sc-toggle",
-        `role="switch" aria-checked="${d.readonly}" aria-label="外部只读" ${!d.exists || !d.valid || (d.readonly && !data.can_write) ? "disabled" : ""}`,
+        `role="switch" aria-checked="${d.readonly}" aria-label="外部只读" ${!d.exists || !d.valid || (d.readonly && (d.source_only || !data.can_write)) ? "disabled" : ""}`,
       );
     function draw() {
       const d = selectedDevice();
@@ -142,7 +142,7 @@ export const taskSessions = (() => {
         </div>
         <div class="sc-row sc-caption">
           <span>${d.exists ? "同设备、同任务共享" : "首次创建会话时建立工作区"}</span>
-          <span>${d.valid ? status[d.status] : "挂载已变更"}</span>
+          <span>${d.valid ? status[d.status] : "挂载已变更"}${d.source_only ? " · 仅挂载选定源码" : ""}</span>
           ${button("devices", svg("device") + "设备管理", "sc-push")}
         </div>${notice}
         ${
@@ -191,7 +191,7 @@ export const taskSessions = (() => {
           <p>Codex · ${d.exists ? (d.readonly ? "外部只读" : "外部可写") : "还没有工作区"}${d.id === data.default_device ? " · 项目默认" : ""}</p>
           ${
             edit
-              ? `<p>项目目录</p><code>${esc(d.directory)}</code><p>工作区根目录</p>
+              ? `<p>${d.source_only ? "项目目录 · 只读源码视图" : "项目目录"}</p><code>${esc(d.directory)}</code><p>工作区根目录</p>
             ${
               d.roots.length
                 ? `<div class="sc-row">${field("root" + i, "工作区根目录", d.roots.map((r) => option(r, r, d.root)).join(""))}
@@ -405,7 +405,7 @@ export const taskSessions = (() => {
       }
       const intro = `<div class="sc-start">${svg("terminal")}<h2>${esc(title)}</h2>
         <p>已关联任务 ${esc(task)} · ${esc(selectedDevice().label)}</p>
-        <p>/workspace 内可读写。/project 与外部挂载遵循上方开关。</p>
+        <p>/workspace 内可读写。${selectedDevice().source_only ? "/project 只提供选定的项目源码，不能写入。" : "/project 与外部挂载遵循上方开关。"}</p>
         ${data.handoffs.length ? button("summaries", "查看任务交接 · " + data.handoffs.length) : ""}</div>`;
       feed.innerHTML = content || intro;
       feed.scrollTop = feed.scrollHeight;

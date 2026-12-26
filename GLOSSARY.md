@@ -8,6 +8,10 @@ A person can work on a task across several devices and keep distinct conversatio
 An execution environment with its own storage and available agents.
 _Avoid_: Project, dispatcher
 
+**Runner**:
+The representative of a **device** that accepts authorized work and reports its outcome. A runner can be available while no **turn** is active.
+_Avoid_: Task session, dispatcher
+
 **Project binding**:
 A project's choice of working directory on one **device**. A project may suggest a default device and agent.
 _Avoid_: Task workspace

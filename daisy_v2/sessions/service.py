@@ -5,6 +5,7 @@ import hashlib
 from ..store import allrows, digest, fail, need, one, packed
 from .device import Device, Unavailable
 from .domain import Registry, Task, attachments
+from .runner import Runners
 from .schema import SCHEMA
 from .turns import Job, Turns, handoffs, unpack
 
@@ -73,9 +74,17 @@ class TaskSessions:
         self.store = store
         self.registry = Registry(config, store.projects)
         self.device = device or Device()
-        self.turns = Turns(store, self.device, SCHEMA)
+        self.runners = Runners(self.registry.devices)
+        self.turns = Turns(store, self, SCHEMA)
+
+    def executor(self, binding):
+        return self.runners if binding.device in self.runners.keys else self.device
+
+    def execute(self, job, progress):
+        return self.executor(job.binding).execute(job, progress)
 
     def close(self):
+        self.runners.close()
         self.turns.close()
 
     def available(self, project, auth):
@@ -119,7 +128,7 @@ class TaskSessions:
                 binding = self.registry.binding(project, args.get("device"))
                 with self.store.connection() as db:
                     root = space(db, task, binding)["root"]
-                return dict(files=self.device.files(binding, task.directory(binding.device, root)))
+                return dict(files=self.executor(binding).files(binding, task.directory(binding.device, root)))
         except Unavailable:
             fail("unavailable", "无法验证工作区或沙箱，请检查设备配置。未改用原生模式。", 503)
         fail("not_found", "unknown session operation", 404)
@@ -129,7 +138,9 @@ class TaskSessions:
         admin = "session_admin" in auth["permissions"]
         devices = []
         with self.store.connection() as db:
-            default = db.execute("SELECT device FROM session_defaults WHERE project=?", (task.project,)).fetchone()
+            default = db.execute(
+                "SELECT device FROM session_defaults WHERE project=?", (task.project,)
+            ).fetchone()
             preferred = default[0] if default and default[0] in cfg["directories"] else cfg["default_device"]
             for name in cfg["directories"]:
                 binding = self.registry.binding(task.project, name)
@@ -152,9 +163,12 @@ class TaskSessions:
                         roots=spec["roots"] if can_edit else [],
                         directory=binding.directory,
                         mounts=binding.mounts,
+                        source_only=binding.source_only,
                         network=spec.get("network", False),
                         valid=ok,
-                        status="registered" if "transport" not in spec else "unknown",
+                        status="registered"
+                        if "transport" not in spec and name not in self.runners.keys
+                        else "unknown",
                         workspace=task.directory(name, root) + "/workspace",
                         exists=bool(row),
                         readonly=bool(row["readonly"]) if row else True,
@@ -172,9 +186,8 @@ class TaskSessions:
             summaries = handoffs(db, task)
         if probe:
             for entry in devices:
-                entry["status"] = self.device.probe(
-                    self.registry.binding(task.project, entry["id"]), entry["pinned_root"]
-                )
+                binding = self.registry.binding(task.project, entry["id"])
+                entry["status"] = self.executor(binding).probe(binding, entry["pinned_root"])
         return dict(
             devices=devices,
             sessions=sessions,
@@ -203,7 +216,9 @@ class TaskSessions:
             if row:
                 space(db, task, binding)
         # No transport or filesystem work inside a SQLite write transaction.
-        self.device.prepare(binding, root, task.directory(binding.device, root), existing=bool(row))
+        self.executor(binding).prepare(
+            binding, root, task.directory(binding.device, root), existing=bool(row)
+        )
         with self.store.connection(True) as db:
             if retry(db, "task_sessions", sid, fingerprint):
                 return dict(session_id=sid)
@@ -220,7 +235,17 @@ class TaskSessions:
             db.execute(
                 """INSERT INTO task_sessions(id,project,task_id,device,agent,model,effort,actor,created,fingerprint)
                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (sid, *task.key, binding.device, "codex", model, effort, actor, self.store.clock(), fingerprint),
+                (
+                    sid,
+                    *task.key,
+                    binding.device,
+                    "codex",
+                    model,
+                    effort,
+                    actor,
+                    self.store.clock(),
+                    fingerprint,
+                ),
             )
             if a.get("set_default"):
                 self._defaults(db, task, binding, actor)
@@ -233,7 +258,9 @@ class TaskSessions:
         )
 
     def _defaults(self, db, task, binding, actor):
-        db.execute("INSERT OR REPLACE INTO session_defaults VALUES(?,?,'codex')", (task.project, binding.device))
+        db.execute(
+            "INSERT OR REPLACE INTO session_defaults VALUES(?,?,'codex')", (task.project, binding.device)
+        )
         self._audit(db, task, binding, actor, "defaults", "codex")
 
     def configure(self, task, auth, action, a):
@@ -248,6 +275,8 @@ class TaskSessions:
                 if type(readonly) is not bool:
                     fail("invalid_input", "请选择外部读写权限。")
                 if not readonly:
+                    if binding.source_only:
+                        fail("forbidden", "项目源码视图只能读取。", 403)
                     authorize(auth, "session_write")
                     if a.get("confirmed") is not True:
                         fail("confirmation", "请确认放开全部外部挂载的写权限。")
@@ -319,7 +348,9 @@ class TaskSessions:
                         packed(manifest),
                     ),
                 )
-                db.execute("UPDATE task_sessions SET model=?,effort=? WHERE id=?", (model, effort, chat["id"]))
+                db.execute(
+                    "UPDATE task_sessions SET model=?,effort=? WHERE id=?", (model, effort, chat["id"])
+                )
             self.turns.start(
                 Job(
                     binding,
@@ -343,7 +374,9 @@ class TaskSessions:
             chat = session(db, task, a)
             before = a.get("before")
             cursor = (
-                one(db, "SELECT rowid FROM task_turns WHERE session_id=? AND id=?", (chat["id"], before))["rowid"]
+                one(db, "SELECT rowid FROM task_turns WHERE session_id=? AND id=?", (chat["id"], before))[
+                    "rowid"
+                ]
                 if before
                 else 2**63 - 1
             )
@@ -354,7 +387,9 @@ class TaskSessions:
                 (chat["id"], cursor),
             )
             return dict(
-                turns=[unpack(row) for row in reversed(rows[:20])], more=len(rows) > 20, thread=chat["thread_id"]
+                turns=[unpack(row) for row in reversed(rows[:20])],
+                more=len(rows) > 20,
+                thread=chat["thread_id"],
             )
 
     def handoff(self, task, auth, a):
