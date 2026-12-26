@@ -477,6 +477,11 @@ class Application:
             raise ValueError("invalid credentials configuration")
         self.workspaces = workspaces.Workspaces(config["projects"], self.tokens)
         self.workspaces.connect_dispatch(self.store)
+        self.sessions = None
+        if config.get("task_sessions"):
+            from .sessions.service import TaskSessions
+
+            self.sessions = TaskSessions(self.store, config["task_sessions"])
 
     def auth(self, token):
         if not token:
@@ -614,6 +619,8 @@ class Application:
         permissions = auth.get(
             "permissions", ["read", "notes", "reruns", "corrections", "retries"]
         )
+        if method == "POST" and resource == "sessions" and len(parts) == 4 and self.sessions:
+            return self.sessions.call(project, auth, parts[3], a)
         if method == "POST" and resource == "wiki" and len(parts) == 4:
             return self.workspaces.invoke(auth, project, parts[3], a, web=True)
         if method == "POST" and len(parts) == 3:
@@ -645,6 +652,8 @@ class Application:
         if len(parts) == 3 and resource == "snapshot":
             data = self.workspaces.project_snapshot(auth, project, include_dispatcher=True)
             data["dispatcher"] = visible_dispatcher(data["dispatcher"])
+            if self.sessions and self.sessions.available(project, auth):
+                data["session_counts"] = self.sessions.counts(project)
             return dict(data, permissions=permissions)
         if len(parts) == 3 and resource == "display-names":
             with self.store.connection() as db:
@@ -898,6 +907,8 @@ class Handler(BaseHTTPRequestHandler):
                     ctype, body = found
                     return self.reply(200, body, ctype)
             fail("not_found", "resource not found", 404)
+        if path.startswith("/api/runner/") and app.sessions and app.sessions.runners.keys:
+            return self.runner_request(app.sessions.runners, path)
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
         auth = app.auth(token if scheme.lower() == "bearer" else "")
         if path == "/mcp" and self.command != "POST":
@@ -922,8 +933,61 @@ class Handler(BaseHTTPRequestHandler):
             return self.mcp(auth, token, req)
         parts = path[5:].strip("/").split("/")
         result = app.api(self.command, parts, auth, req)
+        if len(parts) == 4 and parts[2:] == ["sessions", "watch"] and self.command == "POST":
+            return self.stream_turn(result)
         snapshot = self.command == "GET" and len(parts) == 3 and parts[2] == "snapshot"
         return self.reply(200, result, compress=snapshot)
+
+    def runner_request(self, runners, path):
+        self.close_connection = True
+        if self.headers.get("Origin") or self.path != path:
+            fail("forbidden", "Device clients only.", 403)
+        device = runners.authenticate(self.headers)
+        self.connection.settimeout(30)
+        if self.command == "GET" and path == "/api/runner/events":
+            return runners.listen(device, self.stream_runner)
+        if self.command != "POST" or path not in ("/api/runner/claim", "/api/runner/report"):
+            fail("not_found", "Unknown device operation.", 404)
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or self.headers.get_content_type() != "application/json"
+                or len(lengths) != 1 or not re.fullmatch("[0-9]{1,7}", lengths[0])
+                or not 0 < int(lengths[0]) <= 2 * 1024 * 1024):
+            fail("invalid_input", "Expected a bounded JSON event.", 400)
+        data = json.loads(self.rfile.read(int(lengths[0])))
+        if not isinstance(data, dict):
+            fail("invalid_input", "Expected an object.")
+        return self.reply(200, runners.accept(device, path.rsplit("/", 1)[-1], data))
+
+    def stream_runner(self, events):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for event in events:
+                self.wfile.write(event)
+                self.wfile.flush()
+        except OSError:
+            pass
+
+    def stream_turn(self, events):
+        # Disconnecting ends only this subscription. A new one starts with the full active reply.
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.connection.settimeout(15)
+        try:
+            for event in events:
+                self.wfile.write((packed(event) + "\n").encode())
+                self.wfile.flush()
+        except OSError:
+            pass
 
     def handle_method(self):
         try:
@@ -962,6 +1026,11 @@ class Handler(BaseHTTPRequestHandler):
 
 class HTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_close(self):
+        super().server_close()
+        if getattr(self, "app", None) and self.app.sessions:
+            self.app.sessions.close()
 
 
 def server(config):

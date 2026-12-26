@@ -8,6 +8,8 @@ FILES = {
     "/ui/wiki/app.js": ("text/javascript; charset=utf-8", "wiki/app.js"),
     "/ui/wiki/reader.js": ("text/javascript; charset=utf-8", "wiki/reader.js"),
     "/ui/wiki/app.css": ("text/css; charset=utf-8", "wiki/app.css"),
+    "/ui/sessions.js": ("text/javascript; charset=utf-8", "sessions.js"),
+    "/ui/sessions.css": ("text/css; charset=utf-8", "sessions.css"),
     "/ui/app.js": ("text/javascript; charset=utf-8", "app.js"),
     "/ui/app.css": ("text/css; charset=utf-8", "app.css"),
 }

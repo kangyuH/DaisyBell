@@ -210,7 +210,8 @@ def exercise(image, root):
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
             })["result"]
 
-        for path in ("/", "/ui/app.js", "/ui/app.css"):
+        docker("exec", container, "python3", "-B", "-c", "from daisy_v2.sessions.service import TaskSessions")
+        for path in ("/", "/ui/app.js", "/ui/app.css", "/ui/sessions.js", "/ui/sessions.css"):
             assert request(url, path)
         assert [p["id"] for p in request(url, "/api/projects", "operator")["projects"]] == [project]
         check_skill(url, "developer", "daisy-developer")

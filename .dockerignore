@@ -3,6 +3,8 @@
 !LICENSE
 !daisy_v2/
 !daisy_v2/*.py
+!daisy_v2/sessions/
+!daisy_v2/sessions/*.py
 !daisy_wiki/
 !daisy_wiki/*.py
 !daisy_wiki/requirements.txt
@@ -16,6 +18,8 @@
 !daisy_ui/index.html
 !daisy_ui/app.css
 !daisy_ui/app.js
+!daisy_ui/sessions.js
+!daisy_ui/sessions.css
 !daisy_lark/
 !daisy_lark/__init__.py
 !daisy_lark/gateway.py
